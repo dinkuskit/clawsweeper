@@ -7177,26 +7177,42 @@ function ensureReviewTreeCommit(options: {
   return gitCommitExists(options.targetDir, options.sha);
 }
 
-function gitTreeEntry(
+function gitTreeEntries(
   targetDir: string,
   sha: string,
-  path: string,
-): GitTreeEntry | null | undefined {
-  if (!path || path.includes("\0") || path.includes("\n") || path.includes("\r")) return undefined;
-  const result = spawnSync("git", ["ls-tree", "-z", sha, "--", path], {
-    cwd: targetDir,
-    encoding: "utf8",
-    env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
-    maxBuffer: 1024 * 1024,
-  });
-  if (result.error || result.status !== 0) return undefined;
-  if (!result.stdout) return null;
-  if (!result.stdout.endsWith("\0")) return undefined;
-  const entry = result.stdout.slice(0, -1);
-  if (entry.includes("\0")) return undefined;
-  const match = entry.match(/^([0-7]{6}) (blob|tree|commit) [0-9a-f]{40,64}\t(.*)$/s);
-  if (!match || match[3] !== path) return undefined;
-  return { mode: match[1]!, type: match[2]! };
+  paths: readonly string[],
+): Map<string, GitTreeEntry> {
+  const requested = new Set(paths.filter((path) => path && !/[\0\r\n]/.test(path)));
+  if (!requested.size) return new Map();
+  const result = spawnSync(
+    "git",
+    ["--literal-pathspecs", "ls-tree", "-z", sha, "--", ...requested],
+    {
+      cwd: targetDir,
+      encoding: "utf8",
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+      maxBuffer: 1024 * 1024,
+    },
+  );
+  // A partial or ambiguous response must never qualify a review for reuse.
+  if (result.error || result.status !== 0 || !result.stdout.endsWith("\0")) return new Map();
+  const entries = new Map<string, GitTreeEntry>();
+  for (const entry of result.stdout.slice(0, -1).split("\0")) {
+    const match = entry.match(/^([0-7]{6}) (blob|tree|commit) [0-9a-f]{40,64}\t(.*)$/s);
+    if (!match || !requested.delete(match[3]!)) return new Map();
+    entries.set(match[3]!, { mode: match[1]!, type: match[2]! });
+  }
+  return entries;
+}
+
+function pullTreePaths(value: unknown) {
+  const file = asRecord(value);
+  const filename = stringOrUndefined(file.filename) ?? "";
+  const previousFilename = stringOrUndefined(file.previous_filename) ?? "";
+  const status = normalizedPullFileStatus(file.status);
+  const basePath = status === "added" ? null : previousFilename || filename;
+  const headPath = status === "deleted" ? null : filename;
+  return { filename, status, basePath, headPath };
 }
 
 function pullFileTreeIdentity(options: {
@@ -7204,16 +7220,18 @@ function pullFileTreeIdentity(options: {
   targetDir: string;
   baseSha: string;
   headSha: string;
+  baseEntries?: ReadonlyMap<string, GitTreeEntry>;
 }): Record<string, unknown> {
-  const file = asRecord(options.file);
-  const filename = stringOrUndefined(file.filename) ?? "";
-  const previousFilename = stringOrUndefined(file.previous_filename) ?? "";
-  const status = normalizedPullFileStatus(file.status);
+  const { filename, status, basePath, headPath } = pullTreePaths(options.file);
   if (!filename) return { treeModesComplete: false };
-  const basePath = status === "added" ? null : previousFilename || filename;
-  const headPath = status === "deleted" ? null : filename;
-  const baseEntry = basePath ? gitTreeEntry(options.targetDir, options.baseSha, basePath) : null;
-  const headEntry = headPath ? gitTreeEntry(options.targetDir, options.headSha, headPath) : null;
+  const baseEntry = basePath
+    ? (options.baseEntries ?? gitTreeEntries(options.targetDir, options.baseSha, [basePath])).get(
+        basePath,
+      )
+    : null;
+  const headEntry = headPath
+    ? gitTreeEntries(options.targetDir, options.headSha, [headPath]).get(headPath)
+    : null;
   const treeModesComplete =
     baseEntry !== undefined &&
     headEntry !== undefined &&
@@ -7258,6 +7276,13 @@ function semanticPullFilesWithTreeIdentity(options: {
       destinationRef: `refs/clawsweeper/review-cache/head-${options.itemNumber}`,
     });
 
+  const baseEntries = commitsAvailable
+    ? gitTreeEntries(
+        options.targetDir,
+        baseSha,
+        options.files.map((file) => pullTreePaths(file).basePath ?? ""),
+      )
+    : new Map<string, GitTreeEntry>();
   return options.files.map((value) => {
     const compact = asRecord(compactSemanticPullFile(value));
     if (!commitsAvailable) return { ...compact, treeModesComplete: false };
@@ -7266,6 +7291,7 @@ function semanticPullFilesWithTreeIdentity(options: {
       ...pullFileTreeIdentity({
         file: value,
         targetDir: options.targetDir,
+        baseEntries,
         baseSha,
         headSha,
       }),
