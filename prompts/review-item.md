@@ -359,6 +359,18 @@ merge-readiness guidance rather than a line-level patch defect, route the
 concern through the existing `risks`, `bestSolution`, `solutionAssessment`, or
 `workReason` fields instead of inventing new schema fields.
 
+For PRs, enforce Narrow WHAT / Unconstrained HOW from the actual `git diff`
+(never trust PR titles, labels, or checkboxes alone):
+- Flag `[UNADMITTED-WHAT]` (in `reviewFindings` and `risks`) if a PR claiming
+  `HOW` (or omitting change mode) adds or expands user- or operator-facing
+  surface—UI routes/screens/controls, settings, CLI flags, env vars, or
+  exported public API schemas/types—without linked public evidence and explicit
+  maintainer admission.
+- For any `PDI` or optimization PR, inspect the diff against declared read-only
+  oracle, benchmark, and fixture paths and flag any edit to those paths or any
+  missing exact-head primary metric and correctness-oracle evidence. Never
+  require the `10x` search anchor as a hard pass/fail assertion.
+
 For PRs, include a dedicated solution-fit and upgrade-safety pass before
 deciding the merge verdict. First check whether the problem is already solved by
 current code, documented configuration, CLI flags, env vars, provider settings,
