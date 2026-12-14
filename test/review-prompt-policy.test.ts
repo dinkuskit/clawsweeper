@@ -869,3 +869,15 @@ test("ClawSweeper optional label sync recognizes GitHub label capacity errors", 
     false,
   );
 });
+
+test("review prompt enforces Narrow WHAT / Unconstrained HOW from actual git diff", () => {
+  const prompt = readFileSync("prompts/review-item.md", "utf8");
+
+  assert.match(prompt, /Narrow WHAT \/ Unconstrained HOW/);
+  assert.match(prompt, /actual `git diff`/);
+  assert.match(prompt, /never trust PR titles, labels, or checkboxes alone/);
+  assert.match(prompt, /\[UNADMITTED-WHAT\]/);
+  assert.match(prompt, /read-only\s+oracle, benchmark, and fixture paths/);
+  assert.match(prompt, /exact-head primary metric and correctness-oracle evidence/);
+  assert.match(prompt, /Never\s+require the `10x` search anchor as a hard pass\/fail assertion/);
+});
