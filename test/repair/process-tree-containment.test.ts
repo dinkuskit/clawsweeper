@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { constants, tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 
@@ -145,7 +145,7 @@ test("Landlock enforcement remains fail closed after a successful probe", () => 
   });
 
   for (const [scenario, stage, syscall, errorNumber] of [
-    ["create_enosys", "landlock_ruleset_creation", 444, 38],
+    ["create_enosys", "landlock_ruleset_creation", 444, constants.errno.ENOSYS],
     ["add_eacces", "landlock_add_rule", 445, 13],
     ["restrict_eperm", "landlock_restrict_self", 446, 1],
   ] as const) {
@@ -234,6 +234,16 @@ import io
 import json
 import sys
 
+# These unit scenarios simulate Linux syscalls. Darwin lacks even the
+# capset symbol resolved at import; never allow a real call through the stub.
+if sys.platform == "darwin":
+    import ctypes
+    class ScenarioLibc(ctypes.CDLL):
+        @staticmethod
+        def capset(*args):
+            raise AssertionError("unexpected capset call")
+    ctypes.CDLL = ScenarioLibc
+
 module_path, scenario = sys.argv[1:]
 spec = importlib.util.spec_from_file_location("containment_runtime", module_path)
 module = importlib.util.module_from_spec(spec)
@@ -321,6 +331,8 @@ def fake_syscall(number, *arguments):
     return 0
 
 module.checked_syscall = fake_syscall
+if sys.platform == "darwin":
+    module.os.O_PATH = 0o10000000  # Linux flag consumed only by the fake open below
 module.os.open = lambda _path, _flags: 17
 module.os.close = lambda _fd: None
 module.os.path.exists = lambda _path: False

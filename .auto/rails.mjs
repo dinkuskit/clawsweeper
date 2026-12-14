@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -310,8 +310,6 @@ if (process.argv[2]) {
     const fingerprints = batches.map((batch) => batch.slice(0, 2).map((x) => x.fingerprint));
     for (const [i, batch] of batches.entries())
       for (const row of batch) assert.equal(row.fingerprint, fingerprints[i][row.rev - 1]);
-    if (!existsSync(reference))
-      writeFileSync(reference, JSON.stringify(fingerprints, null, 2) + "\n", { flag: "wx" });
     assert.deepEqual(
       fingerprints,
       JSON.parse(text(reference)),
