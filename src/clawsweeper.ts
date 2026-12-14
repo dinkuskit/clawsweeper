@@ -7182,7 +7182,11 @@ function gitTreeEntries(
   sha: string,
   paths: readonly string[],
 ): Map<string, GitTreeEntry> {
-  const requested = new Set(paths.filter((path) => path && !/[\0\r\n]/.test(path)));
+  const requested = new Set(
+    paths.filter(
+      (path) => path && !path.includes("\0") && !path.includes("\n") && !path.includes("\r"),
+    ),
+  );
   if (!requested.size || !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(sha)) return new Map();
   const result = spawnSync(
     "git",
