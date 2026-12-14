@@ -70,6 +70,18 @@ test("full comment digests share one read with an unchanged bounded prompt windo
   }
 });
 
+test("a compact timeline may retain only a confirmed complete page for activity", () => {
+  const items = Array.from({ length: 93 }, (_, id) => id);
+  for (const singlePage of [true, false]) {
+    const window = ghPagedLinkHeaderContextWindow("timeline", 80, {
+      pageWithHeaders: () => ({ items, lastPageNumber: null, singlePage }),
+    });
+    assert.equal(window.truncated, true);
+    assert.deepEqual(window.items, [...items.slice(0, 40), ...items.slice(-40)]);
+    assert.equal(window.completePage, singlePage ? items : undefined);
+  }
+});
+
 test("window-only inline comment callers still avoid full hydration", () => {
   const comments = Array.from({ length: 52 }, (_, id) => id);
   const result = reviewCommentWindow("comments", 52, 40, false, {

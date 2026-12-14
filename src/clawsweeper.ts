@@ -7420,6 +7420,7 @@ function ghPage<T>(path: string, page: number): T[] {
 export interface GithubPageWithHeaders<T> {
   items: T[];
   lastPageNumber: number | null;
+  singlePage?: boolean;
 }
 
 export function githubLinkLastPageNumber(header: string | undefined): number | null {
@@ -7453,6 +7454,12 @@ function ghPageWithHeaders<T>(path: string, page: number, perPage = 100): Github
   return {
     items: Array.isArray(parsed) ? (parsed as T[]) : [],
     lastPageNumber: githubLinkLastPageNumber(linkHeader),
+    singlePage:
+      page === 1 &&
+      separator >= 0 &&
+      linkHeader === undefined &&
+      Array.isArray(parsed) &&
+      parsed.length < perPage,
   };
 }
 
@@ -7573,7 +7580,7 @@ export function ghPagedLinkHeaderContextWindow<T>(
     pageWithHeaders?: (path: string, page: number, perPage: number) => GithubPageWithHeaders<T>;
     paged?: (path: string) => T[];
   } = {},
-): ContextHydration<T> {
+): ContextHydration<T> & { completePage?: T[] } {
   const fetchPage = fetchers.pageWithHeaders ?? ghPageWithHeaders<T>;
   const fetchPaged = fetchers.paged ?? ghPaged<T>;
   const boundedLimit = Math.max(0, Math.floor(promptLimit));
@@ -7629,6 +7636,8 @@ export function ghPagedLinkHeaderContextWindow<T>(
     total,
     hydrated: items.length,
     truncated: total > items.length,
+    // A bounded prompt can still have a complete single-page response.
+    ...(first.singlePage && lastPage === 1 ? { completePage: first.items } : {}),
   };
 }
 
@@ -9171,7 +9180,8 @@ function collectItemContext(
   const timeline = timelineWindow.items;
   const fullTimeline =
     timelineWindow.truncated && (options.fullTimelineForRelations || options.reviewCacheDigest)
-      ? ghPaged<unknown>(`repos/${targetRepo()}/issues/${item.number}/timeline`)
+      ? (timelineWindow.completePage ??
+        ghPaged<unknown>(`repos/${targetRepo()}/issues/${item.number}/timeline`))
       : null;
   const context: ItemContext = {
     issue: compactIssue(issue),
