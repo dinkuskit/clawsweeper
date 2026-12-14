@@ -59,6 +59,7 @@ jobs:
           set -euo pipefail
           python3 -I - <<'PYBIND'
           import json, os, re, subprocess
+          from concurrent.futures import ThreadPoolExecutor
           from pathlib import Path
           def get(path):
               return json.loads(subprocess.check_output(['gh', 'api', path], text=True))
@@ -79,11 +80,15 @@ jobs:
                           if (match := re.fullmatch(r'\s*@clawsweeper\s+(review|re-review|re-run)\s*', line, re.I))]
               if len(commands) != 1: skip()
           target = os.environ['TARGET_REPO']
-          repo = get('repos/' + target)
-          if str(repo['id']) != os.environ['TARGET_ID']: raise SystemExit('Repository identity changed')
           number = os.environ['PR_NUMBER']
           if not re.fullmatch(r'[1-9][0-9]*', number): raise SystemExit('Invalid PR number')
-          pull = get(f'repos/{target}/pulls/{number}')
+          # Only overlap reads against the fixed target. Admit nothing until both pass.
+          with ThreadPoolExecutor(max_workers=2) as pool:
+              repo_read = pool.submit(get, 'repos/' + target)
+              pull_read = pool.submit(get, f'repos/{target}/pulls/{number}')
+              repo = repo_read.result()
+              if str(repo['id']) != os.environ['TARGET_ID']: raise SystemExit('Repository identity changed')
+              pull = pull_read.result()
           if pull['state'] != 'open' or pull['draft']: skip()
           if kind == 'issue_comment':
               # #269: comments are maintainer-only; no author re-review tier.
