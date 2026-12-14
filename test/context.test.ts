@@ -14,6 +14,7 @@ import {
   githubContextWindowPlan,
   githubLinkLastPageNumber,
   githubPaginatedPath,
+  reviewCommentWindow,
   stripEmptyMaintainerRulingFieldsForTest,
 } from "../dist/clawsweeper.js";
 
@@ -49,6 +50,36 @@ test("githubPaginatedPath requests maximum REST page size by default", () => {
     githubPaginatedPath("repos/openclaw/openclaw/issues?per_page=50&state=open"),
     "repos/openclaw/openclaw/issues?per_page=50&state=open",
   );
+});
+
+test("full comment digests share one read with an unchanged bounded prompt window", () => {
+  for (const count of [25, 100, 101, 209, 300]) {
+    const comments = Array.from({ length: count }, (_, id) => id);
+    const page = (_: string, n: number) => comments.slice((n - 1) * 100, n * 100);
+    let requests = 0;
+    const result = reviewCommentWindow("comments", count, 24, true, {
+      paged: () => {
+        requests++;
+        return comments;
+      },
+      page: () => assert.fail("redundant page read"),
+    });
+    assert.equal(requests, 1);
+    assert.deepEqual(result.window, ghPagedContextWindow("comments", count, 24, { page }));
+    assert.deepEqual(result.full, comments);
+  }
+});
+
+test("a short full read cannot suppress a fresh source revision read", () => {
+  const comments = Array.from({ length: 37 }, (_, id) => id);
+  let reads = 0;
+  const result = reviewCommentWindow("comments", 37, 24, true, {
+    paged: () => (++reads === 1 ? comments.slice(0, 24) : comments),
+    page: () => comments,
+  });
+  assert.equal(reads, 2);
+  assert.equal(result.window.total, 37);
+  assert.deepEqual(result.full, comments);
 });
 
 test("compactMappedSlice maps only retained prompt entries", () => {

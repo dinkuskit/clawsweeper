@@ -7541,6 +7541,31 @@ export function ghPagedContextWindow<T>(
   };
 }
 
+// Source revisions need every comment, even when the prompt uses only the
+// ends. Derive both views from one paginated read when the count agrees.
+export function reviewCommentWindow<T>(
+  path: string,
+  count: unknown,
+  limit: number,
+  requireFull: boolean,
+  fetchers: { page?: (path: string, page: number) => T[]; paged?: (path: string) => T[] } = {},
+): { window: ContextHydration<T>; full: T[] } {
+  const paged = fetchers.paged ?? ghPaged<T>;
+  const total = githubCount(count);
+  if (requireFull && total !== null && total > limit) {
+    const full = paged(path);
+    if (full.length === total) {
+      const window = ghPagedContextWindow<T>(path, total, limit, {
+        page: (_, page) => full.slice((page - 1) * 100, page * 100),
+      });
+      return { window, full };
+    }
+    // Count drift: don't treat a short read as complete. Rehydrate normally.
+  }
+  const window = ghPagedContextWindow(path, count, limit, fetchers);
+  return { window, full: requireFull && window.truncated ? paged(path) : window.items };
+}
+
 export function ghPagedLinkHeaderContextWindow<T>(
   path: string,
   promptLimit: number,
@@ -9126,15 +9151,13 @@ function collectItemContext(
 ): ItemContext {
   const issue = ghJson<unknown>(["api", `repos/${targetRepo()}/issues/${item.number}`]);
   const issueRecord = asRecord(issue);
-  const commentsWindow = ghPagedContextWindow<unknown>(
+  const { window: commentsWindow, full: sourceRevisionComments } = reviewCommentWindow<unknown>(
     `repos/${targetRepo()}/issues/${item.number}/comments`,
     issueRecord.comments,
     24,
+    true,
   );
   const comments = commentsWindow.items;
-  const sourceRevisionComments = commentsWindow.truncated
-    ? ghPaged<unknown>(`repos/${targetRepo()}/issues/${item.number}/comments`)
-    : comments;
   const filteredComments = filterReviewContextComments(comments, item.number);
   const previousClawSweeperReview = extractLatestClawSweeperReviewFromHydration(
     commentsWindow,
