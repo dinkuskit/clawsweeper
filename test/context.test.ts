@@ -70,6 +70,17 @@ test("full comment digests share one read with an unchanged bounded prompt windo
   }
 });
 
+test("window-only inline comment callers still avoid full hydration", () => {
+  const comments = Array.from({ length: 52 }, (_, id) => id);
+  const result = reviewCommentWindow("comments", 52, 40, false, {
+    page: () => comments,
+    paged: () => assert.fail("unrequested full read"),
+  });
+  assert.equal(result.window.truncated, true);
+  assert.deepEqual(result.window.items, [...comments.slice(0, 20), ...comments.slice(-20)]);
+  assert.equal(result.full, result.window.items);
+});
+
 test("a short full read cannot suppress a fresh source revision read", () => {
   const comments = Array.from({ length: 37 }, (_, id) => id);
   let reads = 0;

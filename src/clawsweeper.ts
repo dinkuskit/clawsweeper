@@ -9256,26 +9256,22 @@ function collectItemContext(
       80,
     );
     const pullCommits = pullCommitsWindow.items;
-    const pullReviewCommentsWindow = ghPagedContextWindow<unknown>(
-      `repos/${targetRepo()}/pulls/${item.number}/comments`,
-      pullRecord.review_comments,
-      40,
-    );
+    const { window: pullReviewCommentsWindow, full: fullPullReviewComments } =
+      reviewCommentWindow<unknown>(
+        `repos/${targetRepo()}/pulls/${item.number}/comments`,
+        pullRecord.review_comments,
+        40,
+        Boolean(options.reviewCacheDigest || options.fullTimelineForRelations),
+      );
     pullReviewComments = pullReviewCommentsWindow.items;
     filteredPullReviewComments = filterReviewContextComments(pullReviewComments, item.number);
-    const fullPullReviewComments =
-      (options.reviewCacheDigest || options.fullTimelineForRelations) &&
-      pullReviewCommentsWindow.truncated
-        ? ghPaged<unknown>(`repos/${targetRepo()}/pulls/${item.number}/comments`)
-        : pullReviewComments;
-    digestPullReviewComments =
-      !options.reviewCacheDigest || fullPullReviewComments === pullReviewComments
-        ? filteredPullReviewComments
-        : filterReviewContextComments(fullPullReviewComments, item.number);
     completePullReviewComments =
       fullPullReviewComments === pullReviewComments
         ? filteredPullReviewComments
         : filterReviewContextComments(fullPullReviewComments, item.number);
+    digestPullReviewComments = options.reviewCacheDigest
+      ? completePullReviewComments
+      : filteredPullReviewComments;
     completePullReviewCommentsHydrated =
       fullPullReviewComments.length >= pullReviewCommentsWindow.total;
     context.pullRequest = compactPullRequest(pullRequest);
