@@ -7183,7 +7183,7 @@ function gitTreeEntries(
   paths: readonly string[],
 ): Map<string, GitTreeEntry> {
   const requested = new Set(paths.filter((path) => path && !/[\0\r\n]/.test(path)));
-  if (!requested.size) return new Map();
+  if (!requested.size || !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(sha)) return new Map();
   const result = spawnSync(
     "git",
     ["--literal-pathspecs", "ls-tree", "-z", sha, "--", ...requested],
@@ -7215,38 +7215,43 @@ function pullTreePaths(value: unknown) {
   return { filename, status, basePath, headPath };
 }
 
-function pullFileTreeIdentity(options: {
-  file: unknown;
-  targetDir: string;
-  baseSha: string;
-  headSha: string;
-  baseEntries?: ReadonlyMap<string, GitTreeEntry>;
-}): Record<string, unknown> {
-  const { filename, status, basePath, headPath } = pullTreePaths(options.file);
-  if (!filename) return { treeModesComplete: false };
-  const baseEntry = basePath
-    ? (options.baseEntries ?? gitTreeEntries(options.targetDir, options.baseSha, [basePath])).get(
-        basePath,
-      )
-    : null;
-  const headEntry = headPath
-    ? gitTreeEntries(options.targetDir, options.headSha, [headPath]).get(headPath)
-    : null;
-  const treeModesComplete =
-    baseEntry !== undefined &&
-    headEntry !== undefined &&
-    ((status === "added" && baseEntry === null && headEntry !== null) ||
-      (status === "deleted" && baseEntry !== null && headEntry === null) ||
-      ((status === "modified" || status === "renamed" || status === "copied") &&
-        baseEntry !== null &&
-        headEntry !== null));
-  return {
-    baseMode: baseEntry?.mode ?? null,
-    baseType: baseEntry?.type ?? null,
-    headMode: headEntry?.mode ?? null,
-    headType: headEntry?.type ?? null,
-    treeModesComplete,
-  };
+export function pullFileTreeIdentities(
+  files: readonly unknown[],
+  targetDir: string,
+  baseSha: string,
+  headSha: string,
+): Record<string, unknown>[] {
+  const paths = files.map(pullTreePaths);
+  const base = gitTreeEntries(
+    targetDir,
+    baseSha,
+    paths.map(({ basePath }) => basePath ?? ""),
+  );
+  const head = gitTreeEntries(
+    targetDir,
+    headSha,
+    paths.map(({ headPath }) => headPath ?? ""),
+  );
+  return paths.map(({ filename, status, basePath, headPath }) => {
+    if (!filename) return { treeModesComplete: false };
+    const baseEntry = basePath ? base.get(basePath) : null;
+    const headEntry = headPath ? head.get(headPath) : null;
+    const treeModesComplete =
+      baseEntry !== undefined &&
+      headEntry !== undefined &&
+      ((status === "added" && baseEntry === null && headEntry !== null) ||
+        (status === "deleted" && baseEntry !== null && headEntry === null) ||
+        ((status === "modified" || status === "renamed" || status === "copied") &&
+          baseEntry !== null &&
+          headEntry !== null));
+    return {
+      baseMode: baseEntry?.mode ?? null,
+      baseType: baseEntry?.type ?? null,
+      headMode: headEntry?.mode ?? null,
+      headType: headEntry?.type ?? null,
+      treeModesComplete,
+    };
+  });
 }
 
 function semanticPullFilesWithTreeIdentity(options: {
@@ -7276,27 +7281,13 @@ function semanticPullFilesWithTreeIdentity(options: {
       destinationRef: `refs/clawsweeper/review-cache/head-${options.itemNumber}`,
     });
 
-  const baseEntries = commitsAvailable
-    ? gitTreeEntries(
-        options.targetDir,
-        baseSha,
-        options.files.map((file) => pullTreePaths(file).basePath ?? ""),
-      )
-    : new Map<string, GitTreeEntry>();
-  return options.files.map((value) => {
-    const compact = asRecord(compactSemanticPullFile(value));
-    if (!commitsAvailable) return { ...compact, treeModesComplete: false };
-    return {
-      ...compact,
-      ...pullFileTreeIdentity({
-        file: value,
-        targetDir: options.targetDir,
-        baseEntries,
-        baseSha,
-        headSha,
-      }),
-    };
-  });
+  const identities = commitsAvailable
+    ? pullFileTreeIdentities(options.files, options.targetDir, baseSha, headSha)
+    : [];
+  return options.files.map((value, index) => ({
+    ...asRecord(compactSemanticPullFile(value)),
+    ...(identities[index] ?? { treeModesComplete: false }),
+  }));
 }
 
 function compactPullFilePaths(value: unknown): string[] {
@@ -21847,7 +21838,7 @@ function buildLocalRangeReview(
         };
         semanticPullFiles.push({
           ...file,
-          ...pullFileTreeIdentity({ file, targetDir, baseSha, headSha }),
+          ...pullFileTreeIdentities([file], targetDir, baseSha, headSha)[0],
         });
         return {
           filename,
