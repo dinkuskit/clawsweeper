@@ -7,3 +7,5 @@ Two different repos, sequential original and updated head per shard, five rounds
 Scope: `src/clawsweeper.ts` hydration, Git tree probes, `.github/workflows/clawsweeper-dispatch.yml` read scheduling, focused tests. Never change live infrastructure, policy, leases, prompts, model, depth, head/base/actor validation, apply or merge. No external repo changes.
 
 ## Trials
+
+Run 1 failed unrelated portability checks (Darwin libc, symlink temp path and host Git config). Run 2 established the unchanged review baseline after test-only setup fixes. All comparisons use the same four baseline fingerprints. The two Git changes remove 46 subprocesses for 24 modified files. Each comment optimization targets one redundant request on this chatty fixture, not on a short PR. No cross-run mutable cache.
