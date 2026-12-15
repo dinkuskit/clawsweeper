@@ -14,10 +14,20 @@ const RE_REVIEW_COMMAND_PATTERN =
 const RE_REVIEW_PROMPT_PREFIX_PATTERN =
   /^(?:review(?:\s+again)?|re-?review|rereview|re-?run(?:\s+review)?|rerun(?:\s+review)?|run\s+(?:review|again))\b[:\s-]*/i;
 
+const MARKDOWN_FENCE_PATTERN = /^\s*(`{3,}|~{3,})/;
+
 export function extractClawSweeperCommandLine(body: unknown): ClawSweeperCommandLine | null {
   const lines = String(body ?? "").split(/\r?\n/);
+  let inFence = false;
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index] ?? "";
+    // Copyable examples in fenced blocks, including ClawSweeper's own
+    // recommended-command snippets, must not parse as live commands.
+    if (MARKDOWN_FENCE_PATTERN.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
     if (/^\s*\/auto(?:-|\s+)?merge\s*$/i.test(line)) {
       return commandLine("slash", "automerge", "", false);
     }
