@@ -350,6 +350,37 @@ test("repository context reports no candidates when nothing scores", () => {
   );
 });
 
+test("repository context caps candidates at 40 with deterministic tie-breaking and bounded excerpts", () => {
+  const files: Record<string, string> = {};
+  for (let i = 0; i < 55; i += 1) {
+    const id = String(i).padStart(2, "0");
+    files[`src/item-${id}.ts`] = `export const item${id} = ${i};\n`;
+  }
+  const largeLines = Array.from({ length: 200 }, (_, line) =>
+    line % 10 === 0
+      ? `export function checkoutGuard${line}(orderId: string) { return orderId + "${"x".repeat(60)}"; }`
+      : `const filler_${line} = "${"y".repeat(60)}";`,
+  );
+  files["src/z-checkout-guard.ts"] = `${largeLines.join("\n")}\n`;
+  const tmp = makeGitRepo(files);
+
+  const context = buildRepositoryContext({
+    targetDir: tmp,
+    fixArtifact: {
+      summary: "Fix checkoutGuard timeout handling",
+      likely_files: ["src/z-checkout-guard.ts", "src/item-54.ts"],
+    },
+  });
+
+  assert.match(context, /candidate_files \(40\):/);
+  const lines = context.split("\n");
+  assert.equal(lines[1], "src/item-54.ts (116)");
+  assert.equal(lines[2], "src/z-checkout-guard.ts (116)");
+  assert.equal(lines[3], "src/item-00.ts (1)");
+  assert.match(context, /--- src\/z-checkout-guard\.ts ---/);
+  assert.doesNotMatch(context, /190: const filler_189/);
+});
+
 function makeGitRepo(files: Record<string, string>): string {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "clawsweeper-fix-prompt-"));
   execFileSync("git", ["init", "-q"], { cwd: tmp });
