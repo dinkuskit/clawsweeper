@@ -174,12 +174,6 @@ interface ParsedHunk {
   newText: string;
 }
 
-interface FileSemanticResult {
-  eligible: boolean;
-  reason: ReviewSemanticEligibilityReason;
-  value: unknown;
-}
-
 function sha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
 }
@@ -230,11 +224,10 @@ function exactFileView(value: unknown): unknown {
   };
 }
 
-function exactDiffDigest(input: ReviewSemanticInput): string {
-  const files = input.context.semanticPullFiles ?? input.context.pullFiles ?? [];
+function exactDiffDigest(input: ReviewSemanticInput, exactFiles: readonly unknown[]): string {
   return sha256(
     stableJson({
-      files: files.map(exactFileView),
+      files: exactFiles,
       counts: {
         total: input.context.counts?.pullFiles ?? null,
         hydrated: input.context.counts?.pullFilesHydrated ?? null,
@@ -319,91 +312,144 @@ function isDirectiveComment(value: string): boolean {
   return DIRECTIVE_COMMENT_PATTERN.test(value);
 }
 
-function canonicalSyntaxGap(text: string): string {
-  let canonical = "";
-  for (let index = 0; index < text.length; index += 1) {
-    const character = text[index]!;
-    if (/\s/.test(character)) continue;
-    if (text.startsWith("//", index)) {
-      const lineEnd = text.indexOf("\n", index + 2);
-      if (lineEnd < 0) break;
-      index = lineEnd - 1;
-      continue;
-    }
-    if (text.startsWith("/*", index)) {
-      const blockEnd = text.indexOf("*/", index + 2);
-      if (blockEnd < 0) return "";
-      index = blockEnd + 1;
-      continue;
-    }
-    canonical += character;
+function isWhitespaceCharCode(code: number, text: string, index: number): boolean {
+  if (code <= 0x20) {
+    return (
+      code === 0x20 ||
+      code === 0x09 ||
+      code === 0x0a ||
+      code === 0x0d ||
+      code === 0x0c ||
+      code === 0x0b
+    );
   }
+  if (code < 0x80) return false;
+  return /\s/.test(text[index]!);
+}
+
+function canonicalSyntaxGapRange(text: string, start: number, end: number): string {
+  let canonical = "";
+  let runStart = -1;
+  for (let index = start; index < end; index += 1) {
+    const code = text.charCodeAt(index);
+    if (isWhitespaceCharCode(code, text, index)) {
+      if (runStart >= 0) {
+        canonical += text.slice(runStart, index);
+        runStart = -1;
+      }
+      continue;
+    }
+    if (code === 0x2f /* '/' */ && index + 1 < end) {
+      const nextCode = text.charCodeAt(index + 1);
+      if (nextCode === 0x2f /* '//' */) {
+        if (runStart >= 0) {
+          canonical += text.slice(runStart, index);
+          runStart = -1;
+        }
+        const lineEnd = text.indexOf("\n", index + 2);
+        if (lineEnd < 0 || lineEnd >= end) break;
+        index = lineEnd;
+        continue;
+      }
+      if (nextCode === 0x2a /* '/*' */) {
+        if (runStart >= 0) {
+          canonical += text.slice(runStart, index);
+          runStart = -1;
+        }
+        const blockEnd = text.indexOf("*/", index + 2);
+        if (blockEnd < 0 || blockEnd + 2 > end) return "";
+        index = blockEnd + 1;
+        continue;
+      }
+    }
+    if (runStart < 0) runStart = index;
+  }
+  if (runStart >= 0) canonical += text.slice(runStart, end);
   return canonical;
 }
 
-function canonicalAstNode(node: Node, sourceFile: SourceFile): unknown {
+interface TextRange {
+  start: number;
+  end: number;
+}
+
+function canonicalAstNodeAndRanges(
+  node: Node,
+  sourceFile: SourceFile,
+  nodeStart: number,
+  literalRanges: TextRange[],
+  leafRanges: TextRange[],
+): unknown {
+  const nodeEnd = node.getEnd();
+  if (COMMENT_LITERAL_KINDS.has(node.kind)) {
+    literalRanges.push({ start: nodeStart, end: nodeEnd });
+  }
   const children: Node[] = [];
   node.forEachChild((child) => {
     children.push(child);
   });
-  if (children.length === 0) return [node.kind, node.flags, node.getText(sourceFile)];
+  if (children.length === 0) {
+    leafRanges.push({ start: nodeStart, end: nodeEnd });
+    return [node.kind, node.flags, sourceFile.text.slice(nodeStart, nodeEnd)];
+  }
   const parts: unknown[] = [];
-  let cursor = node.getStart(sourceFile);
+  const text = sourceFile.text;
+  let cursor = nodeStart;
   for (const child of children) {
     const childStart = child.getStart(sourceFile);
-    const gap = canonicalSyntaxGap(sourceFile.text.slice(cursor, childStart));
-    if (gap) parts.push(["syntax", gap]);
-    parts.push(canonicalAstNode(child, sourceFile));
+    if (childStart > cursor) {
+      const gap = canonicalSyntaxGapRange(text, cursor, childStart);
+      if (gap) parts.push(["syntax", gap]);
+    }
+    parts.push(canonicalAstNodeAndRanges(child, sourceFile, childStart, literalRanges, leafRanges));
     cursor = child.getEnd();
   }
-  const trailingGap = canonicalSyntaxGap(sourceFile.text.slice(cursor, node.getEnd()));
-  if (trailingGap) parts.push(["syntax", trailingGap]);
+  if (nodeEnd > cursor) {
+    const trailingGap = canonicalSyntaxGapRange(text, cursor, nodeEnd);
+    if (trailingGap) parts.push(["syntax", trailingGap]);
+  }
   return [node.kind, node.flags, parts];
 }
 
-function semanticDirectiveComments(sourceFile: SourceFile): unknown[] {
-  const literalRanges: Array<{ start: number; end: number }> = [];
-  const leafRanges: Array<{ start: number; end: number }> = [];
-  const visit = (node: Node): void => {
-    if (COMMENT_LITERAL_KINDS.has(node.kind)) {
-      literalRanges.push({ start: node.getStart(sourceFile), end: node.getEnd() });
-    }
-    let hasChild = false;
-    node.forEachChild((child) => {
-      hasChild = true;
-      visit(child);
-    });
-    if (!hasChild) {
-      leafRanges.push({ start: node.getStart(sourceFile), end: node.getEnd() });
-    }
-  };
-  visit(sourceFile);
+function semanticDirectiveCommentsFromRanges(
+  sourceFile: SourceFile,
+  literalRanges: TextRange[],
+  leafRanges: TextRange[],
+): unknown[] {
   literalRanges.sort((left, right) => left.start - right.start || left.end - right.end);
   leafRanges.sort((left, right) => left.start - right.start || left.end - right.end);
 
   const directives: unknown[] = [];
   const text = sourceFile.text;
+  const textLen = text.length;
   let literalIndex = 0;
   let previousLeaf = -1;
-  for (let index = 0; index < text.length; index += 1) {
+  let index = 0;
+  while (index < textLen) {
+    const slash = text.indexOf("/", index);
+    if (slash < 0) break;
+    index = slash;
     while (literalRanges[literalIndex] && literalRanges[literalIndex]!.end <= index) {
       literalIndex += 1;
     }
     const literal = literalRanges[literalIndex];
     if (literal && index >= literal.start && index < literal.end) {
-      index = literal.end - 1;
+      index = literal.end;
       continue;
     }
+    const nextCode = index + 1 < textLen ? text.charCodeAt(index + 1) : -1;
     let end = -1;
-    if (text.startsWith("//", index)) {
+    if (nextCode === 0x2f /* '/' */) {
       const lineEnd = text.indexOf("\n", index + 2);
-      end = lineEnd < 0 ? text.length : lineEnd;
-    } else if (text.startsWith("/*", index)) {
+      end = lineEnd < 0 ? textLen : lineEnd;
+    } else if (nextCode === 0x2a /* '*' */) {
       const blockEnd = text.indexOf("*/", index + 2);
       if (blockEnd < 0) return [{ invalid: true }];
       end = blockEnd + 2;
+    } else {
+      index += 1;
+      continue;
     }
-    if (end < 0) continue;
     const comment = text.slice(index, end);
     if (isDirectiveComment(comment)) {
       while (leafRanges[previousLeaf + 1] && leafRanges[previousLeaf + 1]!.end <= index) {
@@ -412,17 +458,17 @@ function semanticDirectiveComments(sourceFile: SourceFile): unknown[] {
       let nextLeaf = previousLeaf + 1;
       while (leafRanges[nextLeaf] && leafRanges[nextLeaf]!.start < end) nextLeaf += 1;
       const previousEnd = previousLeaf < 0 ? 0 : leafRanges[previousLeaf]!.end;
-      const nextStart = leafRanges[nextLeaf]?.start ?? text.length;
+      const nextStart = leafRanges[nextLeaf]?.start ?? textLen;
       directives.push({
-        afterSyntax: canonicalSyntaxGap(text.slice(end, nextStart)),
-        beforeSyntax: canonicalSyntaxGap(text.slice(previousEnd, index)),
+        afterSyntax: canonicalSyntaxGapRange(text, end, nextStart),
+        beforeSyntax: canonicalSyntaxGapRange(text, previousEnd, index),
         line: sourceFile.getLineAndCharacterOfPosition(index).line,
         nextLeaf,
         previousLeaf,
         text: comment,
       });
     }
-    index = end - 1;
+    index = end;
   }
   return directives;
 }
@@ -435,43 +481,84 @@ class SemanticCompilerSession {
   });
   private nextFileId = 0;
 
-  parse(text: string, extension: string): { digest: string; valid: boolean } {
+  parseBatch(
+    snippets: ReadonlyArray<{ extension: string; text: string }>,
+  ): Map<string, { digest: string; valid: boolean }> {
+    const results = new Map<string, { digest: string; valid: boolean }>();
     const writeFile = this.fileSystem.writeFile;
-    if (!writeFile) return { digest: "", valid: false };
-    const fileName = `${COMPILER_VIRTUAL_ROOT}/snippet-${this.nextFileId}${extension}`;
-    this.nextFileId += 1;
-    writeFile(fileName, text);
+    if (!writeFile || snippets.length === 0) return results;
+
+    const entries: Array<{ key: string; fileName: string; text: string }> = [];
+    const seen = new Set<string>();
+    for (const snippet of snippets) {
+      const key = `${snippet.extension}\0${snippet.text}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const fileName = `${COMPILER_VIRTUAL_ROOT}/snippet-${this.nextFileId}${snippet.extension}`;
+      this.nextFileId += 1;
+      writeFile(fileName, snippet.text);
+      entries.push({ key, fileName, text: snippet.text });
+    }
+
     try {
-      const snapshot = this.api.updateSnapshot({ openFiles: [fileName] });
+      const snapshot = this.api.updateSnapshot({
+        openFiles: entries.map((entry) => entry.fileName),
+      });
       try {
-        const project = snapshot.getDefaultProjectForFile(fileName);
-        const sourceFile = project?.program.getSourceFile(fileName);
-        if (
-          !project ||
-          !sourceFile ||
-          project.program.getSyntacticDiagnostics(fileName).length > 0
-        ) {
-          return { digest: "", valid: false };
+        const projects = snapshot.getProjects();
+        const singleProject = projects.length === 1 ? projects[0] : undefined;
+        const singleProgramSyntacticallyClean =
+          singleProject !== undefined &&
+          singleProject.program.getSyntacticDiagnostics().length === 0;
+        for (const entry of entries) {
+          const project = singleProject ?? snapshot.getDefaultProjectForFile(entry.fileName);
+          const sourceFile = project?.program.getSourceFile(entry.fileName);
+          if (
+            !project ||
+            !sourceFile ||
+            (!singleProgramSyntacticallyClean &&
+              project.program.getSyntacticDiagnostics(entry.fileName).length > 0)
+          ) {
+            results.set(entry.key, { digest: "", valid: false });
+            return results;
+          }
+          const literalRanges: TextRange[] = [];
+          const leafRanges: TextRange[] = [];
+          const ast = canonicalAstNodeAndRanges(
+            sourceFile,
+            sourceFile,
+            sourceFile.getStart(sourceFile),
+            literalRanges,
+            leafRanges,
+          );
+          const directives = semanticDirectiveCommentsFromRanges(
+            sourceFile,
+            literalRanges,
+            leafRanges,
+          );
+          if (directives.some((directive) => asRecord(directive).invalid === true)) {
+            results.set(entry.key, { digest: "", valid: false });
+            return results;
+          }
+          // Keys of the payload and each directive entry are constructed in
+          // ascending code-unit order, and `ast` contains only arrays and primitives.
+          results.set(entry.key, {
+            digest: sha256(
+              JSON.stringify({
+                ast,
+                directives,
+                shebang: getShebang(entry.text) ?? null,
+              }),
+            ),
+            valid: true,
+          });
         }
-        const directives = semanticDirectiveComments(sourceFile);
-        if (directives.some((directive) => asRecord(directive).invalid === true)) {
-          return { digest: "", valid: false };
-        }
-        return {
-          digest: sha256(
-            stableJson({
-              ast: canonicalAstNode(sourceFile, sourceFile),
-              directives,
-              shebang: getShebang(text) ?? null,
-            }),
-          ),
-          valid: true,
-        };
+        return results;
       } finally {
         snapshot.dispose();
       }
     } catch {
-      return { digest: "", valid: false };
+      return new Map();
     }
   }
 
@@ -493,94 +580,81 @@ function canonicalJson(text: string): string | null {
   let inString = false;
   let escaped = false;
   let canonical = "";
-  for (const character of text) {
+  let runStart = -1;
+  const len = text.length;
+  for (let index = 0; index < len; index += 1) {
+    const code = text.charCodeAt(index);
     if (inString) {
-      canonical += character;
       if (escaped) {
         escaped = false;
-      } else if (character === "\\") {
+      } else if (code === 0x5c /* '\\' */) {
         escaped = true;
-      } else if (character === '"') {
+      } else if (code === 0x22 /* '"' */) {
         inString = false;
       }
       continue;
     }
-    if (character === '"') {
+    if (code === 0x22 /* '"' */) {
       inString = true;
-      canonical += character;
+      if (runStart < 0) runStart = index;
       continue;
     }
-    if (!/\s/.test(character)) canonical += character;
+    if (isWhitespaceCharCode(code, text, index)) {
+      if (runStart >= 0) {
+        canonical += text.slice(runStart, index);
+        runStart = -1;
+      }
+      continue;
+    }
+    if (runStart < 0) runStart = index;
   }
+  if (runStart >= 0) canonical += text.slice(runStart, len);
   return canonical;
 }
 
-function semanticHunksForFile(
-  filename: string,
-  status: "modified" | "added",
-  hunks: readonly ParsedHunk[],
-  compiler: SemanticCompilerSession,
-): FileSemanticResult {
-  const extension = extname(filename).toLowerCase();
-  if (TYPESCRIPT_EXTENSIONS.has(extension)) {
-    if (
-      hunks.length !== 1 ||
-      (status === "added"
-        ? hunks[0]?.oldStart !== 0 || hunks[0]?.newStart !== 1
-        : hunks[0]?.oldStart !== 1 || hunks[0]?.newStart !== 1)
-    ) {
-      return { eligible: false, reason: "lexical_ambiguity", value: null };
-    }
-    const semanticHunks = [];
-    for (const hunk of hunks) {
-      const oldAst = compiler.parse(hunk.oldText, extension);
-      const newAst = compiler.parse(hunk.newText, extension);
-      if (!oldAst.valid || !newAst.valid) {
-        return { eligible: false, reason: "lexical_ambiguity", value: null };
-      }
-      semanticHunks.push({
-        sourceAnchor: status === "added" ? hunk.newStart : hunk.oldStart,
-        old: oldAst.digest,
-        new: newAst.digest,
-      });
-    }
-    return { eligible: true, reason: "eligible", value: semanticHunks };
-  }
-  if (JSON_EXTENSIONS.has(extension)) {
-    const semanticHunks = [];
-    for (const hunk of hunks) {
-      const oldValue = hunk.oldText.trim() ? canonicalJson(hunk.oldText) : "";
-      const newValue = hunk.newText.trim() ? canonicalJson(hunk.newText) : "";
-      if (oldValue === null || newValue === null) {
-        return { eligible: false, reason: "invalid_json", value: null };
-      }
-      semanticHunks.push({
-        sourceAnchor: status === "added" ? hunk.newStart : hunk.oldStart,
-        old: oldValue,
-        new: newValue,
-      });
-    }
-    return { eligible: true, reason: "eligible", value: semanticHunks };
-  }
-  return { eligible: false, reason: "unsupported_language", value: null };
+interface PreparedSemanticFileBase {
+  filename: string;
+  status: "modified" | "added";
+  baseMode: string | null;
+  baseType: string | null;
+  headMode: string | null;
+  headType: string | null;
 }
 
-function semanticFile(value: unknown, compiler: SemanticCompilerSession): FileSemanticResult {
+type PreparedSemanticFile =
+  | {
+      eligible: false;
+      reason: ReviewSemanticEligibilityReason;
+    }
+  | {
+      eligible: true;
+      kind: "ready";
+      value: PreparedSemanticFileBase & { hunks: unknown[] };
+    }
+  | {
+      eligible: true;
+      kind: "typescript";
+      base: PreparedSemanticFileBase;
+      extension: string;
+      hunk: ParsedHunk;
+    };
+
+function prepareSemanticFile(value: unknown): PreparedSemanticFile {
   const file = asRecord(value);
   const filename = stringValue(file.filename);
   const previousFilename = stringValue(file.previous_filename);
   const status = normalizedStatus(file.status);
   const patch = stringValue(file.patch);
-  if (!filename) return { eligible: false, reason: "malformed_patch", value: null };
+  if (!filename) return { eligible: false, reason: "malformed_patch" };
   if (previousFilename || status === "renamed") {
-    return { eligible: false, reason: "renamed_file", value: null };
+    return { eligible: false, reason: "renamed_file" };
   }
-  if (status === "deleted") return { eligible: false, reason: "deleted_file", value: null };
+  if (status === "deleted") return { eligible: false, reason: "deleted_file" };
   if (status !== "modified" && status !== "added") {
-    return { eligible: false, reason: "unsupported_status", value: null };
+    return { eligible: false, reason: "unsupported_status" };
   }
   if (file.treeModesComplete !== true) {
-    return { eligible: false, reason: "incomplete_file_modes", value: null };
+    return { eligible: false, reason: "incomplete_file_modes" };
   }
   const baseMode = stringValue(file.baseMode);
   const baseType = stringValue(file.baseType);
@@ -593,23 +667,23 @@ function semanticFile(value: unknown, compiler: SemanticCompilerSession): FileSe
     (status === "modified" && !regularBlob(baseMode, baseType)) ||
     (status === "added" && (baseMode !== null || baseType !== null))
   ) {
-    return { eligible: false, reason: "unsupported_file_mode", value: null };
+    return { eligible: false, reason: "unsupported_file_mode" };
   }
-  if (!patch) return { eligible: false, reason: "missing_patch", value: null };
+  if (!patch) return { eligible: false, reason: "missing_patch" };
   if (patch.length > MAX_PATCH_CHARS) {
-    return { eligible: false, reason: "oversized_patch", value: null };
+    return { eligible: false, reason: "oversized_patch" };
   }
   if (patch.includes("[truncated ") || patch.includes("... truncated ")) {
-    return { eligible: false, reason: "truncated_patch", value: null };
+    return { eligible: false, reason: "truncated_patch" };
   }
   if (
     patch.includes("\0") ||
     /(?:^|\n)(?:Binary files .* differ|GIT binary patch)(?:\n|$)/.test(patch)
   ) {
-    return { eligible: false, reason: "binary_patch", value: null };
+    return { eligible: false, reason: "binary_patch" };
   }
   const hunks = parseUnifiedPatch(patch);
-  if (!hunks) return { eligible: false, reason: "malformed_patch", value: null };
+  if (!hunks) return { eligible: false, reason: "malformed_patch" };
   const additions = finiteCount(file.additions);
   const deletions = finiteCount(file.deletions);
   if (additions !== null || deletions !== null) {
@@ -619,27 +693,66 @@ function semanticFile(value: unknown, compiler: SemanticCompilerSession): FileSe
       (additions !== null && additions !== countedAdditions) ||
       (deletions !== null && deletions !== countedDeletions)
     ) {
-      return { eligible: false, reason: "truncated_patch", value: null };
+      return { eligible: false, reason: "truncated_patch" };
     }
   }
-  const semantic = semanticHunksForFile(filename, status, hunks, compiler);
-  if (!semantic.eligible) return semantic;
-  return {
-    eligible: true,
-    reason: "eligible",
-    value: {
-      filename,
-      status,
-      baseMode,
-      baseType,
-      headMode,
-      headType,
-      hunks: semantic.value,
-    },
+
+  const base: PreparedSemanticFileBase = {
+    filename,
+    status,
+    baseMode,
+    baseType,
+    headMode,
+    headType,
   };
+  const extension = extname(filename).toLowerCase();
+  if (TYPESCRIPT_EXTENSIONS.has(extension)) {
+    if (
+      hunks.length !== 1 ||
+      (status === "added"
+        ? hunks[0]?.oldStart !== 0 || hunks[0]?.newStart !== 1
+        : hunks[0]?.oldStart !== 1 || hunks[0]?.newStart !== 1)
+    ) {
+      return { eligible: false, reason: "lexical_ambiguity" };
+    }
+    return {
+      eligible: true,
+      kind: "typescript",
+      base,
+      extension,
+      hunk: hunks[0]!,
+    };
+  }
+  if (JSON_EXTENSIONS.has(extension)) {
+    const semanticHunks = [];
+    for (const hunk of hunks) {
+      const oldValue = hunk.oldText.trim() ? canonicalJson(hunk.oldText) : "";
+      const newValue = hunk.newText.trim() ? canonicalJson(hunk.newText) : "";
+      if (oldValue === null || newValue === null) {
+        return { eligible: false, reason: "invalid_json" };
+      }
+      semanticHunks.push({
+        sourceAnchor: status === "added" ? hunk.newStart : hunk.oldStart,
+        old: oldValue,
+        new: newValue,
+      });
+    }
+    return {
+      eligible: true,
+      kind: "ready",
+      value: {
+        ...base,
+        hunks: semanticHunks,
+      },
+    };
+  }
+  return { eligible: false, reason: "unsupported_language" };
 }
 
-function semanticCode(input: ReviewSemanticInput): {
+function semanticCode(
+  input: ReviewSemanticInput,
+  exactFiles: readonly unknown[],
+): {
   digest: string;
   eligible: boolean;
   reason: ReviewSemanticEligibilityReason;
@@ -661,40 +774,76 @@ function semanticCode(input: ReviewSemanticInput): {
     files.some((file) => finiteCount(asRecord(file).omitted) !== null)
   ) {
     return {
-      digest: sha256(stableJson((files ?? []).map(exactFileView))),
+      digest: sha256(stableJson(exactFiles)),
       eligible: false,
       reason: "incomplete_file_list",
     };
   }
-  const semanticFiles = [];
-  let compiler: SemanticCompilerSession;
-  try {
-    compiler = new SemanticCompilerSession();
-  } catch {
-    return {
-      digest: sha256(stableJson(files.map(exactFileView))),
-      eligible: false,
-      reason: "lexical_ambiguity",
-    };
+
+  const semanticFiles: Array<PreparedSemanticFileBase & { hunks: unknown[] }> = [];
+  const pendingTs: Array<Extract<PreparedSemanticFile, { kind: "typescript" }>> = [];
+  for (const file of files) {
+    const prepared = prepareSemanticFile(file);
+    if (!prepared.eligible) {
+      return {
+        digest: sha256(stableJson(exactFiles)),
+        eligible: false,
+        reason: prepared.reason,
+      };
+    }
+    if (prepared.kind === "ready") {
+      semanticFiles.push(prepared.value);
+    } else {
+      pendingTs.push(prepared);
+    }
   }
-  try {
-    for (const file of files) {
-      const result = semanticFile(file, compiler);
-      if (!result.eligible) {
+
+  if (pendingTs.length > 0) {
+    let compiler: SemanticCompilerSession;
+    try {
+      compiler = new SemanticCompilerSession();
+    } catch {
+      return {
+        digest: sha256(stableJson(exactFiles)),
+        eligible: false,
+        reason: "lexical_ambiguity",
+      };
+    }
+    let parsedSnippets: Map<string, { digest: string; valid: boolean }>;
+    try {
+      const snippets: Array<{ extension: string; text: string }> = [];
+      for (const item of pendingTs) {
+        snippets.push({ extension: item.extension, text: item.hunk.oldText });
+        snippets.push({ extension: item.extension, text: item.hunk.newText });
+      }
+      parsedSnippets = compiler.parseBatch(snippets);
+    } finally {
+      compiler.close();
+    }
+    for (const item of pendingTs) {
+      const oldAst = parsedSnippets.get(`${item.extension}\0${item.hunk.oldText}`);
+      const newAst = parsedSnippets.get(`${item.extension}\0${item.hunk.newText}`);
+      if (!oldAst?.valid || !newAst?.valid) {
         return {
-          digest: sha256(stableJson(files.map(exactFileView))),
+          digest: sha256(stableJson(exactFiles)),
           eligible: false,
-          reason: result.reason,
+          reason: "lexical_ambiguity",
         };
       }
-      semanticFiles.push(result.value);
+      semanticFiles.push({
+        ...item.base,
+        hunks: [
+          {
+            sourceAnchor: item.base.status === "added" ? item.hunk.newStart : item.hunk.oldStart,
+            old: oldAst.digest,
+            new: newAst.digest,
+          },
+        ],
+      });
     }
-  } finally {
-    compiler.close();
   }
-  semanticFiles.sort((left, right) =>
-    compareCodeUnits(String(asRecord(left).filename), String(asRecord(right).filename)),
-  );
+
+  semanticFiles.sort((left, right) => compareCodeUnits(left.filename, right.filename));
   return { digest: sha256(stableJson(semanticFiles)), eligible: true, reason: "eligible" };
 }
 
@@ -887,8 +1036,11 @@ export function reviewSemanticPriorReviewDigest(value: unknown): string | null {
 }
 
 export function createReviewSemanticRecord(input: ReviewSemanticInput): ReviewSemanticRecord {
-  const exactDigest = exactDiffDigest(input);
-  const code = semanticCode(input);
+  const exactFiles = (input.context.semanticPullFiles ?? input.context.pullFiles ?? []).map(
+    exactFileView,
+  );
+  const exactDigest = exactDiffDigest(input, exactFiles);
+  const code = semanticCode(input, exactFiles);
   const context = semanticContext(input);
   const eligible = code.eligible && context.complete;
   const eligibilityReason = code.eligible ? context.reason : code.reason;

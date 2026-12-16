@@ -1311,3 +1311,105 @@ test("post-lease revalidation catches prior review drift", () => {
     { hit: false, reason: "previous_review_changed" },
   );
 });
+
+test("batched multi-file mixed extensions preserve semantic invariance and fail closed on errors", () => {
+  const baseFiles = [
+    {
+      filename: "src/view.tsx",
+      status: "modified",
+      additions: 1,
+      deletions: 1,
+      patch:
+        "@@ -1 +1 @@\n-export const View = () => <div />;\n+export const View = () => <span />;",
+    },
+    {
+      filename: "src/helper.mjs",
+      status: "added",
+      additions: 1,
+      deletions: 0,
+      patch: "@@ -0,0 +1 @@\n+export const value = 1;",
+    },
+    {
+      filename: "src/config.json",
+      status: "modified",
+      additions: 1,
+      deletions: 1,
+      patch: '@@ -1 +1 @@\n-{"enabled": false}\n+{"enabled": true}',
+    },
+  ];
+  const reformattedFiles = [
+    {
+      filename: "src/view.tsx",
+      status: "modified",
+      additions: 2,
+      deletions: 1,
+      patch:
+        "@@ -1 +1,2 @@\n-export const View = () => <div />;\n+// ordinary comment\n+export const View = () =>   <span />;",
+    },
+    {
+      filename: "src/helper.mjs",
+      status: "added",
+      additions: 2,
+      deletions: 0,
+      patch: "@@ -0,0 +1,2 @@\n+/* note */\n+export const value = 1;",
+    },
+    {
+      filename: "src/config.json",
+      status: "modified",
+      additions: 3,
+      deletions: 1,
+      patch: '@@ -1 +1,3 @@\n-{"enabled":false}\n+{\n+  "enabled": true\n+}',
+    },
+  ];
+  const counts = (n: number) => ({
+    ...input().context.counts,
+    pullFiles: n,
+    pullFilesHydrated: n,
+  });
+
+  const first = record({
+    context: { pullFiles: baseFiles, counts: counts(baseFiles.length) },
+  });
+  const second = record({
+    context: { pullFiles: reformattedFiles, counts: counts(reformattedFiles.length) },
+  });
+  assert.equal(first.eligible, true);
+  assert.equal(second.eligible, true);
+  assert.equal(first.codeDigest, second.codeDigest);
+
+  const brokenBatch = record({
+    context: {
+      pullFiles: [
+        ...baseFiles,
+        {
+          filename: "src/broken.ts",
+          status: "modified",
+          additions: 1,
+          deletions: 1,
+          patch: "@@ -1 +1 @@\n-export const ok = 1;\n+export const ok = ;",
+        },
+      ],
+      counts: counts(baseFiles.length + 1),
+    },
+  });
+  assert.equal(brokenBatch.eligible, false);
+  assert.equal(brokenBatch.eligibilityReason, "lexical_ambiguity");
+
+  const mixedUnsupported = record({
+    context: {
+      pullFiles: [
+        ...baseFiles,
+        {
+          filename: "docs/notes.md",
+          status: "modified",
+          additions: 1,
+          deletions: 1,
+          patch: "@@ -1 +1 @@\n-old\n+new",
+        },
+      ],
+      counts: counts(baseFiles.length + 1),
+    },
+  });
+  assert.equal(mixedUnsupported.eligible, false);
+  assert.equal(mixedUnsupported.eligibilityReason, "unsupported_language");
+});

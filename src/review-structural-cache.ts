@@ -461,17 +461,35 @@ function structuralRelationTarget(value: unknown): unknown {
   };
 }
 
+const RELATED_ITEM_REGEX_CACHE = new Map<string, RegExp | null>();
+
+function relatedItemPattern(repo: string): RegExp | null {
+  const cached = RELATED_ITEM_REGEX_CACHE.get(repo);
+  if (cached !== undefined) return cached;
+  const [owner, name] = repo.split("/");
+  if (!owner || !name) {
+    if (RELATED_ITEM_REGEX_CACHE.size > 64) RELATED_ITEM_REGEX_CACHE.clear();
+    RELATED_ITEM_REGEX_CACHE.set(repo, null);
+    return null;
+  }
+  const escapedRepo = `${escapeRegExp(owner)}\\/${escapeRegExp(name)}`;
+  const pattern = new RegExp(
+    `github\\.com\\/${escapedRepo}\\/(?:issues|pull)\\/(\\d+)|(?<![\\w/])#(\\d+)\\b`,
+    "g",
+  );
+  if (RELATED_ITEM_REGEX_CACHE.size > 64) RELATED_ITEM_REGEX_CACHE.clear();
+  RELATED_ITEM_REGEX_CACHE.set(repo, pattern);
+  return pattern;
+}
+
 function relatedItemReference(value: unknown, repo: string, currentNumber: number): boolean {
   if (typeof value !== "string" || !value.trim()) return false;
-  const [owner, name] = repo.split("/");
-  if (!owner || !name) return false;
-  const escapedRepo = `${escapeRegExp(owner)}\\/${escapeRegExp(name)}`;
-  for (const match of value.matchAll(
-    new RegExp(
-      `github\\.com\\/${escapedRepo}\\/(?:issues|pull)\\/(\\d+)|(?<![\\w/])#(\\d+)\\b`,
-      "g",
-    ),
-  )) {
+  if (!value.includes("#") && !value.includes("github.com/")) return false;
+  const pattern = relatedItemPattern(repo);
+  if (!pattern) return false;
+  pattern.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(value)) !== null) {
     const number = Number(match[1] ?? match[2]);
     if (Number.isInteger(number) && number > 0 && number !== currentNumber) return true;
   }

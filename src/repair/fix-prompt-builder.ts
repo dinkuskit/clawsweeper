@@ -10,6 +10,40 @@ const FIX_ARTIFACT_ARRAY_LIMIT = 16;
 const FIX_ARTIFACT_OBJECT_KEY_LIMIT = 60;
 const REPOSITORY_CANDIDATE_LIMIT = 40;
 const REPOSITORY_SNIPPET_LIMIT = 12_000;
+const REPOSITORY_EXCERPT_CHAR_LIMIT = 3_200;
+const FIX_ARTIFACT_PRIORITY_KEYS = new Set([
+  "repo",
+  "cluster_id",
+  "source_prs",
+  "source_issues",
+  "repair_strategy",
+  "summary",
+  "pr_title",
+  "affected_surfaces",
+  "likely_files",
+  "validation_commands",
+  "changelog_required",
+  "review_findings",
+  "fix_plan",
+  "actions",
+]);
+const PROMPT_URL_KEY_PATTERN = /url|html_url|sha|oid|idempotency/;
+const PROMPT_LONG_TEXT_KEY_PATTERN =
+  /body|comment|review|evidence|log|stdout|stderr|diff|patch|transcript|message/;
+const TEST_FILE_PATTERN = /\.(test|spec)\.[cm]?[jt]sx?$/i;
+const TEXT_FILE_PATTERN = /\.(ts|tsx|js|jsx|mjs|cjs|md|mdx|json)$/i;
+const COMMON_DISCOVERY_TOKENS = new Set([
+  "support",
+  "supported",
+  "current",
+  "existing",
+  "validation",
+  "commands",
+  "summary",
+  "scope",
+  "error",
+  "errors",
+]);
 
 export function buildFixPrompt({
   fixArtifact,
@@ -156,25 +190,9 @@ function compactPromptValue(value: JsonValue, key = "", depth = 0): JsonValue {
   if (depth >= 5) return "[... nested artifact object omitted ...]";
 
   const entries = Object.entries(value as LooseRecord);
-  const priority = new Set([
-    "repo",
-    "cluster_id",
-    "source_prs",
-    "source_issues",
-    "repair_strategy",
-    "summary",
-    "pr_title",
-    "affected_surfaces",
-    "likely_files",
-    "validation_commands",
-    "changelog_required",
-    "review_findings",
-    "fix_plan",
-    "actions",
-  ]);
   const sorted = entries.sort(([left], [right]) => {
-    const leftPriority = priority.has(left) ? 0 : 1;
-    const rightPriority = priority.has(right) ? 0 : 1;
+    const leftPriority = FIX_ARTIFACT_PRIORITY_KEYS.has(left) ? 0 : 1;
+    const rightPriority = FIX_ARTIFACT_PRIORITY_KEYS.has(right) ? 0 : 1;
     return leftPriority - rightPriority;
   });
   const out: LooseRecord = {};
@@ -189,9 +207,9 @@ function compactPromptValue(value: JsonValue, key = "", depth = 0): JsonValue {
 
 function compactPromptString(value: string, key: string, depth: number) {
   const lowerKey = key.toLowerCase();
-  const limit = /url|html_url|sha|oid|idempotency/.test(lowerKey)
+  const limit = PROMPT_URL_KEY_PATTERN.test(lowerKey)
     ? 4096
-    : /body|comment|review|evidence|log|stdout|stderr|diff|patch|transcript|message/.test(lowerKey)
+    : PROMPT_LONG_TEXT_KEY_PATTERN.test(lowerKey)
       ? 1200
       : depth <= 1
         ? 2400
@@ -317,15 +335,18 @@ export function buildRepositoryContext({ fixArtifact, targetDir }: LooseRecord) 
     .split("\n")
     .map((line) => line.trim())
     .filter(Boolean);
-  const scoredCandidates = scoreRepositoryFiles({ files, fixArtifact }).slice(
-    0,
-    REPOSITORY_CANDIDATE_LIMIT,
-  );
-  const candidates = scoredCandidates.map((entry: JsonValue) => `${entry.file} (${entry.score})`);
+  const tokens = discoveryTokens(fixArtifact);
+  const scoredCandidates = scoreRepositoryFiles({
+    files,
+    fixArtifact,
+    tokens,
+    limit: REPOSITORY_CANDIDATE_LIMIT,
+  });
+  const candidates = scoredCandidates.map((entry) => `${entry.file} (${entry.score})`);
   const snippets = buildRepositorySnippets({
     targetDir,
     candidates: scoredCandidates.slice(0, 12),
-    fixArtifact,
+    tokens: tokens.slice(0, 40),
   });
   const packageScripts = readPackageScripts(targetDir);
   return [
@@ -342,9 +363,19 @@ export function buildRepositoryContext({ fixArtifact, targetDir }: LooseRecord) 
   ].join("\n");
 }
 
-function buildRepositorySnippets({ targetDir, candidates, fixArtifact }: LooseRecord) {
-  const tokens = discoveryTokens(fixArtifact).slice(0, 40);
-  const out: JsonValue[] = [];
+function buildRepositorySnippets({
+  targetDir,
+  candidates,
+  tokens,
+}: {
+  targetDir: string;
+  candidates: readonly { file: string; score: number }[];
+  tokens: readonly string[];
+}) {
+  const lowerTokens = tokens
+    .map((token) => token.toLowerCase())
+    .filter((token) => token.length >= 4);
+  const out: string[] = [];
   let renderedLength = 0;
   for (const candidate of candidates) {
     const pathname = path.join(targetDir, candidate.file);
@@ -352,7 +383,7 @@ function buildRepositorySnippets({ targetDir, candidates, fixArtifact }: LooseRe
     const stat = fs.statSync(pathname);
     if (!stat.isFile() || stat.size > 220_000) continue;
     const content = fs.readFileSync(pathname, "utf8");
-    const excerpt = focusedFileExcerpt(content, tokens);
+    const excerpt = focusedFileExcerpt(content, lowerTokens);
     if (!excerpt) continue;
     const rendered = `--- ${candidate.file} ---\n${excerpt}`;
     renderedLength += rendered.length + (out.length > 0 ? 2 : 0);
@@ -362,31 +393,43 @@ function buildRepositorySnippets({ targetDir, candidates, fixArtifact }: LooseRe
   return out.join("\n\n").slice(0, REPOSITORY_SNIPPET_LIMIT);
 }
 
-function focusedFileExcerpt(content: string, tokens: string[]) {
+function focusedFileExcerpt(content: string, lowerTokens: readonly string[]) {
   const lines = content.split(/\r?\n/);
-  const matched = new Set<number>();
-  const lowerTokens = tokens
-    .map((token) => token.toLowerCase())
-    .filter((token) => token.length >= 4);
   if (lowerTokens.length === 0)
     return renderSelectedExcerptLines(lines, firstLineIndexes(lines, 80));
+  const selected: number[] = [];
+  let lastSelected = -1;
+  let renderedLength = 0;
+  let previousRendered = -2;
+  let cutoffLine = -1;
   for (let index = 0; index < lines.length; index += 1) {
+    if (cutoffLine >= 0 && index - 8 > cutoffLine) break;
     const lower = lines[index]!.toLowerCase();
-    if (lowerTokens.some((token) => lower.includes(token))) {
-      for (
-        let line = Math.max(0, index - 8);
-        line <= Math.min(lines.length - 1, index + 18);
-        line += 1
-      ) {
-        matched.add(line);
+    let hit = false;
+    for (let tokenIdx = 0; tokenIdx < lowerTokens.length; tokenIdx += 1) {
+      if (lower.includes(lowerTokens[tokenIdx]!)) {
+        hit = true;
+        break;
+      }
+    }
+    if (!hit) continue;
+    const start = Math.max(lastSelected + 1, index - 8);
+    const end = Math.min(lines.length - 1, index + 18);
+    for (let line = start; line <= end; line += 1) {
+      selected.push(line);
+      lastSelected = line;
+      if (cutoffLine < 0) {
+        if (line !== previousRendered + 1) renderedLength += 4;
+        renderedLength += String(line + 1).length + 2 + lines[line]!.length + 1;
+        previousRendered = line;
+        if (renderedLength > REPOSITORY_EXCERPT_CHAR_LIMIT) cutoffLine = line;
       }
     }
   }
-  const selected =
-    matched.size > 0
-      ? [...matched].sort((left, right) => left - right)
-      : firstLineIndexes(lines, 80);
-  return renderSelectedExcerptLines(lines, selected);
+  return renderSelectedExcerptLines(
+    lines,
+    selected.length > 0 ? selected : firstLineIndexes(lines, 80),
+  );
 }
 
 function firstLineIndexes(lines: readonly string[], limit: number) {
@@ -403,12 +446,29 @@ function renderSelectedExcerptLines(lines: readonly string[], selected: readonly
     rendered.push(renderedLine);
     renderedLength += renderedLine.length + 1;
     previous = line;
-    if (renderedLength > 3_200) break;
+    if (renderedLength > REPOSITORY_EXCERPT_CHAR_LIMIT) break;
   }
   return rendered.join("\n");
 }
 
-function scoreRepositoryFiles({ files, fixArtifact }: LooseRecord) {
+function compareScoredFiles(
+  left: { file: string; score: number },
+  right: { file: string; score: number },
+): number {
+  return right.score - left.score || left.file.localeCompare(right.file);
+}
+
+function scoreRepositoryFiles({
+  files,
+  fixArtifact,
+  tokens,
+  limit,
+}: {
+  files: readonly string[];
+  fixArtifact: LooseRecord;
+  tokens: readonly string[];
+  limit: number;
+}) {
   const likelyFiles = (fixArtifact.likely_files ?? [])
     .map((entry: JsonValue) => String(entry).trim())
     .filter(Boolean);
@@ -416,8 +476,7 @@ function scoreRepositoryFiles({ files, fixArtifact }: LooseRecord) {
   const literalHints = likelyFiles
     .map(literalPathHint)
     .filter((entry: string) => entry.length >= 4);
-  const tokens = discoveryTokens(fixArtifact);
-  const out: JsonValue[] = [];
+  const top: Array<{ file: string; score: number }> = [];
   for (const file of files) {
     const lower = file.toLowerCase();
     let score = 0;
@@ -428,15 +487,27 @@ function scoreRepositoryFiles({ files, fixArtifact }: LooseRecord) {
     for (const token of tokens) {
       if (lower.includes(token)) score += 3;
     }
-    if (/\.(test|spec)\.[cm]?[jt]sx?$/i.test(file)) score += 2;
-    if (/\.(ts|tsx|js|jsx|mjs|cjs|md|mdx|json)$/i.test(file)) score += 1;
-    if (score > 0) out.push({ file, score });
+    if (TEST_FILE_PATTERN.test(file)) score += 2;
+    if (TEXT_FILE_PATTERN.test(file)) score += 1;
+    if (score <= 0) continue;
+    const entry = { file, score };
+    if (top.length < limit) {
+      top.push(entry);
+      if (top.length === limit) top.sort(compareScoredFiles);
+      continue;
+    }
+    const worst = top[limit - 1]!;
+    if (score < worst.score) continue;
+    if (score === worst.score && file.localeCompare(worst.file) >= 0) continue;
+    let insertAt = limit - 1;
+    while (insertAt > 0 && compareScoredFiles(entry, top[insertAt - 1]!) < 0) {
+      top[insertAt] = top[insertAt - 1]!;
+      insertAt -= 1;
+    }
+    top[insertAt] = entry;
   }
-  out.sort(
-    (left: JsonValue, right: JsonValue) =>
-      right.score - left.score || left.file.localeCompare(right.file),
-  );
-  return out;
+  if (top.length < limit) top.sort(compareScoredFiles);
+  return top;
 }
 
 function literalPathHint(value: JsonValue) {
@@ -447,18 +518,6 @@ function literalPathHint(value: JsonValue) {
 }
 
 function discoveryTokens(fixArtifact: LooseRecord) {
-  const common = new Set([
-    "support",
-    "supported",
-    "current",
-    "existing",
-    "validation",
-    "commands",
-    "summary",
-    "scope",
-    "error",
-    "errors",
-  ]);
   const text = [
     fixArtifact.summary,
     fixArtifact.pr_title,
@@ -469,7 +528,7 @@ function discoveryTokens(fixArtifact: LooseRecord) {
   const tokens = new Set<string>();
   for (const match of text.toLowerCase().matchAll(/[a-z][a-z0-9_-]{3,}/g)) {
     const token = match[0].replace(/[-_]/g, "");
-    if (token.length >= 4 && !common.has(token)) tokens.add(token);
+    if (token.length >= 4 && !COMMON_DISCOVERY_TOKENS.has(token)) tokens.add(token);
   }
   return [...tokens].slice(0, 80);
 }
