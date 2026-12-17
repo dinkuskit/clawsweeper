@@ -1,35 +1,32 @@
 #!/usr/bin/env node
-import { spawnSync } from "node:child_process";
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  readdirSync,
-  writeFileSync,
-} from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+import { LOCAL_CODEX_PROFILE } from "./codex-item-profile.js";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import {
-  changedFilesForCommit,
-  isReviewableCommitPath,
-  skippedNonCodeReport,
-} from "./commit-classifier.js";
-import { publishCheckFromReport, splitFrontMatter } from "./commit-checks.js";
-import { argBool, argNumber, argString, parseArgs, type Args } from "./clawsweeper-args.js";
+import { argNumber, argString, parseArgs, type Args } from "./clawsweeper-args.js";
 import { safeOutputTail } from "./clawsweeper-text.js";
-import { codexEnv, codexLoginConfig, codexModelArgs, PUBLIC_CODEX_MODEL } from "./codex-env.js";
-import { codexProcessErrorCode, runCodexProcess } from "./codex-process.js";
-import { runText } from "./command.js";
-import { ghRetryKind, ghRetryWaitMs } from "./github-retry.js";
+import { runAgentProcess } from "./agent-runner.js";
+import { codexEnv, codexLoginConfig, PUBLIC_CODEX_MODEL } from "./codex-env.js";
+import { codexProcessErrorCode } from "./codex-process.js";
+import { isUserFacingCommandError, runText, UserFacingCommandError } from "./command.js";
+import { localRepositoryProfileFor, type RepositoryProfile } from "./repository-profiles.js";
 import {
-  configuredRepositoryProfileFor,
-  DEFAULT_TARGET_REPO,
-  repositoryProfileFor,
-} from "./repository-profiles.js";
-
-export { isReviewableCommitPath } from "./commit-classifier.js";
+  assertActiveReviewOutputBudget,
+  assertTransientReviewOutputBudget,
+  createReviewOutputBudget,
+  createTransientReviewOutput,
+  discardOwnedSummaryOutput,
+  emitReviewFailureJson,
+  emitReviewOutput,
+  finalizeSummaryReviewOutput,
+  prepareRetainedReviewOutput,
+  produceReviewOutput,
+  readBoundedReviewResult,
+  reviewOutputItemBudget,
+  reviewOutputSelection,
+  writeReviewOutput,
+} from "./review-output-policy.js";
 
 interface CommitMetadata {
   sha: string;
@@ -48,9 +45,6 @@ interface CommitMetadata {
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const DEFAULT_CODEX_MODEL = PUBLIC_CODEX_MODEL;
-const DEFAULT_REASONING_EFFORT = "high";
-const DEFAULT_SERVICE_TIER = "";
-const COMMIT_REVIEW_CHECK_NAME = "ClawSweeper Commit Review";
 
 function run(command: string, commandArgs: string[], options: { cwd?: string } = {}): string {
   return runText(command, commandArgs, { cwd: options.cwd });
@@ -64,18 +58,6 @@ function assertSha(value: string, label = "sha"): string {
   const sha = value.trim();
   if (!/^[0-9a-f]{40}$/i.test(sha)) throw new Error(`Invalid ${label}: ${value}`);
   return sha.toLowerCase();
-}
-
-function repoSlug(targetRepo: string): string {
-  return repositoryProfileFor(targetRepo).slug;
-}
-
-export function commitReportRelativePath(targetRepo: string, sha: string): string {
-  return `records/${repoSlug(targetRepo)}/commits/${assertSha(sha)}.md`;
-}
-
-function artifactReportRelativePath(targetRepo: string, sha: string): string {
-  return join(repoSlug(targetRepo), "commits", `${assertSha(sha)}.md`);
 }
 
 function stripEmailIdentity(value: string): string {
@@ -299,33 +281,28 @@ function runCodex(options: {
   workDir: string;
   additionalPrompt: string;
   extraCodexConfig?: readonly string[];
+  resultFileBytes: number;
+  streamFileBytes?: number;
 }): string {
+  if (!Number.isSafeInteger(options.resultFileBytes) || options.resultFileBytes <= 0) {
+    throw new UserFacingCommandError("Local review result output requires a positive byte limit.");
+  }
   ensureDir(options.workDir);
-  const promptPath = join(options.workDir, `${options.sha}.prompt.md`);
+  rmSync(join(options.workDir, `${options.sha}.prompt.md`), { force: true });
   const outputPath = join(options.workDir, `${options.sha}.md`);
-  writeFileSync(
-    promptPath,
-    promptForCommit({
-      targetDir: options.targetDir,
-      targetRepo: options.targetRepo,
-      sha: options.sha,
-      baseSha: options.baseSha,
-      metadata: options.metadata,
-      additionalPrompt: options.additionalPrompt,
-    }),
-    "utf8",
-  );
   const codexConfig = [
-    `model_reasoning_effort="${options.reasoningEffort}"`,
     codexLoginConfig(),
     'approval_policy="never"',
     ...(options.extraCodexConfig ?? []),
   ];
-  if (options.serviceTier) codexConfig.splice(1, 0, `service_tier="${options.serviceTier}"`);
-  const result = runCodexProcess({
-    args: [
-      "exec",
-      ...codexModelArgs(options.model),
+  if (options.serviceTier) codexConfig.unshift(`service_tier="${options.serviceTier}"`);
+  const result = runAgentProcess({
+    scanSource: { kind: "committed", baseSha: options.baseSha, headSha: options.sha },
+    label: `commit-review-${options.sha}`,
+    prompt: promptForCommit(options),
+    model: options.model,
+    reasoningEffort: options.reasoningEffort,
+    codexExtraArgs: [
       ...codexConfig.flatMap((config) => ["-c", config]),
       "-C",
       options.targetDir,
@@ -333,12 +310,14 @@ function runCodex(options: {
       outputPath,
       "--sandbox",
       options.sandboxMode,
+      "--json",
       "-",
     ],
     cwd: options.targetDir,
     env: codexEnv({ ghToken: process.env.COMMIT_SWEEPER_TARGET_GH_TOKEN }),
-    input: readFileSync(promptPath, "utf8"),
     timeoutMs: options.timeoutMs,
+    ...(options.streamFileBytes === undefined ? {} : { outputFileBytes: options.streamFileBytes }),
+    outputLastMessageBytes: options.resultFileBytes,
   });
   if (result.error || result.status !== 0 || !existsSync(outputPath)) {
     const timeout = codexProcessErrorCode(result.error) === "ETIMEDOUT";
@@ -357,47 +336,7 @@ function runCodex(options: {
       timeout,
     });
   }
-  return stripMarkdownFence(readFileSync(outputPath, "utf8"));
-}
-
-function reviewCommand(args: Args): void {
-  const targetRepo = argString(args, "target_repo", DEFAULT_TARGET_REPO);
-  const targetDir = resolve(
-    argString(args, "target_dir", repositoryProfileFor(targetRepo).checkoutDir),
-  );
-  const sha = assertSha(argString(args, "commit_sha", ""));
-  const metadata = commitMetadata(targetDir, targetRepo, sha);
-  const baseSha = assertSha(argString(args, "base_sha", metadata.parents[0] ?? ""), "base sha");
-  const reportDir = resolve(argString(args, "report_dir", "records"));
-  const artifactMode = argBool(args, "artifact_mode");
-  const outputPath = artifactMode
-    ? join(reportDir, artifactReportRelativePath(targetRepo, sha))
-    : resolve(commitReportRelativePath(targetRepo, sha));
-  const additionalPrompt = argString(
-    args,
-    "additional_prompt",
-    process.env.COMMIT_SWEEPER_ADDITIONAL_PROMPT ?? "",
-  );
-  const markdown = ensureCommitReportTimestamps(
-    runCodex({
-      targetDir,
-      targetRepo,
-      sha,
-      baseSha,
-      metadata,
-      model: argString(args, "codex_model", DEFAULT_CODEX_MODEL),
-      reasoningEffort: argString(args, "codex_reasoning_effort", DEFAULT_REASONING_EFFORT),
-      sandboxMode: argString(args, "codex_sandbox", "danger-full-access"),
-      serviceTier: argString(args, "codex_service_tier", DEFAULT_SERVICE_TIER),
-      timeoutMs: argNumber(args, "codex_timeout_ms", 1_800_000),
-      workDir: resolve(argString(args, "work_dir", join(reportDir, ".codex"))),
-      additionalPrompt,
-    }),
-    metadata,
-  );
-  ensureDir(dirname(outputPath));
-  writeFileSync(outputPath, markdown.endsWith("\n") ? markdown : `${markdown}\n`, "utf8");
-  console.log(outputPath);
+  return stripMarkdownFence(readBoundedReviewResult(outputPath, options.resultFileBytes));
 }
 
 // GitHub credential env vars scrubbed before the offline local-review engine runs.
@@ -419,6 +358,32 @@ export const LOCAL_REVIEW_WEB_SEARCH_CONFIG = 'web_search="disabled"';
 // so both enforce the same "review COMMITTED work on a clean checkout" contract.
 export function dirtyWorktree(targetDir: string): string {
   return run("git", ["status", "--porcelain"], { cwd: targetDir }).trim();
+}
+
+export function localReviewRepositoryProfile(args: Args, targetDir: string): RepositoryProfile {
+  let targetRepo =
+    argString(args, "target_repo", "") ||
+    process.env.CLAWSWEEPER_TARGET_REPO ||
+    process.env.TARGET_REPO;
+  if (!targetRepo) {
+    try {
+      targetRepo = run("git", ["remote", "get-url", "origin"], { cwd: targetDir })
+        .replace(/.*github\.com[:/]/, "")
+        .replace(/\.git\s*$/, "")
+        .trim();
+    } catch {
+      throw new UserFacingCommandError(
+        "Local review needs a repository identity. Pass --target-repo <owner/repo> or configure a GitHub origin.",
+      );
+    }
+  }
+  try {
+    return localRepositoryProfileFor(targetRepo);
+  } catch (error) {
+    throw new UserFacingCommandError(
+      `${error instanceof Error ? error.message : String(error)}. Pass --target-repo <owner/repo>.`,
+    );
+  }
 }
 
 // Withhold every GitHub credential from an offline review engine. Shared by the offline
@@ -456,511 +421,154 @@ export function localReviewAdditionalPrompt(
 // Local, offline pre-PR review of a whole branch: reviews the committed range
 // merge-base(base, HEAD)..HEAD as a single unit, reusing the Commit Sweeper engine.
 // Conforms to the #253 replacement spec: clean checkout, unique run dir, no GitHub
-// token, and reject unsupported repos (never fall back to a foreign profile).
+// token, and target-owned guidance (never fall back to a foreign profile).
 function localReviewCommand(args: Args): void {
   const targetDir = resolve(argString(args, "target_dir", "."));
   const baseBranch = argString(args, "base", "main");
-  const reportDir = resolve(
-    argString(args, "report_dir", join(homedir(), ".clawsweeper-local-reviews")),
-  );
+  const outputSelection = reviewOutputSelection(args, { destinationFlag: "report_dir" });
+  const transientOutput =
+    outputSelection.retention === "none"
+      ? createTransientReviewOutput("clawsweeper-local-review-")
+      : null;
+  const reportDir = transientOutput?.path
+    ? dirname(transientOutput.path)
+    : resolve(argString(args, "report_dir", join(homedir(), ".clawsweeper-local-reviews")));
+  let retainedReviewOutput: ReturnType<typeof prepareRetainedReviewOutput> | null = null;
+  let retainedOutputFinalized = false;
 
-  // Spec: genuinely offline — withhold every GitHub credential from the review engine.
-  scrubGitHubCredentialEnv();
+  try {
+    // Spec: genuinely offline — withhold every GitHub credential from the review engine.
+    scrubGitHubCredentialEnv();
 
-  // Spec: committed-range review requires a clean checkout (no hidden staged/untracked work).
-  const dirtyTree = dirtyWorktree(targetDir);
-  if (dirtyTree) {
-    console.error(`[local-review] working tree not clean — commit or stash first:\n${dirtyTree}`);
-    process.exit(1);
-  }
-
-  const targetRepo =
-    argString(args, "target_repo", "") ||
-    run("git", ["remote", "get-url", "origin"], { cwd: targetDir })
-      .replace(/.*github\.com[:/]/, "")
-      .replace(/\.git\s*$/, "")
-      .trim();
-
-  // Spec: reject unsupported repos — never silently fall back to a foreign profile.
-  const profile = configuredRepositoryProfileFor(targetRepo);
-  if (!profile) {
-    console.error(
-      `[local-review] no review profile for '${targetRepo}'. Add a repository profile, or pass --target-repo <known-repo>.`,
-    );
-    process.exit(1);
-  }
-  const profileSlug = profile.slug;
-
-  // Range = merge-base(base, HEAD)..HEAD — the whole branch, reviewed as one unit.
-  const headSha = run("git", ["rev-parse", "HEAD"], { cwd: targetDir }).trim();
-  const baseSha = run("git", ["merge-base", baseBranch, "HEAD"], { cwd: targetDir }).trim();
-  if (!baseSha || baseSha === headSha) {
-    console.error(`[local-review] no commits on HEAD beyond ${baseBranch} — nothing to review.`);
-    process.exit(1);
-  }
-
-  const metadata = commitMetadata(targetDir, targetRepo, headSha, true);
-
-  // Spec: unique per-run dir so concurrent runs never collide on result paths.
-  const runDir = join(reportDir, `run-${headSha.slice(0, 8)}-${Date.now()}-${process.pid}`);
-  ensureDir(runDir);
-
-  // Spec: hard-enforce no GitHub access. The review prompt suggests `gh` for issue
-  // refs, and `gh` uses its own configured auth (token-env deletion can't stop it),
-  // so point it at an empty config dir — any `gh` the spawned reviewer runs finds
-  // no cached credentials. Belt-and-suspenders with Codex's read-only sandbox.
-  isolateGitHubConfigDir(runDir);
-
-  const additionalPrompt = localReviewAdditionalPrompt(baseSha, headSha, baseBranch);
-
-  console.error(
-    `[local-review] repo=${targetRepo} profile=${profileSlug} base=${baseBranch} range=${baseSha.slice(0, 8)}..${headSha.slice(0, 8)}`,
-  );
-
-  const markdown = ensureCommitReportTimestamps(
-    runCodex({
-      targetDir,
-      targetRepo,
-      sha: headSha,
-      baseSha,
-      metadata,
-      model: argString(args, "codex_model", DEFAULT_CODEX_MODEL),
-      reasoningEffort: argString(args, "codex_reasoning_effort", DEFAULT_REASONING_EFFORT),
-      sandboxMode: argString(args, "codex_sandbox", "read-only"),
-      serviceTier: argString(args, "codex_service_tier", DEFAULT_SERVICE_TIER),
-      timeoutMs: argNumber(args, "codex_timeout_ms", 1_800_000),
-      workDir: runDir,
-      additionalPrompt,
-      extraCodexConfig: [LOCAL_REVIEW_WEB_SEARCH_CONFIG],
-    }),
-    metadata,
-  );
-
-  const outputPath = join(runDir, "local-review.md");
-  writeFileSync(outputPath, markdown.endsWith("\n") ? markdown : `${markdown}\n`, "utf8");
-  console.error(`[local-review] report written to ${outputPath}`);
-  console.log(outputPath);
-}
-
-function commitShasArg(value: string): string[] {
-  return value
-    .split(/[\s,]+/)
-    .map((sha) => sha.trim())
-    .filter(Boolean)
-    .map((sha) => assertSha(sha));
-}
-
-function classifyCommand(args: Args): void {
-  const targetRepo = argString(args, "target_repo", DEFAULT_TARGET_REPO);
-  const targetDir = resolve(
-    argString(args, "target_dir", repositoryProfileFor(targetRepo).checkoutDir),
-  );
-  const artifactDir = resolve(argString(args, "artifact_dir", "skipped-commit-artifacts"));
-  const commits = commitShasArg(argString(args, "commit_shas", ""));
-  const review: string[] = [];
-  const skipped: string[] = [];
-  for (const sha of commits) {
-    const metadata = commitMetadata(targetDir, targetRepo, sha);
-    const changedFiles = changedFilesForCommit(targetDir, sha, metadata.parents);
-    if (changedFiles.some(isReviewableCommitPath)) {
-      review.push(sha);
-      continue;
+    // Spec: committed-range review requires a clean checkout (no hidden staged/untracked work).
+    const dirtyTree = dirtyWorktree(targetDir);
+    if (dirtyTree) {
+      throw new UserFacingCommandError(
+        `[local-review] working tree not clean — commit or stash first:\n${dirtyTree}`,
+      );
     }
-    const outputPath = join(artifactDir, artifactReportRelativePath(targetRepo, sha));
-    ensureDir(dirname(outputPath));
-    writeFileSync(
-      outputPath,
-      skippedNonCodeReport({ targetRepo, sha, metadata, changedFiles }),
-      "utf8",
+
+    const profile = localReviewRepositoryProfile(args, targetDir);
+    const targetRepo = profile.targetRepo;
+    const profileSlug = profile.slug;
+
+    // Range = merge-base(base, HEAD)..HEAD — the whole branch, reviewed as one unit.
+    const headSha = run("git", ["rev-parse", "HEAD"], { cwd: targetDir }).trim();
+    const baseSha = run("git", ["merge-base", baseBranch, "HEAD"], { cwd: targetDir }).trim();
+    if (!baseSha || baseSha === headSha) {
+      throw new UserFacingCommandError(
+        `[local-review] no commits on HEAD beyond ${baseBranch} — nothing to review.`,
+      );
+    }
+
+    const metadata = commitMetadata(targetDir, targetRepo, headSha, true);
+
+    // Spec: unique per-run dir so concurrent retained runs never collide.
+    const runDir =
+      transientOutput?.path ??
+      join(reportDir, `run-${headSha.slice(0, 8)}-${Date.now()}-${process.pid}`);
+    retainedReviewOutput = transientOutput
+      ? null
+      : prepareRetainedReviewOutput(runDir, outputSelection.retention as "summary" | "debug");
+    const itemOutputBudget = reviewOutputItemBudget(outputSelection.retention, 1);
+    const outputBudget = createReviewOutputBudget(runDir, outputSelection.retention, 1);
+
+    // Spec: hard-enforce no GitHub access. The review prompt suggests `gh` for issue
+    // refs, and `gh` uses its own configured auth (token-env deletion can't stop it),
+    // so point it at an empty config dir — any `gh` the spawned reviewer runs finds
+    // no cached credentials. Belt-and-suspenders with Codex's read-only sandbox.
+    isolateGitHubConfigDir(runDir);
+
+    const additionalPrompt = localReviewAdditionalPrompt(baseSha, headSha, baseBranch);
+
+    console.error(
+      `[local-review] repo=${targetRepo} profile=${profileSlug} base=${baseBranch} range=${baseSha.slice(0, 8)}..${headSha.slice(0, 8)}`,
     );
-    skipped.push(sha);
-  }
-  console.log(JSON.stringify({ review, skipped }, null, 2));
-}
 
-function publishCheckCommand(args: Args): void {
-  const targetRepo = argString(args, "target_repo", DEFAULT_TARGET_REPO);
-  const reportRepo = argString(
-    args,
-    "report_repo",
-    process.env.GITHUB_REPOSITORY ?? "openclaw/clawsweeper",
-  );
-  const reportPath = argString(args, "report_path", "");
-  if (!reportPath) throw new Error("Missing --report-path");
-  const markdown = readFileSync(reportPath, "utf8");
-  const { frontMatter } = splitFrontMatter(markdown);
-  const sha = assertSha(argString(args, "commit_sha", frontMatter.sha ?? ""));
-  const reportRelativePath =
-    argString(args, "report_relative_path", "") || commitReportRelativePath(targetRepo, sha);
-  publishCheckFromReport({
-    targetRepo,
-    reportRepo,
-    reportPath,
-    reportRelativePath,
-    sha,
-    checkName: argString(args, "check_name", COMMIT_REVIEW_CHECK_NAME),
-  });
-}
-
-function collectMarkdownFiles(dir: string): string[] {
-  if (!existsSync(dir)) return [];
-  const files: string[] = [];
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const path = join(dir, entry.name);
-    if (entry.isDirectory()) files.push(...collectMarkdownFiles(path));
-    else if (entry.isFile() && path.endsWith(".md")) files.push(path);
-  }
-  return files;
-}
-
-interface CommitReportSummary {
-  path: string;
-  sha: string;
-  repository: string;
-  author: string;
-  result: string;
-  confidence: string;
-  highestSeverity: string;
-  checkConclusion: string;
-  commitAuthoredAt: string;
-  commitCommittedAt: string;
-  reviewedAt: string;
-  sortTime: number;
-}
-
-interface CommitFindingDispatch {
-  sha: string;
-  targetRepo: string;
-  reportPath: string;
-  reportUrl: string;
-  highestSeverity: string;
-  checkConclusion: string;
-}
-
-function parseDateMs(value: string | undefined): number | undefined {
-  if (!value) return undefined;
-  const ms = Date.parse(value);
-  return Number.isFinite(ms) ? ms : undefined;
-}
-
-export function parseCommitReportSince(value: string, now = new Date()): Date {
-  const trimmed = value
-    .trim()
-    .toLowerCase()
-    .replace(/^last\s+/, "");
-  if (!trimmed) throw new Error("Missing --since value");
-  const match = trimmed.match(
-    /^(\d+(?:\.\d+)?)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|week|weeks)(?:\s+ago)?$/,
-  );
-  if (match) {
-    const amount = Number(match[1]);
-    const unit = match[2] ?? "";
-    const multiplier = unit.startsWith("m")
-      ? 60_000
-      : unit.startsWith("h")
-        ? 60 * 60_000
-        : unit.startsWith("d")
-          ? 24 * 60 * 60_000
-          : 7 * 24 * 60 * 60_000;
-    return new Date(now.getTime() - amount * multiplier);
-  }
-  const parsed = Date.parse(value);
-  if (Number.isFinite(parsed)) return new Date(parsed);
-  throw new Error(`Invalid --since value: ${value}`);
-}
-
-function commitReportTime(frontMatter: Record<string, string | string[] | undefined>): number {
-  return (
-    parseDateMs(frontMatter.commit_committed_at as string | undefined) ??
-    parseDateMs(frontMatter.commit_authored_at as string | undefined) ??
-    parseDateMs(frontMatter.reviewed_at as string | undefined) ??
-    0
-  );
-}
-
-function readCommitReportSummary(path: string): CommitReportSummary | undefined {
-  const markdown = readFileSync(path, "utf8");
-  const { frontMatter } = splitFrontMatter(markdown);
-  const sha = frontMatter.sha;
-  if (!sha || !/^[0-9a-f]{40}$/i.test(sha)) return undefined;
-  return {
-    path,
-    sha,
-    repository: frontMatter.repository ?? "unknown",
-    author: frontMatter.author ?? "unknown",
-    result: frontMatter.result ?? "unknown",
-    confidence: frontMatter.confidence ?? "unknown",
-    highestSeverity: frontMatter.highest_severity ?? "unknown",
-    checkConclusion: frontMatter.check_conclusion ?? "unknown",
-    commitAuthoredAt: frontMatter.commit_authored_at ?? "",
-    commitCommittedAt: frontMatter.commit_committed_at ?? "",
-    reviewedAt: frontMatter.reviewed_at ?? "",
-    sortTime: commitReportTime(frontMatter),
-  };
-}
-
-function isCommitReportPath(path: string): boolean {
-  return /(^|\/)commits\/[0-9a-f]{40}\.md$/i.test(path.replaceAll("\\", "/"));
-}
-
-function reportsCommand(args: Args): void {
-  const recordsDir = resolve(argString(args, "records_dir", "records"));
-  const since = typeof args.since === "string" ? parseCommitReportSince(args.since).getTime() : 0;
-  const repository = argString(args, "repo", "");
-  const author = argString(args, "author", "").toLowerCase();
-  const findingsOnly = argBool(args, "findings");
-  const nonCleanOnly = argBool(args, "non_clean");
-  const json = argBool(args, "json");
-  const reports = collectMarkdownFiles(recordsDir)
-    .filter(isCommitReportPath)
-    .map(readCommitReportSummary)
-    .filter((report): report is CommitReportSummary => Boolean(report))
-    .filter((report) => !since || report.sortTime >= since)
-    .filter((report) => !repository || report.repository === repository)
-    .filter((report) => !author || report.author.toLowerCase().includes(author))
-    .filter((report) => !findingsOnly || report.result === "findings")
-    .filter(
-      (report) =>
-        !nonCleanOnly ||
-        (report.result !== "nothing_found" && report.result !== "skipped_non_code"),
-    )
-    .sort((left, right) => right.sortTime - left.sortTime || left.sha.localeCompare(right.sha));
-
-  if (json) {
-    console.log(JSON.stringify(reports, null, 2));
-    return;
-  }
-
-  if (!reports.length) {
-    console.log("No commit reports matched.");
-    return;
-  }
-
-  console.log(`Found ${reports.length} commit report(s).`);
-  for (const report of reports) {
-    const time =
-      report.commitCommittedAt || report.commitAuthoredAt || report.reviewedAt || "unknown";
-    console.log(
-      [
-        report.sha.slice(0, 12),
-        report.result.padEnd(16),
-        report.highestSeverity.padEnd(8),
-        report.checkConclusion.padEnd(9),
-        time,
-        report.author,
-        relative(process.cwd(), report.path),
-      ].join("  "),
+    const markdown = ensureCommitReportTimestamps(
+      produceReviewOutput(
+        outputBudget,
+        {
+          paths: [join(runDir, `${headSha}.md`)],
+          maxBytes: itemOutputBudget.resultFileBytes,
+          maxFiles: 1,
+        },
+        () =>
+          runCodex({
+            targetDir,
+            targetRepo,
+            sha: headSha,
+            baseSha,
+            metadata,
+            model: argString(args, "codex_model", DEFAULT_CODEX_MODEL),
+            reasoningEffort: argString(
+              args,
+              "codex_reasoning_effort",
+              LOCAL_CODEX_PROFILE.reasoningEffort,
+            ),
+            sandboxMode: argString(args, "codex_sandbox", "read-only"),
+            serviceTier: argString(args, "codex_service_tier", LOCAL_CODEX_PROFILE.serviceTier),
+            timeoutMs: argNumber(args, "codex_timeout_ms", 1_800_000),
+            workDir: runDir,
+            additionalPrompt,
+            extraCodexConfig: [LOCAL_REVIEW_WEB_SEARCH_CONFIG],
+            resultFileBytes: itemOutputBudget.resultFileBytes,
+            streamFileBytes: itemOutputBudget.streamFileBytes,
+          }),
+      ),
+      metadata,
     );
-  }
-}
 
-function copyArtifactsCommand(args: Args): void {
-  const artifactDir = resolve(argString(args, "artifact_dir", "commit-artifacts"));
-  const recordsDir = resolve(argString(args, "records_dir", "records"));
-  let copied = 0;
-  for (const file of collectMarkdownFiles(artifactDir)) {
-    const relativePath = relative(artifactDir, file);
-    const destination = join(recordsDir, relativePath);
-    ensureDir(dirname(destination));
-    writeFileSync(destination, readFileSync(file, "utf8"), "utf8");
-    copied += 1;
-  }
-  console.log(`copied=${copied}`);
-}
-
-function boolString(value: string): boolean {
-  return /^(?:true|1|yes|on)$/i.test(value.trim());
-}
-
-function githubRunUrl(): string {
-  const server = process.env.GITHUB_SERVER_URL || "https://github.com";
-  const repository = process.env.GITHUB_REPOSITORY || "";
-  const runId = process.env.GITHUB_RUN_ID || "";
-  return repository && runId ? `${server}/${repository}/actions/runs/${runId}` : "";
-}
-
-function dispatchPayload(dispatch: CommitFindingDispatch, reportRepo: string): string {
-  return `${JSON.stringify({
-    event_type: "clawsweeper_commit_finding",
-    client_payload: {
-      target_repo: dispatch.targetRepo,
-      commit_sha: dispatch.sha,
-      report_repo: reportRepo,
-      report_path: dispatch.reportPath,
-      report_url: dispatch.reportUrl,
-      highest_severity: dispatch.highestSeverity,
-      check_conclusion: dispatch.checkConclusion,
-      source_run_url: githubRunUrl(),
-      enabled: true,
-    },
-  })}\n`;
-}
-
-function workflowDispatchArgs(
-  dispatch: CommitFindingDispatch,
-  reportRepo: string,
-  workflow: string,
-): string[] {
-  return [
-    "workflow",
-    "run",
-    workflow,
-    "--repo",
-    "PLACEHOLDER",
-    "-f",
-    "enabled=true",
-    "-f",
-    `target_repo=${dispatch.targetRepo}`,
-    "-f",
-    `commit_sha=${dispatch.sha}`,
-    "-f",
-    `report_repo=${reportRepo}`,
-    "-f",
-    `report_path=${dispatch.reportPath}`,
-    "-f",
-    `report_url=${dispatch.reportUrl}`,
-  ];
-}
-
-function sleepSync(ms: number): void {
-  if (ms <= 0) return;
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
-
-function dispatchFailureError(
-  options: { dispatch: CommitFindingDispatch; repairRepo: string },
-  result: { stdout?: string | null; stderr?: string | null; error?: Error },
-): Error & { stdout: string; stderr: string } {
-  const stdout = result.stdout ?? "";
-  const stderr = result.stderr ?? "";
-  const detail = stderr || stdout || result.error?.message || "unknown gh error";
-  return Object.assign(
-    new Error(`failed to dispatch ${options.dispatch.sha} to ${options.repairRepo}: ${detail}`),
-    { stdout, stderr },
-  );
-}
-
-function dispatchCommitFinding(options: {
-  dispatch: CommitFindingDispatch;
-  mode: string;
-  reportRepo: string;
-  repairRepo: string;
-  workflow: string;
-}): void {
-  const commandArgs =
-    options.mode === "repository_dispatch"
-      ? ["api", `repos/${options.repairRepo}/dispatches`, "--method", "POST", "--input", "-"]
-      : workflowDispatchArgs(options.dispatch, options.reportRepo, options.workflow).map((arg) =>
-          arg === "PLACEHOLDER" ? options.repairRepo : arg,
-        );
-  const maxAttempts = 3;
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    const result = spawnSync("gh", commandArgs, {
-      input:
-        options.mode === "repository_dispatch"
-          ? dispatchPayload(options.dispatch, options.reportRepo)
-          : undefined,
-      encoding: "utf8",
-      env: process.env,
-    });
-    if (result.status === 0) return;
-
-    const error = dispatchFailureError(options, result);
-    const retryKind = ghRetryKind(error);
-    if (attempt >= maxAttempts - 1 || retryKind === "none") throw error;
-
-    const waitMs = ghRetryWaitMs(retryKind, attempt);
-    console.warn(
-      `dispatch failed with ${retryKind} GitHub error; retrying in ${Math.round(waitMs / 1000)}s`,
-    );
-    sleepSync(waitMs);
-  }
-}
-
-function dispatchFindingsCommand(args: Args): void {
-  const enabled = argString(args, "enabled", "true");
-  if (!boolString(enabled)) {
-    console.log("commit finding dispatch disabled");
-    return;
-  }
-
-  const artifactDir = resolve(argString(args, "artifact_dir", "commit-artifacts"));
-  const repairRepo = argString(args, "repair_repo", "openclaw/clawsweeper");
-  const dispatchMode = argString(args, "dispatch_mode", "workflow_dispatch");
-  const repairWorkflow = argString(args, "repair_workflow", "repair-commit-finding-intake.yml");
-  const reportRepo = argString(
-    args,
-    "report_repo",
-    process.env.GITHUB_REPOSITORY || "openclaw/clawsweeper",
-  );
-  const reportBaseUrl = argString(
-    args,
-    "report_base_url",
-    `https://github.com/${reportRepo}/blob/main`,
-  );
-  const dryRun = argBool(args, "dry_run");
-  const dispatches: CommitFindingDispatch[] = [];
-
-  for (const file of collectMarkdownFiles(artifactDir).filter(isCommitReportPath)) {
-    const markdown = readFileSync(file, "utf8");
-    const { frontMatter } = splitFrontMatter(markdown);
-    if (frontMatter.result !== "findings") continue;
-    const sha = frontMatter.sha;
-    const targetRepo = frontMatter.repository;
-    if (!sha || !/^[0-9a-f]{40}$/i.test(sha) || !targetRepo) continue;
-    const artifactRelativePath = relative(artifactDir, file).replaceAll("\\", "/");
-    const reportPath = `records/${artifactRelativePath}`;
-    dispatches.push({
-      sha: sha.toLowerCase(),
-      targetRepo,
-      reportPath,
-      reportUrl: `${reportBaseUrl.replace(/\/$/, "")}/${reportPath}`,
-      highestSeverity: frontMatter.highest_severity ?? "unknown",
-      checkConclusion: frontMatter.check_conclusion ?? "neutral",
-    });
-  }
-
-  if (!dispatches.length) {
-    console.log("No commit finding reports to dispatch.");
-    return;
-  }
-
-  for (const dispatch of dispatches) {
-    if (dryRun) {
-      if (dispatchMode === "repository_dispatch") {
-        console.log(dispatchPayload(dispatch, reportRepo).trim());
-      } else {
-        const commandArgs = workflowDispatchArgs(dispatch, reportRepo, repairWorkflow).map((arg) =>
-          arg === "PLACEHOLDER" ? repairRepo : arg,
-        );
-        console.log(`gh ${commandArgs.join(" ")}`);
-      }
+    const outputPath = join(runDir, "local-review.md");
+    const report = markdown.endsWith("\n") ? markdown : `${markdown}\n`;
+    writeReviewOutput(outputBudget, outputPath, report, "report");
+    if (outputSelection.retention === "summary") {
+      finalizeSummaryReviewOutput(retainedReviewOutput!, [outputPath]);
+      retainedOutputFinalized = true;
+    } else if (retainedReviewOutput) {
+      assertActiveReviewOutputBudget(retainedReviewOutput);
     } else {
-      dispatchCommitFinding({
-        dispatch,
-        mode: dispatchMode,
-        reportRepo,
-        repairRepo,
-        workflow: repairWorkflow,
-      });
-      console.log(`dispatched ${dispatch.targetRepo}@${dispatch.sha} to ${repairRepo}`);
+      assertTransientReviewOutputBudget(runDir);
+    }
+    if (outputSelection.retention !== "none") {
+      console.error(`[local-review] report written to ${outputPath}`);
+    }
+    emitReviewOutput(
+      outputSelection,
+      /^result:\s*failed$/m.test(markdown) ? "failed" : "completed",
+      [
+        {
+          path: outputSelection.retention === "none" ? null : outputPath,
+          markdown,
+        },
+      ],
+    );
+  } finally {
+    transientOutput?.cleanup();
+    if (
+      retainedReviewOutput?.retention === "summary" &&
+      !retainedOutputFinalized &&
+      existsSync(retainedReviewOutput.path)
+    ) {
+      discardOwnedSummaryOutput(retainedReviewOutput);
     }
   }
 }
 
 export function main(argv = process.argv.slice(2)): void {
   const args = parseArgs(argv);
-  const command = args._[0] ?? "review";
-  if (command === "review") reviewCommand(args);
-  else if (command === "classify") classifyCommand(args);
-  else if (command === "publish-check") publishCheckCommand(args);
-  else if (command === "reports") reportsCommand(args);
-  else if (command === "copy-artifacts") copyArtifactsCommand(args);
-  else if (command === "dispatch-findings") dispatchFindingsCommand(args);
-  else if (command === "local-review") localReviewCommand(args);
-  else {
-    console.error(`Unknown command: ${command}`);
-    process.exit(1);
+  const command = args._[0] ?? "local-review";
+  try {
+    if (command === "local-review") localReviewCommand(args);
+    else throw new UserFacingCommandError(`Unknown command: ${command}`);
+  } catch (error) {
+    if (emitReviewFailureJson(args, error)) {
+      process.exitCode = 1;
+      return;
+    }
+    if (!isUserFacingCommandError(error)) throw error;
+    console.error(error.message);
+    process.exitCode = 1;
   }
 }
 

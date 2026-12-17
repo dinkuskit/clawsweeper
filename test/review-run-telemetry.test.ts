@@ -53,13 +53,32 @@ test("review observer attributes each review entry path without counting support
       ?.trigger_lane,
     "normal_backfill",
   );
-  assert.equal(
-    classifyReviewRun(run({ display_title: "Retry failed Codex reviews", event: "schedule" }))
-      ?.trigger_lane,
-    "recovery",
+  assert.deepEqual(
+    classifyReviewRun(
+      run({ display_title: "Review scheduled hot item openclaw/openclaw#674 rev 2" }),
+    ),
+    {
+      trigger_lane: "hot_intake",
+      trigger_origin: "schedule",
+      target_repo: "openclaw/openclaw",
+    },
+  );
+  assert.deepEqual(
+    classifyReviewRun(
+      run({ display_title: "Review scheduled normal item openclaw/openclaw#674 rev 2" }),
+    ),
+    {
+      trigger_lane: "normal_backfill",
+      trigger_origin: "schedule",
+      target_repo: "openclaw/openclaw",
+    },
   );
   assert.equal(
-    classifyReviewRun(run({ display_title: "Retry failed Codex reviews", event: "workflow_call" }))
+    classifyReviewRun(run({ display_title: "Retry failed Codex reviews", event: "schedule" })),
+    null,
+  );
+  assert.equal(
+    classifyReviewRun(run({ display_title: "Review ClawSweeper items", event: "workflow_call" }))
       ?.trigger_origin,
     "system",
   );
@@ -67,7 +86,38 @@ test("review observer attributes each review entry path without counting support
     classifyReviewRun(run({ display_title: "Apply default ClawSweeper closures" })),
     null,
   );
+  assert.equal(
+    classifyReviewRun(
+      run({
+        display_title:
+          "Review exact item openclaw/openclaw#674 rev 2 head aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      }),
+    ),
+    null,
+  );
   assert.equal(classifyReviewRun(run({ display_title: "Reconcile exact-review leases" })), null);
+});
+
+test("review observer classifies every manual run title", () => {
+  const cases = [
+    ["Review manual item", "exact_event", "manual"],
+    ["Review manual item [router-manual-key]", "exact_event", "command"],
+    ["Review manual batch [shards=4]", "exact_event", "manual"],
+    ["Review manual hot target", "hot_intake", "manual"],
+    ["Review manual target", "normal_backfill", "manual"],
+  ] as const;
+
+  for (const [displayTitle, triggerLane, triggerOrigin] of cases) {
+    assert.deepEqual(
+      classifyReviewRun(run({ display_title: displayTitle, event: "workflow_dispatch" })),
+      {
+        trigger_lane: triggerLane,
+        trigger_origin: triggerOrigin,
+        target_repo: null,
+      },
+      displayTitle,
+    );
+  }
 });
 
 test("review observer records bounded plan, item, and publication counts", () => {

@@ -17,17 +17,9 @@ export function compactText(value: unknown, maxLength: number) {
   return `${text.slice(0, headLength)}${marker}${text.slice(text.length - tailLength)}`;
 }
 
-export function escapeRegExp(value: unknown) {
-  return String(value ?? "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-export function slug(value: unknown, fallback = "unknown", maxLength = 120) {
-  return (
-    String(value ?? "")
-      .toLowerCase()
-      .replace(/[^a-z0-9_.-]+/g, "-")
-      .replace(/^-+|-+$/g, "")
-      .slice(0, maxLength)
-      .replace(/-+$/g, "") || fallback
+export function stripAnsi(text: string) {
+  return String(text ?? "").replace(
+    new RegExp(`${String.fromCharCode(27)}\\[[0-?]*[ -/]*[@-~]`, "g"),
+    "",
   );
 }

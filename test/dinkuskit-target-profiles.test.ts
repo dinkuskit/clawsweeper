@@ -2,15 +2,12 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
-import { resolveTargetRepoToolchain } from "../dist/repair/target-toolchain-config.js";
 import { repositoryProfileFor } from "../dist/repository-profiles.js";
 
 type TargetProfile = {
   target_repo?: string;
   checkout_dir?: string;
   apply_close_rules?: { issue?: string[]; pull_request?: string[] };
-  validation_commands?: string[];
-  changed_gate?: unknown;
 };
 
 const config = JSON.parse(
@@ -40,10 +37,8 @@ test("DinkusKit targets are explicit, collision-safe, and review-only", () => {
     assert.equal(matches.length, 1, `${target} must have one explicit profile`);
     assert.equal(matches[0]?.checkout_dir, `dinkuskit-${repo}`);
     assert.deepEqual(matches[0]?.apply_close_rules, { issue: [], pull_request: [] });
-    assert.deepEqual(matches[0]?.validation_commands, []);
-    assert.equal(matches[0]?.changed_gate, null);
     assert.equal(profile.checkoutDir, `dinkuskit-${repo}`);
-    assert.equal(resolveTargetRepoToolchain(target).packageManager, packageManager);
+    assert.equal(profile.packageManager, packageManager);
   }
 
   const dinkusCheckoutDirs = expected.map(({ repo }) => `dinkuskit-${repo}`);

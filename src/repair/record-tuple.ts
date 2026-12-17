@@ -1,4 +1,5 @@
-import { createHash } from "node:crypto";
+import { sha256 } from "../content-hash.ts";
+import { reportWithoutHydrationCache } from "../report-hydration-cache.ts";
 
 export type RecordTupleIdentity = {
   repository: string;
@@ -36,7 +37,7 @@ const VERSION_GROUPS = [
   ["reviewed_at", "last_full_review_at"],
   ["reconciled_at"],
   ["applied_at", "apply_checked_at"],
-  ["review_comment_synced_at", "review_comment_checked_at"],
+  ["review_comment_synced_at", "review_comment_checked_at", "automation_item_updated_at"],
   ["labels_synced_at"],
   ["failed_review_retry_last_at"],
 ] as const;
@@ -55,6 +56,13 @@ export function chooseRecordTupleWinner(options: {
   local: RecordTupleContents;
   remote: RecordTupleContents;
 }): RecordTupleWinner {
+  // A retired cache field cannot make an otherwise unchanged review conflict.
+  // Callers retain the original bytes separately for the authoritative CAS.
+  options = {
+    base: withoutHydrationCache(options.base),
+    local: withoutHydrationCache(options.local),
+    remote: withoutHydrationCache(options.remote),
+  };
   const localChanged = !recordTupleContentsEqual(options.base, options.local);
   const remoteChanged = !recordTupleContentsEqual(options.base, options.remote);
 
@@ -356,24 +364,6 @@ export function recordTupleContentsEqual(
   );
 }
 
-export function recordTupleIdentityForPath(path: string): RecordTupleIdentity | undefined {
-  const markdownMatch = /^records\/([^/]+)\/(?:items|closed|plans)\/([^/]+\.md)$/.exec(path);
-  if (markdownMatch) {
-    const repository = markdownMatch[1];
-    const filename = markdownMatch[2];
-    const number = filename ? /(?:^|-)(\d+)\.md$/.exec(filename)?.[1] : undefined;
-    return repository && number ? { repository, number } : undefined;
-  }
-  const packetMatch = /^records\/([^/]+)\/decision-packets\/(\d+)\.json$/.exec(path);
-  const repository = packetMatch?.[1];
-  const number = packetMatch?.[2];
-  return repository && number ? { repository, number } : undefined;
-}
-
-export function recordTupleMarkdownFileForPath(path: string): string | undefined {
-  return /^records\/[^/]+\/(?:items|closed|plans)\/([^/]+\.md)$/.exec(path)?.[1];
-}
-
 export function recordTuplePaths(
   identity: RecordTupleIdentity,
   markdownFiles: { item?: string; closed?: string; plan?: string } = {},
@@ -389,10 +379,6 @@ export function recordTuplePaths(
     plan: `${root}/plans/${markdownFiles.plan ?? fallback}`,
     packet: `${root}/decision-packets/${identity.number}.json`,
   };
-}
-
-export function recordTuplePathList(paths: RecordTuplePaths): string[] {
-  return [paths.item, paths.closed, paths.plan, paths.packet];
 }
 
 function inspectRecordTuple(tuple: RecordTupleContents, label: string): RecordTupleState {
@@ -453,7 +439,7 @@ function validatePacketReference(
     }
     return;
   }
-  if (pointer !== tuple.paths.packet) {
+  if (!recordPathsEqualIgnoringRepositoryCase(pointer, tuple.paths.packet)) {
     throw tupleError(tuple.paths, `${label} points to unexpected packet path ${pointer}`);
   }
   if (!/^[a-f0-9]{64}$/.test(digest)) {
@@ -462,7 +448,7 @@ function validatePacketReference(
   if (tuple.packet === null) {
     throw tupleError(tuple.paths, `${label} references a missing decision packet`);
   }
-  const actual = createHash("sha256").update(tuple.packet).digest("hex");
+  const actual = sha256(tuple.packet);
   if (actual !== digest) {
     throw tupleError(tuple.paths, `${label} decision packet digest mismatch`);
   }
@@ -495,12 +481,12 @@ function validatePacketSemantics(
     throw tupleError(tuple.paths, `${label} decision packet has malformed subject identity`);
   }
   if (
-    subject.repo.replace("/", "-") !== tuple.paths.repository ||
+    !repositoryNamesEqual(subject.repo.replace("/", "-"), tuple.paths.repository) ||
     String(subject.number) !== tuple.paths.number
   ) {
     throw tupleError(tuple.paths, `${label} decision packet belongs to another subject`);
   }
-  if (!source || source.reportPath !== primaryPath) {
+  if (!source || !recordPathsEqualIgnoringRepositoryCase(source.reportPath, primaryPath)) {
     throw tupleError(tuple.paths, `${label} decision packet points to another primary record`);
   }
   const primaryNumber = frontMatter.get("number");
@@ -508,9 +494,23 @@ function validatePacketSemantics(
   if (primaryNumber !== undefined && primaryNumber !== tuple.paths.number) {
     throw tupleError(tuple.paths, `${label} primary record has mismatched number`);
   }
-  if (primaryRepository !== undefined && primaryRepository !== subject.repo) {
+  if (primaryRepository !== undefined && !repositoryNamesEqual(primaryRepository, subject.repo)) {
     throw tupleError(tuple.paths, `${label} primary record has mismatched repository`);
   }
+}
+
+function repositoryNamesEqual(left: string, right: string): boolean {
+  return left.toLowerCase() === right.toLowerCase();
+}
+
+function recordPathsEqualIgnoringRepositoryCase(left: unknown, right: string): boolean {
+  if (typeof left !== "string") return false;
+  const normalize = (value: string) =>
+    value.replace(
+      /^records\/([^/]+)\//,
+      (_match, repository: string) => `records/${repository.toLowerCase()}/`,
+    );
+  return normalize(left) === normalize(right);
 }
 
 function parseFrontMatter(markdown: string): Map<string, string> {
@@ -651,4 +651,12 @@ function isObject(value: unknown): value is Record<string, unknown> {
 
 function tupleError(paths: RecordTuplePaths, detail: string): Error {
   return new RecordTupleError(`Invalid record tuple ${paths.key}: ${detail}`);
+}
+
+function withoutHydrationCache(tuple: RecordTupleContents): RecordTupleContents {
+  return {
+    ...tuple,
+    item: tuple.item === null ? null : reportWithoutHydrationCache(tuple.item),
+    closed: tuple.closed === null ? null : reportWithoutHydrationCache(tuple.closed),
+  };
 }

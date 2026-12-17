@@ -69,6 +69,18 @@ test("dispatch receipt gate keeps an older active run as owner", () => {
   );
 });
 
+test("dispatch receipt gate lets the oldest run proceed while a newer duplicate is pending", () => {
+  assert.equal(
+    runGate({
+      runs: [
+        { id: 300, display_title: EXPECTED_TITLE, status: "in_progress" },
+        { id: 301, display_title: EXPECTED_TITLE, status: "completed", conclusion: "success" },
+      ],
+    }),
+    "none",
+  );
+});
+
 test("dispatch receipt gate allows retry after failed owner and receipt-only success", () => {
   for (const requiredJobName of ["assist", "Plan and review cluster"]) {
     assert.equal(
@@ -98,6 +110,28 @@ test("dispatch receipt gate keeps a successfully executed worker as owner", () =
       ],
       jobs102: [{ name: "assist", conclusion: "success" }],
     }),
+    "owner",
+  );
+});
+
+test("dispatch receipt gate keeps a failed run with a successful worker job as owner", () => {
+  // Matches the TypeScript observer: a successful "Plan and review cluster"
+  // job owns the receipt even when a later job failed the aggregate run, so a
+  // duplicate planning pass cannot slip through behind a mixed-outcome owner.
+  assert.equal(
+    runGate(
+      {
+        runs: [
+          { id: 101, display_title: EXPECTED_TITLE, status: "completed", conclusion: "failure" },
+        ],
+        jobs101: [
+          { name: "Deduplicate command dispatch receipt", conclusion: "success" },
+          { name: "Plan and review cluster", conclusion: "success" },
+          { name: "Execute approved fix", conclusion: "failure" },
+        ],
+      },
+      "Plan and review cluster",
+    ),
     "owner",
   );
 });

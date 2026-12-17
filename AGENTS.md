@@ -3,19 +3,38 @@
 ClawSweeper is the conservative maintenance bot for OpenClaw repositories.
 Keep changes narrow, evidence-backed, and automation-safe.
 
+`AGENTS.md` is the canonical repository-wide coding-agent policy. Task-specific
+workflows under `.agents/skills/` are opt-in procedures and do not override this
+file. This repository does not currently maintain `AGENT.md`, `CLAUDE.md`, or
+Cursor aliases; agents that do not discover `AGENTS.md` automatically must be
+directed here rather than given a duplicated policy copy.
+
+## Design
+
+- Do not extract single-use helpers preemptively. Inline the logic at the call site unless the helper is reused, hides a genuinely complex boundary, or has a clear independent name that improves the caller.
+- Before adding complexity for a speculative or vanishingly unlikely race or security edge case, explain the concrete failure mode, likelihood, and complexity cost to the user and get their buy-in. Do not silently expand scope for theoretical robustness.
+- A review prompt never demands proof for a speculative race. At most, it asks the author to state the failure mode and its likelihood.
+- For a new rule here or in `prompts/`, cite the motivating incident (a PR, issue or commit) in the PR description, not in the rule. The rule must pass the deletion test: without it, a senior engineer does the wrong thing.
+- A rule has no "unless security, data or money" exception, and a rule added here deletes its copies in the prompts in the same PR.
+
 ## Structure
 
 - Main code: `src/clawsweeper.ts`.
-- Repair lane code: `src/repair/`; durable generated state lives in
-  `openclaw/clawsweeper-state`.
+- Repair lane code: `src/repair/`; canonical records live in the Cloudflare
+  Worker, ledger/assets blobs live in R2, and remaining operational state lives
+  in `openclaw/clawsweeper-state`.
 - Tests: `test/*.test.ts` and `test/repair/*.test.ts`; add new coverage to the
   narrowest matching test file instead of growing `test/clawsweeper.test.ts`.
 - Workflow: `.github/workflows/sweep.yml`.
 - Vision and product boundaries: `VISION.md`.
 - Explainer: `README.md`; state/dashboard repo: `../clawsweeper-state`.
-- Open/reviewed records in state repo:
+- Crabbox proof policy and generated skill ownership: `docs/crabbox-proof.md`.
+- Changelog: one-bullet fragments in `changelog.d/`, stitched into
+  `CHANGELOG.md` at release time; see
+  [`changelog.d/README.md`](changelog.d/README.md).
+- Open/reviewed records in the canonical Worker store:
   `records/<repo-slug>/items/<number>.md`.
-- Archived records in state repo:
+- Archived records in the canonical Worker store:
   `records/<repo-slug>/closed/<number>.md`.
 - Scratch/generated output: `.artifacts/`, `artifacts/`, `apply-report.json`.
 
@@ -25,23 +44,47 @@ not split reports into issue/PR subtrees.
 ## Operating Model
 
 - Review lane is proposal-only. It never closes GitHub items.
+- Ordinary PRs receive one automatic completed review after ten quiet minutes.
+  Later pushes, edits, reopen events, and scheduled passes require a new explicit
+  review request. Failed or stale-source attempts can finish the first review.
+  `clawsweeper:autofix` and `clawsweeper:automerge` no longer change review
+  admission; they only keep their close protection.
+- Maintainer-authored items and items labeled `maintainer` created from
+  2026-10-15 03:50 UTC are reviewed like everyone else's: a PR gets its one
+  automatic review. Older maintainer items need an explicit `@clawsweeper review`
+  request for their first review. Once an older issue has a verified completed
+  review, it can return on the ordinary issue schedule for record/comment-only
+  publication. Older maintainer PRs remain request-only.
+  Finish the work and validation first; request review only when it is needed.
+  Agents must not request reviews automatically or repeat a queued/running request.
+  An explicit review request stays open while the queue requeues its own review
+  after source drift, in place or from the publisher still holding the request's
+  publication; that retry continues the request. A finished or replaced
+  request, later PR changes after the answer, and scheduled PR passes need a new
+  request.
 - Apply lane mutates GitHub by syncing the durable Codex review comment and then
   closing only unchanged, high-confidence proposals.
 - Repository-specific rules live in `src/repository-profiles.ts`; ClawHub apply
   may close only PRs that are certainly implemented on `main`.
-- Worker concurrency is shard-level: each shard processes its selected items
-  sequentially. Maximum parallel Codex sessions equals `shard_count`, not
-  `batch_size * shard_count`.
-- `openclaw/clawsweeper-state` is the live status surface and generated state
-  store. Check current Actions and that repo before trusting local generated
+- Hosted review concurrency and batching belong to the shared exact-review
+  queue. Broad sweeps only admit candidates; they do not start per-run shards
+  or grant immediate-apply authority.
+- `openclaw/clawsweeper-state` is the live status surface and operational state
+  store; the Worker/R2 pair is authoritative for records, ledger, and assets.
+  Check current Actions and the canonical owner before trusting local generated
   timestamps.
-- When Peter asks about PRs outside `openclaw/clawsweeper`, treat the task as
+- When asked about PRs outside `openclaw/clawsweeper`, treat the task as
   monitoring/debugging how ClawSweeper workflows operate on that PR. Do not fix
   foreign PR branches directly; ClawSweeper repair/automerge workflows own those
   branch edits.
-- OpenClaw `CHANGELOG.md` is release-owned. Do not ask contributor PR authors,
-  repair workers, or automerge/autofix lanes to edit it during normal PR work.
-  Preserve release-note context in PR bodies and commit messages instead.
+- In `openclaw/openclaw`, `CHANGELOG.md` is release-owned. Do not ask contributor
+  PR authors, repair workers, or automerge/autofix lanes to edit it during normal
+  PR work. Preserve release-note context in PR bodies and commit messages instead.
+- In `openclaw/clawsweeper` itself, record a user-visible change as one new
+  `changelog.d/<pr-or-slug>.md` fragment holding a single bullet line. Do not
+  edit `CHANGELOG.md` or other PRs' fragments in normal PR work; the release
+  maintainer folds fragments in with `pnpm run changelog:stitch`, and
+  `pnpm run check:changelog` validates them.
 - When referencing GitHub issues or PRs in user-facing output, always include
   the full GitHub URL, not only `#12345`.
 
@@ -52,14 +95,62 @@ not split reports into issue/PR subtrees.
 - Do not run live apply/close commands unless Peter explicitly asks.
 - For apply-path repros, copy one report into a temp `items/` dir and pass
   `--skip-dashboard`, `--item-number`, and a temp `--closed-dir`.
-- Treat maintainer-authored and protected-label items as non-closeable.
+- Treat maintainer-authored and protected-label items as non-closeable, except
+  for `implemented_on_main` with its existing
+  source/history/release evidence and fresh apply guards (PRs additionally need
+  GitHub-verified merged same-repository fixing provenance and paired-issue
+  relationship checks; see `docs/implemented-on-main-close-policy.md`), and
+  the maintainer-approved metadata-only `oversized_pull_request` policy:
+  drafts, maintainer authorship, and the `maintainer` label do not exempt that
+  reason. Its explicit PR exemption labels, `size: accepted-large`, other
+  protected labels, live freshness checks, and apply gates still apply. The separate
+  scoped stale-PR exception is documented in
+  `docs/stalled-pr-close-policies.md`.
+- Leave canonical OpenClaw Mantis locale PRs open; their generated-PR publisher
+  owns freshness and auto-merge. See `docs/target-repositories.md` for identity scope.
 - Snapshot or `updated_at` drift blocks apply unless the only change is the
-  existing ClawSweeper review comment.
+  existing ClawSweeper review comment, or a ClawSweeper-recorded write for the
+  item (`docs/scheduler.md`) while the complete source/timeline/head/activity
+  receipt matches and no non-automation activity follows the review snapshot.
 - Open-but-locked issues can exist when stale automation locked a closed issue
   and the author later reopened it. These must be skipped, not allowed to crash
   the apply run.
 - Locked-comment 403s from GitHub are terminal apply skips, not retryable API
   failures.
+
+## PR Validation and Landing
+
+- Follow [one ClawSweeper review route](CONTRIBUTING.md#one-clawsweeper-review).
+  Resolve actionable findings together. Recheck the affected proof and review
+  after changes. A failed or incomplete run cannot fall back to an older pass.
+- At task kickoff, define the `pr-behavior-proof` contract for every
+  code-bearing PR: claim, exercised surface, scenario or fixture, command and
+  environment, observable result, artifact or trace, and limits. Run its
+  controlled real-behavior proof before opening even a draft PR; only Martin
+  may expressly approve an evidence-in-progress exception.
+- Keep that proof current in the PR body. Tests, CI, mocks, snapshots, lint,
+  typechecks, and clean review support the claim but never replace proof of a
+  changed runtime, workflow, queue, API, UI, package, or integration path. On
+  this Windows host, proof for those surfaces uses Docker-backed Crabbox
+  `local-container` and records the current head, provider, image, lease,
+  artifact, and limits. Use the narrowest meaningful proof first and broaden
+  it for shared or higher-risk behavior. Docs-only changes normally need
+  `git diff --check` and relevant link or command sanity instead.
+- The public dashboard is observer-only: it may display status and provide
+  view-only navigation to verified-public GitHub repository, item, workflow-run,
+  and job pages. Those canonical GET links are references, not action controls.
+  It never calls GitHub from the browser and never triggers or offers queue,
+  workflow, GitHub, DLQ, recovery, deploy, rollback, or other mutation controls.
+- Before merge or automerge, verify review coverage of the final change and
+  current PR evidence. Resolve contributor-facing blockers. Apply applicable
+  rating suggestions or explain exceptions in the PR body. Rating guidance
+  alone does not block merge. Never substitute a review for required checks,
+  independent approvals, proof or explicit merge authority.
+- Land only after the current review and status evidence is ready for
+  maintainer look, including `proof: sufficient` or `proof: override` when the
+  proof label applies. This does not replace the user's explicit merge approval
+  in the current conversation; agents must not merge or enable/execute
+  automerge without it.
 
 ## Commands
 
@@ -89,6 +180,13 @@ gh api repos/openclaw/clawsweeper/readme --jq '.content' | base64 --decode
 gh api graphql -f query='query { repository(owner:"openclaw", name:"openclaw") { issues(states: OPEN) { totalCount } pullRequests(states: OPEN) { totalCount } } }'
 ```
 
-For throughput/default tuning, inspect and update both `src/clawsweeper.ts` and
-`.github/workflows/sweep.yml`; continuation paths can otherwise keep stale
-defaults.
+For throughput/default tuning, start with `config/automation-limits.json` and
+[`docs/limits.md`](docs/limits.md). `scripts/check-limits.ts` identifies the
+derived docs, Worker values, and the `workflow_dispatch` literals that must stay
+aligned. Effective exact-review admission, publication, and batching overrides
+live in `dashboard/wrangler.toml`; owning fallback behavior lives in
+`dashboard/exact-review-queue.ts`. Update `.github/workflows/sweep.yml` or
+`src/clawsweeper.ts` only when the changed contract is actually owned there.
+
+Use [`docs/README.md`](docs/README.md) for the documentation map, lifecycle
+states, role ownership, and cross-surface update triggers.

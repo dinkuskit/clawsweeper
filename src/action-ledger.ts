@@ -1,8 +1,10 @@
-import { createHash } from "node:crypto";
+import { assertNoDuplicateJsonObjectKeys } from "./unique-json-object-keys.ts";
+import { sha256 } from "./content-hash.ts";
 import { isIP } from "node:net";
 import path from "node:path";
 
 import {
+  isNotFoundError,
   prepareSafeReadTarget,
   prepareSafeReadRoot,
   prepareSafeWriteTarget,
@@ -12,8 +14,8 @@ import {
   writeUtf8FileCreateOnlyNoFollow,
   type SafeWriteTarget,
   type SafeReadRoot,
-} from "./action-ledger-files.js";
-import { normalizeRepo, slugForRepo } from "./repository-profiles.js";
+} from "./action-ledger-files.ts";
+import { normalizeRepo, slugForRepo } from "./repository-identity.ts";
 
 export const ACTION_EVENT_SCHEMA = "clawsweeper.state-ledger-event.v1";
 
@@ -514,8 +516,6 @@ const HIGH_RISK_CREDENTIAL_FIELD_NAMES = new Set([
 ]);
 
 export type ActionEventAttributeKey = (typeof ACTION_EVENT_ATTRIBUTE_KEYS)[number];
-export type ActionEventType = (typeof ACTION_EVENT_TYPES)[keyof typeof ACTION_EVENT_TYPES];
-export type ActionEventFamily = keyof typeof ACTION_EVENT_FAMILIES;
 export type ActionEventPhaseType =
   (typeof ACTION_EVENT_PHASE_TYPES)[keyof typeof ACTION_EVENT_PHASE_TYPES];
 export type ActionEventStatus = (typeof ACTION_EVENT_STATUSES)[keyof typeof ACTION_EVENT_STATUSES];
@@ -807,9 +807,17 @@ export function actionEventShardRelativePath(
   shardCount?: number,
 ): string {
   assertRawActionEventShardInput(events, ACTION_EVENT_SHARD_FILE_LIMITS.maxEvents);
-  const normalizedIdentity = normalizeShardIdentity(identity);
   const normalizedEvents = normalizeShardEvents(events);
   if (normalizedEvents.length === 0) throw new Error("action event shard requires events");
+  return actionEventShardIdentityRelativePath(identity, shardIndex, shardCount);
+}
+
+function actionEventShardIdentityRelativePath(
+  identity: ActionEventShardIdentity,
+  shardIndex?: number,
+  shardCount?: number,
+): string {
+  const normalizedIdentity = normalizeShardIdentity(identity);
   if ((shardIndex === undefined) !== (shardCount === undefined)) {
     throw new Error("action event shard index and count must be provided together");
   }
@@ -838,7 +846,7 @@ export function actionEventShardRelativePath(
       : `${filenameBase}-part-${String(normalizedShardIndex).padStart(6, "0")}-of-${String(
           normalizedShardCount,
         ).padStart(6, "0")}`;
-  return path.join(
+  return path.posix.join(
     "ledger",
     "v1",
     "events",
@@ -857,8 +865,8 @@ export function actionEventShardImportBindingRelativePaths(identity: ActionEvent
 } {
   const digest = sha256(actionLedgerJson(normalizeShardIdentity(identity)));
   return {
-    reservation: path.join("ledger", "v1", "import-bindings", "shard-sets", `${digest}.json`),
-    completion: path.join(
+    reservation: path.posix.join("ledger", "v1", "import-bindings", "shard-sets", `${digest}.json`),
+    completion: path.posix.join(
       "ledger",
       "v1",
       "import-bindings",
@@ -994,39 +1002,12 @@ export function writeActionEventShards(
   );
 }
 
-export function readActionEvent(filePath: string): ActionEvent {
-  return readActionEventTarget(
-    prepareSafeReadTarget(path.dirname(filePath), path.basename(filePath), "action event"),
-  );
-}
-
-export function readActionEventShard(filePath: string): ActionEvent[] {
-  return readActionEventShardTarget(prepareActionEventShardReadTarget(filePath));
-}
-
 export function readActionEventShardAt(
   root: string | SafeReadRoot,
   relativePath: string,
 ): ActionEvent[] {
   return readActionEventShardTarget(
     prepareSafeReadTarget(root, relativePath, "action event shard"),
-  );
-}
-
-function prepareActionEventShardReadTarget(filePath: string): SafeWriteTarget {
-  const resolved = path.resolve(filePath);
-  const marker = `${path.sep}ledger${path.sep}v1${path.sep}events${path.sep}`;
-  const markerIndex = resolved.indexOf(marker);
-  if (markerIndex >= 0) {
-    const filesystemRoot = path.parse(resolved).root;
-    const rootPath =
-      markerIndex < filesystemRoot.length ? filesystemRoot : resolved.slice(0, markerIndex);
-    return prepareSafeReadTarget(rootPath, path.relative(rootPath, resolved), "action event shard");
-  }
-  return prepareSafeReadTarget(
-    path.dirname(resolved),
-    path.basename(resolved),
-    "action event shard",
   );
 }
 
@@ -1121,11 +1102,12 @@ function readOptionalImportBinding(root: SafeReadRoot, relativePath: string): st
   return readUtf8FileIfExistsNoFollow(target, ACTION_LEDGER_CANONICAL_JSON_LIMITS.maxBytes);
 }
 
-function parseActionEventShardImportReservation(
+export function parseActionEventShardImportReservation(
   content: string,
-  identity: ReturnType<typeof normalizeShardIdentity>,
+  identity: ActionEventShardIdentity | null,
   source: string,
 ): {
+  identity: ActionEventShardIdentity;
   shards: Array<{ path: string; replay_sha256: string }>;
 } {
   let value: unknown;
@@ -1140,6 +1122,7 @@ function parseActionEventShardImportReservation(
     producer?: unknown;
     shards?: unknown;
   };
+  identity = normalizeShardIdentity(identity ?? (reservation.producer as ActionEventShardIdentity));
   const shards = Array.isArray(reservation.shards)
     ? reservation.shards.map((entry) => {
         const shard = entry as { path?: unknown; replay_sha256?: unknown };
@@ -1171,10 +1154,26 @@ function parseActionEventShardImportReservation(
   ) {
     throw new Error(`invalid action event shard import transaction: ${source}`);
   }
-  return { shards };
+  // A reservation can only name its own complete, ordered producer part set.
+  // Hydration uses these paths for closure reads and staged exclusion.
+  for (const [index, shard] of shards.entries()) {
+    const part = /-part-(\d{6})-of-(\d{6})\.jsonl$/.exec(shard.path);
+    if (
+      (!part && shards.length !== 1) ||
+      (part && (Number(part[1]) !== index + 1 || Number(part[2]) !== shards.length)) ||
+      shard.path !==
+        actionEventShardIdentityRelativePath(
+          identity,
+          part ? index + 1 : undefined,
+          part ? shards.length : undefined,
+        ).replaceAll(path.sep, "/")
+    )
+      throw new Error(`invalid action event shard import transaction: ${source}`);
+  }
+  return { identity, shards };
 }
 
-function parseActionEventShardImportCompletion(
+export function parseActionEventShardImportCompletion(
   content: string,
   identity: ReturnType<typeof normalizeShardIdentity>,
   reservationSha256: string,
@@ -1200,48 +1199,6 @@ function parseActionEventShardImportCompletion(
   }
 }
 
-export function readSpooledActionEvents(
-  root: string | SafeReadRoot,
-  repository: string,
-): ActionEvent[] {
-  const safeRoot =
-    typeof root === "string" ? prepareSafeReadRoot(root, "action event spool") : root;
-  const normalizedRepository = requiredRepo(repository);
-  const relativeDirectory = path.join(
-    ".clawsweeper-repair",
-    "action-events",
-    actionEventSpoolRepositoryDirectory(normalizedRepository),
-  );
-  let entries;
-  try {
-    entries = readDirectoryEntriesNoFollow(
-      safeRoot,
-      relativeDirectory,
-      "action event spool",
-      ACTION_EVENT_SPOOL_READ_LIMITS.maxEntriesPerRepository,
-    );
-  } catch (error) {
-    if (isNotFoundError(error)) return [];
-    throw error;
-  }
-  const budget = createActionEventSpoolReadBudget();
-  for (const entry of entries) {
-    if (!entry.isFile()) {
-      throw new Error(
-        `refusing unsafe action event spool entry: ${path.join(relativeDirectory, entry.name)}`,
-      );
-    }
-    if (!entry.name.endsWith(".json")) continue;
-    const relativePath = path.join(relativeDirectory, entry.name);
-    const event = readActionEventTarget(
-      prepareSafeReadTarget(safeRoot, relativePath, "action event spool entry"),
-    );
-    assertCanonicalSpooledEventPath(event, relativePath, normalizedRepository);
-    retainSpooledActionEvent(budget, event);
-  }
-  return budget.events.sort(compareEvents);
-}
-
 export function readAllSpooledActionEvents(root: string | SafeReadRoot): ActionEvent[] {
   const safeRoot =
     typeof root === "string" ? prepareSafeReadRoot(root, "action event spool") : root;
@@ -1258,7 +1215,7 @@ export function readAllSpooledActionEvents(root: string | SafeReadRoot): ActionE
     if (isNotFoundError(error)) return [];
     throw error;
   }
-  const budget = createActionEventSpoolReadBudget();
+  const budget: ActionEventSpoolReadBudget = { events: [], producerKeys: new Set(), totalBytes: 0 };
   let repositoryCount = 0;
   for (const repositoryEntry of repositoryEntries) {
     if (
@@ -1311,10 +1268,6 @@ type ActionEventSpoolReadBudget = {
   totalBytes: number;
 };
 
-function createActionEventSpoolReadBudget(): ActionEventSpoolReadBudget {
-  return { events: [], producerKeys: new Set(), totalBytes: 0 };
-}
-
 function retainSpooledActionEvent(budget: ActionEventSpoolReadBudget, event: ActionEvent): void {
   if (budget.events.length >= ACTION_EVENT_SPOOL_READ_LIMITS.maxEvents) {
     throw new Error(
@@ -1341,16 +1294,7 @@ function retainSpooledActionEvent(budget: ActionEventSpoolReadBudget, event: Act
   budget.events.push(event);
 }
 
-function assertCanonicalSpooledEventPath(
-  event: ActionEvent,
-  relativePath: string,
-  expectedRepository?: string,
-): void {
-  if (expectedRepository && event.subject.repository !== expectedRepository) {
-    throw new Error(
-      `action event spool repository mismatch: ${event.subject.repository} != ${expectedRepository}`,
-    );
-  }
+function assertCanonicalSpooledEventPath(event: ActionEvent, relativePath: string): void {
   const canonicalPath = actionEventSpoolRelativePath(event.subject.repository, event.event_id);
   if (path.normalize(relativePath) !== path.normalize(canonicalPath)) {
     throw new Error(`action event spool path is not canonical: ${relativePath}`);
@@ -1564,11 +1508,7 @@ function normalizeAttributeScalar(
     if (typeof value !== "string") {
       throw new Error(`action event attribute ${key} must be machine-readable text`);
     }
-    const normalized = machineText(value, `action event attribute ${key}`);
-    if (containsConfidentialIdentifier(normalized)) {
-      throw new Error(`action event attribute ${key} contains a confidential identifier`);
-    }
-    return normalized;
+    return machineText(value, `action event attribute ${key}`);
   }
   throw new Error(`action event attribute has no value contract: ${key}`);
 }
@@ -1626,7 +1566,7 @@ function assertRawActionEventShardInput(events: readonly ActionEvent[], maxEvent
   }
 }
 
-function splitActionEventShardEvents(events: readonly ActionEvent[]): ActionEvent[][] {
+export function splitActionEventShardEvents(events: readonly ActionEvent[]): ActionEvent[][] {
   const shards: ActionEvent[][] = [];
   let current: ActionEvent[] = [];
   let currentBytes = 0;
@@ -1944,7 +1884,7 @@ function validateDirectActionEventShard(events: readonly ActionEvent[], filePath
   }
 }
 
-function readActionEventTarget(target: SafeWriteTarget): ActionEvent {
+export function readActionEventTarget(target: SafeWriteTarget): ActionEvent {
   return parseCanonicalActionEventFile(
     readUtf8FileNoFollow(target, ACTION_LEDGER_CANONICAL_JSON_LIMITS.maxBytes),
     target.path,
@@ -1971,127 +1911,12 @@ function parseCanonicalActionEventFile(content: string, source: string): ActionE
 }
 
 function parseCanonicalActionEventJson(content: string, source: string): ActionEvent {
-  assertNoDuplicateJsonObjectKeys(content, source);
+  assertNoDuplicateJsonObjectKeys(content, source, ACTION_LEDGER_CANONICAL_JSON_LIMITS);
   const event = validateActionEvent(JSON.parse(content) as unknown, source);
   if (actionLedgerJson(event) !== content) {
     throw new Error(`action event JSON is not canonical: ${source}`);
   }
   return event;
-}
-
-function assertNoDuplicateJsonObjectKeys(content: string, source: string): void {
-  let index = 0;
-  let nodes = 0;
-  const numberPattern = /-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/y;
-
-  const fail = (): never => {
-    throw new Error(`invalid action event JSON: ${source}`);
-  };
-  const skipWhitespace = (): void => {
-    while (index < content.length && /[\t\n\r ]/.test(content[index]!)) index += 1;
-  };
-  const parseString = (): string => {
-    if (content[index] !== '"') fail();
-    const start = index;
-    index += 1;
-    while (index < content.length) {
-      const character = content[index]!;
-      index += 1;
-      if (character === '"') {
-        try {
-          const value = JSON.parse(content.slice(start, index)) as unknown;
-          if (typeof value !== "string") fail();
-          return value as string;
-        } catch {
-          fail();
-        }
-      }
-      if (character === "\\") {
-        if (index >= content.length) fail();
-        index += 1;
-      } else if (character.charCodeAt(0) < 0x20) {
-        fail();
-      }
-    }
-    return fail();
-  };
-  const parseValue = (depth: number): void => {
-    nodes += 1;
-    if (
-      nodes > ACTION_LEDGER_CANONICAL_JSON_LIMITS.maxNodes ||
-      depth > ACTION_LEDGER_CANONICAL_JSON_LIMITS.maxDepth
-    ) {
-      throw new Error(`action event JSON exceeds canonical complexity limits: ${source}`);
-    }
-    skipWhitespace();
-    const character = content[index];
-    if (character === "{") {
-      index += 1;
-      skipWhitespace();
-      const keys = new Set<string>();
-      if (content[index] === "}") {
-        index += 1;
-        return;
-      }
-      while (index < content.length) {
-        const key = parseString();
-        if (keys.has(key)) {
-          throw new Error(`action event JSON contains a duplicate object key: ${source}`);
-        }
-        keys.add(key);
-        skipWhitespace();
-        if (content[index] !== ":") fail();
-        index += 1;
-        parseValue(depth + 1);
-        skipWhitespace();
-        if (content[index] === "}") {
-          index += 1;
-          return;
-        }
-        if (content[index] !== ",") fail();
-        index += 1;
-        skipWhitespace();
-      }
-      fail();
-    }
-    if (character === "[") {
-      index += 1;
-      skipWhitespace();
-      if (content[index] === "]") {
-        index += 1;
-        return;
-      }
-      while (index < content.length) {
-        parseValue(depth + 1);
-        skipWhitespace();
-        if (content[index] === "]") {
-          index += 1;
-          return;
-        }
-        if (content[index] !== ",") fail();
-        index += 1;
-      }
-      fail();
-    }
-    if (character === '"') {
-      parseString();
-      return;
-    }
-    for (const literal of ["true", "false", "null"]) {
-      if (content.startsWith(literal, index)) {
-        index += literal.length;
-        return;
-      }
-    }
-    numberPattern.lastIndex = index;
-    const match = numberPattern.exec(content);
-    if (!match) fail();
-    index = numberPattern.lastIndex;
-  };
-
-  parseValue(0);
-  skipWhitespace();
-  if (index !== content.length) fail();
 }
 
 export function validateActionEvent(value: unknown, source = "action event"): ActionEvent {
@@ -2524,7 +2349,7 @@ function canonicalizeJsonValue(
       }
     }
     const normalized: Record<string, unknown> = {};
-    for (const key of (ownKeys as string[]).sort(compareCanonicalKeys)) {
+    for (const key of (ownKeys as string[]).sort(compareLedgerText)) {
       if (rejectCredentialFields && highRiskCredentialField(key)) {
         throw new Error(
           `action event identity contains a high-risk credential field at ${location}`,
@@ -2663,10 +2488,6 @@ function validateCanonicalJsonComplexity(root: unknown): void {
   }
 }
 
-function compareCanonicalKeys(left: string, right: string): number {
-  return compareLedgerText(left, right);
-}
-
 function compareLedgerText(left: string, right: string): number {
   return Buffer.compare(Buffer.from(left, "utf8"), Buffer.from(right, "utf8"));
 }
@@ -2687,7 +2508,7 @@ function serializeCanonicalJson(value: unknown): string {
     throw new Error("action event data contains a non-JSON value");
   }
   const entries = Object.keys(value)
-    .sort(compareCanonicalKeys)
+    .sort(compareLedgerText)
     .map(
       (key) =>
         `${JSON.stringify(key)}:${serializeCanonicalJson((value as Record<string, unknown>)[key])}`,
@@ -2709,7 +2530,7 @@ function hasUnpairedSurrogate(value: string): boolean {
   return false;
 }
 
-function strictUtcCalendarDate(year: number, month: number, day: number): Date {
+export function strictUtcCalendarDate(year: number, month: number, day: number): Date {
   const calendar = new Date(0);
   calendar.setUTCHours(0, 0, 0, 0);
   calendar.setUTCFullYear(year, month - 1, day);
@@ -2724,10 +2545,6 @@ function highRiskCredentialField(value: string): boolean {
       normalized,
     )
   );
-}
-
-function sha256(value: string): string {
-  return createHash("sha256").update(value).digest("hex");
 }
 
 function containsConfidentialIdentifier(value: string): boolean {
@@ -2804,11 +2621,5 @@ function privateHost(value: string): boolean {
     (first === 169 && second === 254) ||
     (first === 192 && second === 168) ||
     (first === 172 && second >= 16 && second <= 31)
-  );
-}
-
-function isNotFoundError(error: unknown): boolean {
-  return (
-    error instanceof Error && "code" in error && (error as NodeJS.ErrnoException).code === "ENOENT"
   );
 }

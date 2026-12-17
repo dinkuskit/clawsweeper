@@ -6,26 +6,27 @@ import test from "node:test";
 
 import {
   SUPERSEDED_RE_REVIEW_REASON,
-  appendLedger,
   commentBodySha256,
-  dispatchClaimDecision,
-  dispatchClaimLookupKeys,
-  dispatchReceiptKeyMaterial,
   exactCommentVersionFastPathDecision,
   exactCommentVersionMatchesLive,
-  hasSuccessfulDispatchExecutionJob,
-  isGitHubAppIntegrationAuthError,
-  isAllowedMutationActor,
-  normalizeGitHubActor,
-  readLedger,
-  routerDispatchReceiptKey,
+  routedCommentSourceDeliveryId,
   selectCommentsForRouting,
   shouldSuppressProcessedCommentVersion,
   sortCommentsForRouting,
   supersededReReviewCommentVersions,
   summarizeChecks,
-  writeLedger,
 } from "../../dist/repair/comment-router-utils.js";
+import {
+  dispatchClaimLookupKeys,
+  dispatchReceiptKeyMaterial,
+  routerDispatchReceiptKey,
+} from "../../dist/repair/comment-router/dispatch.js";
+import {
+  isAllowedMutationActor,
+  isGitHubAppIntegrationAuthError,
+  normalizeGitHubActor,
+} from "../../dist/repair/comment-router/admission.js";
+import { appendLedger, readLedger, writeLedger } from "../../dist/repair/comment-router/ledger.js";
 import { forcedReplayCommandFields, readCommentRouterConfig } from "../../dist/repair/config.js";
 
 test("exact terminal comment versions short-circuit duplicate created deliveries", () => {
@@ -115,6 +116,84 @@ test("terminal cleanup requires the same live comment version", () => {
       body: `${body} now`,
     }),
     false,
+  );
+});
+
+test("command delivery identity follows only its authenticated exact comment version", () => {
+  const body = "@clawsweeper re-review";
+  const comment = {
+    id: 456,
+    updated_at: "2026-07-12T20:00:00Z",
+    body,
+  };
+  const event = {
+    authenticated: true,
+    commentId: 456,
+    commentUpdatedAt: comment.updated_at,
+    commentBodySha256: commentBodySha256(body),
+    sourceDeliveryId: "github-original-delivery",
+  };
+  const options = {
+    comment,
+    event,
+    priorClaim: null,
+    targetRepo: "openclaw/openclaw",
+  };
+
+  assert.equal(routedCommentSourceDeliveryId(options), "github-original-delivery");
+  assert.equal(
+    routedCommentSourceDeliveryId({
+      ...options,
+      comment: { ...comment, updated_at: "2026-07-12T20:01:00Z" },
+    }),
+    null,
+  );
+  assert.equal(
+    routedCommentSourceDeliveryId({ ...options, comment: { ...comment, body: `${body} edited` } }),
+    null,
+  );
+  assert.equal(
+    routedCommentSourceDeliveryId({
+      ...options,
+      event: { ...event, authenticated: false },
+    }),
+    null,
+  );
+  const priorClaim = {
+    repo: "openclaw/openclaw",
+    comment_id: "456",
+    comment_updated_at: comment.updated_at,
+    comment_body_sha256: commentBodySha256(body),
+    source_delivery_id: "github-durable-delivery",
+  };
+  assert.equal(
+    routedCommentSourceDeliveryId({
+      ...options,
+      event: { ...event, authenticated: false, sourceDeliveryId: null },
+      priorClaim,
+    }),
+    "github-durable-delivery",
+  );
+  assert.equal(
+    routedCommentSourceDeliveryId({
+      ...options,
+      comment: { ...comment, body: `${body} edited` },
+      event: { ...event, authenticated: false, sourceDeliveryId: null },
+      priorClaim,
+    }),
+    null,
+  );
+  assert.equal(
+    routedCommentSourceDeliveryId({
+      ...options,
+      priorClaim: {
+        ...priorClaim,
+        source_delivery_id: undefined,
+        source_delivery_conflict: true,
+      },
+    }),
+    null,
+    "an authenticated redelivery must never resurrect conflicted durable provenance",
   );
 });
 
@@ -532,18 +611,6 @@ test("forced replay claims survive ledger interruption without cross-attempt ali
   const recoveredClaim = claimFor(firstAttempt);
   assert.equal(recoveredClaim, restored.commands[0]);
   assert.equal(claimFor({ ...base, forced_replay: false, attempt_id: undefined }), null);
-  assert.deepEqual(
-    dispatchClaimDecision({
-      claim: recoveredClaim,
-      runs: [],
-      expectedTitle: `Review event item openclaw/openclaw#74499 [${routerDispatchReceiptKey(
-        firstAttempt,
-        recoveredClaim,
-      )}]`,
-      nowMs: Date.parse("2026-07-12T20:06:00Z"),
-    }),
-    { action: "wait", run: null },
-  );
 
   assert.equal(
     appendLedger(restored, [{ ...firstAttempt, attempt_id: "forced-replay-41002" }]),
@@ -609,18 +676,6 @@ test("refreshed forced replay claims survive bounded ledger trimming and restart
       dispatchClaimLookupKeys(entry).some((key) => forcedKeys.has(key)),
     ) ?? null;
   assert.equal(recoveredClaim?.attempt_id, forcedClaim.attempt_id);
-  assert.deepEqual(
-    dispatchClaimDecision({
-      claim: recoveredClaim,
-      runs: [],
-      expectedTitle: `Review event item openclaw/openclaw#74000 [${routerDispatchReceiptKey(
-        forcedClaim,
-        recoveredClaim,
-      )}]`,
-      nowMs: Date.parse("2026-07-12T20:06:00Z"),
-    }),
-    { action: "wait", run: null },
-  );
 });
 
 test("atomic ledger writes preserve the previous forced claim across interruption", (t) => {
@@ -663,18 +718,6 @@ test("atomic ledger writes preserve the previous forced claim across interruptio
   const restored = readLedger(ledgerPath);
   assert.equal(restored.commands.length, 1);
   assert.equal(restored.commands[0]?.attempt_id, forcedClaim.attempt_id);
-  assert.deepEqual(
-    dispatchClaimDecision({
-      claim: restored.commands[0],
-      runs: [],
-      expectedTitle: `Review event item openclaw/openclaw#74499 [${routerDispatchReceiptKey(
-        forcedClaim,
-        restored.commands[0],
-      )}]`,
-      nowMs: Date.parse("2026-07-12T20:06:00Z"),
-    }),
-    { action: "wait", run: null },
-  );
 });
 
 test("readLedger initializes only missing files and fails closed on torn state", (t) => {
@@ -745,13 +788,8 @@ test("readLedger fails closed on malformed claimed state before restart dispatch
 
   let dispatchReached = false;
   assert.throws(() => {
-    const restored = readLedger(ledgerPath);
+    readLedger(ledgerPath);
     dispatchReached = true;
-    dispatchClaimDecision({
-      claim: restored.commands[0] ?? null,
-      runs: [],
-      expectedTitle: "Review event item openclaw/openclaw#74499 [router-abc]",
-    });
   }, /requires a durable lookup identity/);
   assert.equal(dispatchReached, false);
 });
@@ -805,162 +843,6 @@ test("readLedger validates compact command entry structure", (t) => {
   assert.equal(readLedger(ledgerPath).commands.length, 2);
 });
 
-test("fresh dispatch claims wait for the Actions receipt visibility window", () => {
-  const claim = { processed_at: "2026-04-29T03:01:00Z" };
-
-  assert.deepEqual(
-    dispatchClaimDecision({
-      claim,
-      runs: [],
-      expectedTitle: "Review event item openclaw/openclaw#74499 [router-abc]",
-      nowMs: Date.parse("2026-04-29T03:04:00Z"),
-    }),
-    { action: "wait", run: null },
-  );
-});
-
-test("dispatch claims recover the exact Actions receipt created after the claim", () => {
-  const claim = { processed_at: "2026-04-29T03:01:00Z" };
-  const matchingRun = {
-    id: 991,
-    display_title: "Review event item openclaw/openclaw#74499 [router-abc]",
-    created_at: "2026-04-29T03:01:02Z",
-    status: "completed",
-    conclusion: "success",
-  };
-
-  assert.deepEqual(
-    dispatchClaimDecision({
-      claim,
-      runs: [
-        {
-          id: 990,
-          display_title: matchingRun.display_title,
-          created_at: "2026-04-29T02:59:00Z",
-        },
-        matchingRun,
-      ],
-      expectedTitle: matchingRun.display_title,
-      nowMs: Date.parse("2026-04-29T03:10:00Z"),
-    }),
-    { action: "recover", run: matchingRun },
-  );
-});
-
-test("dispatch claims wait for active receipts and retry terminal failures", () => {
-  const claim = { processed_at: "2026-04-29T03:01:00Z" };
-  const expectedTitle = "Review event item openclaw/openclaw#74499 [router-abc]";
-  const run = {
-    id: 991,
-    display_title: expectedTitle,
-    created_at: "2026-04-29T03:01:02Z",
-  };
-
-  assert.deepEqual(
-    dispatchClaimDecision({
-      claim,
-      runs: [{ ...run, status: "in_progress", conclusion: null }],
-      expectedTitle,
-      nowMs: Date.parse("2026-04-29T03:10:00Z"),
-    }),
-    { action: "wait", run: null },
-  );
-  for (const conclusion of ["cancelled", "failure", "skipped", "timed_out"]) {
-    assert.deepEqual(
-      dispatchClaimDecision({
-        claim,
-        runs: [{ ...run, status: "completed", conclusion }],
-        expectedTitle,
-        nowMs: Date.parse("2026-04-29T03:10:00Z"),
-      }),
-      { action: "dispatch", run: null },
-    );
-  }
-});
-
-test("dispatch claim recovery prefers an older success over a newer cancelled duplicate", () => {
-  const claim = { processed_at: "2026-04-29T03:01:00Z" };
-  const expectedTitle = "Review event item openclaw/openclaw#74499 [router-abc]";
-  const successfulRun = {
-    id: 991,
-    display_title: expectedTitle,
-    created_at: "2026-04-29T03:01:02Z",
-    status: "completed",
-    conclusion: "success",
-  };
-
-  assert.deepEqual(
-    dispatchClaimDecision({
-      claim,
-      runs: [
-        {
-          ...successfulRun,
-          id: 992,
-          created_at: "2026-04-29T03:02:00Z",
-          conclusion: "cancelled",
-        },
-        successfulRun,
-      ],
-      expectedTitle,
-      nowMs: Date.parse("2026-04-29T03:10:00Z"),
-    }),
-    { action: "recover", run: successfulRun },
-  );
-});
-
-test("dispatch claims ignore receipt-only duplicate successes", () => {
-  const expectedTitle = "Assist openclaw/openclaw#74499 [router-abc]";
-  assert.deepEqual(
-    dispatchClaimDecision({
-      claim: { processed_at: "2026-04-29T03:01:00Z" },
-      runs: [
-        {
-          id: 991,
-          display_title: expectedTitle,
-          created_at: "2026-04-29T03:01:02Z",
-          status: "completed",
-          conclusion: "failure",
-        },
-        {
-          id: 992,
-          display_title: expectedTitle,
-          created_at: "2026-04-29T03:02:00Z",
-          status: "completed",
-          conclusion: "success",
-          dispatch_execution_verified: false,
-        },
-      ],
-      expectedTitle,
-      nowMs: Date.parse("2026-04-29T03:10:00Z"),
-      graceMs: 300_000,
-    }),
-    { action: "dispatch", run: null },
-  );
-});
-
-test("dispatch execution verification requires the real worker job to succeed", () => {
-  assert.equal(
-    hasSuccessfulDispatchExecutionJob(
-      [
-        { name: "Deduplicate command dispatch receipt", conclusion: "success" },
-        { name: "assist", conclusion: "skipped" },
-      ],
-      "assist",
-    ),
-    false,
-  );
-  assert.equal(
-    hasSuccessfulDispatchExecutionJob(
-      [
-        { name: "Deduplicate command dispatch receipt", conclusion: "success" },
-        { name: "assist", conclusion: "success" },
-      ],
-      "assist",
-    ),
-    true,
-  );
-});
-
 test("appendLedger refreshes a stale dispatch claim before retry", () => {
   const ledger = { updated_at: null, commands: [] };
   const base = {
@@ -976,43 +858,6 @@ test("appendLedger refreshes a stale dispatch claim before retry", () => {
 
   assert.equal(ledger.commands.length, 1);
   assert.equal(ledger.commands[0]?.processed_at, "2026-04-29T03:10:00Z");
-});
-
-test("stale dispatch claims without an exact receipt become retryable", () => {
-  assert.deepEqual(
-    dispatchClaimDecision({
-      claim: { processed_at: "2026-04-29T03:01:00Z" },
-      runs: [
-        {
-          id: 990,
-          display_title: "Review event item openclaw/openclaw#74499 [router-other]",
-          created_at: "2026-04-29T03:01:02Z",
-        },
-      ],
-      expectedTitle: "Review event item openclaw/openclaw#74499 [router-abc]",
-      nowMs: Date.parse("2026-04-29T03:10:00Z"),
-      graceMs: Number.NaN,
-    }),
-    { action: "dispatch", run: null },
-  );
-});
-
-test("dispatch claims with malformed timestamps fail closed", () => {
-  assert.deepEqual(
-    dispatchClaimDecision({
-      claim: { processed_at: "not-a-timestamp" },
-      runs: [
-        {
-          id: 991,
-          display_title: "Review event item openclaw/openclaw#74499 [router-abc]",
-          created_at: "2026-04-29T03:01:02Z",
-        },
-      ],
-      expectedTitle: "Review event item openclaw/openclaw#74499 [router-abc]",
-      nowMs: Date.parse("2026-04-29T03:10:00Z"),
-    }),
-    { action: "wait", run: null },
-  );
 });
 
 test("appendLedger preserves the original timestamp while a claim waits", () => {
@@ -1032,6 +877,77 @@ test("appendLedger preserves the original timestamp while a claim waits", () => 
   ]);
 
   assert.equal(ledger.commands[0].processed_at, processedAt);
+});
+
+test("appendLedger persists authenticated delivery identities across durable dispatch retries", () => {
+  const ledger = { updated_at: null, commands: [] };
+  const body = "@clawsweeper re-review";
+  appendLedger(ledger, [
+    {
+      idempotency_key: "claim-before-dispatch",
+      comment_id: "125",
+      comment_version_key: "125:2026-04-29T03:01:00Z",
+      comment_updated_at: "2026-04-29T03:01:00Z",
+      comment_body_sha256: commentBodySha256(body),
+      source_delivery_id: "github-original-command-delivery",
+      status: "claimed",
+      intent: "clawsweeper_re_review",
+      issue_number: 74499,
+      repo: "openclaw/openclaw",
+      actions: [{ action: "dispatch_clawsweeper", status: "claimed" }],
+    },
+  ]);
+  const restoredClaim = ledger.commands[0];
+  assert.equal(restoredClaim.source_delivery_id, "github-original-command-delivery");
+  assert.equal(
+    routedCommentSourceDeliveryId({
+      comment: { id: 125, updated_at: "2026-04-29T03:01:00Z", body },
+      event: {
+        authenticated: false,
+        commentId: null,
+        commentUpdatedAt: null,
+        commentBodySha256: null,
+        sourceDeliveryId: null,
+      },
+      priorClaim: restoredClaim,
+      targetRepo: "openclaw/openclaw",
+    }),
+    "github-original-command-delivery",
+  );
+});
+
+test("appendLedger keeps delivery-conflict tombstones while durable commands advance", () => {
+  const base = {
+    idempotency_key: "claim-before-dispatch",
+    comment_id: "125",
+    comment_version_key: "125:2026-04-29T03:01:00Z",
+    comment_updated_at: "2026-04-29T03:01:00Z",
+    comment_body_sha256: commentBodySha256("@clawsweeper re-review"),
+    status: "waiting",
+    intent: "clawsweeper_re_review",
+    issue_number: 74499,
+    repo: "openclaw/openclaw",
+    processed_at: "2026-04-29T03:01:00Z",
+  };
+  const ledger = {
+    updated_at: null,
+    commands: [{ ...base, source_delivery_conflict: true }],
+  };
+
+  assert.equal(
+    appendLedger(ledger, [
+      {
+        ...base,
+        status: "executed",
+        source_delivery_id: "must-not-be-resurrected",
+        actions: [{ action: "dispatch_clawsweeper", status: "executed" }],
+      },
+    ]),
+    true,
+  );
+  assert.equal(ledger.commands[0]?.status, "executed");
+  assert.equal(ledger.commands[0]?.source_delivery_conflict, true);
+  assert.equal(ledger.commands[0]?.source_delivery_id, undefined);
 });
 
 test("appendLedger upgrades claimed dispatch commands after execution", () => {
@@ -1222,7 +1138,7 @@ test("sortCommentsForRouting prioritizes edited durable review comments", () => 
     },
     {
       id: 1,
-      body: "<!-- clawsweeper-verdict:pass item=74742 sha=abc confidence=high -->",
+      body: "<!-- clawsweeper-verdict:pass item=74742 sha=abc confidence=high live_verification=absent -->",
       created_at: "2026-04-30T02:00:00Z",
       updated_at: "2026-04-30T03:45:00Z",
     },
@@ -1234,37 +1150,91 @@ test("sortCommentsForRouting prioritizes edited durable review comments", () => 
   );
 });
 
-test("selectCommentsForRouting keeps durable review comments beyond the recent cap", () => {
+test("selectCommentsForRouting caps newest-first comments with descending ID ties", () => {
   const selected = selectCommentsForRouting({
-    maxComments: 1,
+    maxComments: 2,
     recentComments: [
       {
         id: 2,
-        body: "@clawsweeper status",
+        updated_at: "invalid",
         created_at: "2026-04-30T03:40:00Z",
-        updated_at: "2026-04-30T03:40:00Z",
       },
       {
         id: 3,
-        body: "@clawsweeper rebase",
-        created_at: "2026-04-30T03:39:00Z",
-        updated_at: "2026-04-30T03:39:00Z",
+        updated_at: "2026-04-30T03:41:00Z",
       },
-    ],
-    durableComments: [
       {
-        id: 1,
-        body: "<!-- clawsweeper-verdict:pass item=74742 sha=abc confidence=high -->",
-        created_at: "2026-04-30T02:00:00Z",
-        updated_at: "2026-04-30T03:45:00Z",
+        id: 4,
+        updated_at: "2026-04-30T03:41:00Z",
       },
     ],
   });
 
   assert.deepEqual(
     selected.map((comment) => comment.id),
-    [1, 2],
+    [4, 3],
   );
+});
+
+test("selectCommentsForRouting applies the cap before deduplicating", () => {
+  const newest = { id: 2, updated_at: "2026-04-30T03:42:00Z" };
+  const recentComments = [
+    { id: 1, updated_at: "2026-04-30T03:40:00Z" },
+    newest,
+    { id: 2, updated_at: "2026-04-30T03:41:00Z" },
+  ];
+
+  assert.deepEqual(selectCommentsForRouting({ recentComments, maxComments: 2 }), [newest]);
+  assert.deepEqual(selectCommentsForRouting({ recentComments, maxComments: 0 }), []);
+  assert.deepEqual(selectCommentsForRouting({ recentComments, maxComments: -1 }), []);
+});
+
+test("selectCommentsForRouting uses nullish URL fallbacks and retains unidentified comments", () => {
+  const html = { id: null, html_url: "https://github.com/example/repo/issues/1#issuecomment-1" };
+  const url = {
+    id: null,
+    html_url: null,
+    url: "https://api.github.com/repos/example/repo/issues/comments/2",
+  };
+  const unidentified = [{ body: "first" }, { body: "second" }];
+  const recentComments = [
+    html,
+    { html_url: html.html_url },
+    url,
+    { url: url.url },
+    ...unidentified,
+  ].map((comment, index) => ({
+    ...comment,
+    updated_at: `2026-04-30T03:4${9 - index}:00Z`,
+  }));
+
+  assert.deepEqual(selectCommentsForRouting({ recentComments, maxComments: 6 }), [
+    recentComments[0],
+    recentComments[2],
+    recentComments[4],
+    recentComments[5],
+  ]);
+});
+
+test("selectCommentsForRouting preserves non-nullish malformed ID identity semantics", () => {
+  const recentComments = [
+    { id: 0 },
+    { id: "0" },
+    { id: "invalid" },
+    { id: "invalid" },
+    { id: "", html_url: "https://github.com/example/repo/issues/1#issuecomment-1" },
+    { id: "", html_url: "https://github.com/example/repo/issues/1#issuecomment-1" },
+  ].map((comment, index) => ({
+    ...comment,
+    updated_at: `2026-04-30T03:4${9 - index}:00Z`,
+  }));
+
+  assert.deepEqual(selectCommentsForRouting({ recentComments, maxComments: 6 }), [
+    recentComments[0],
+    recentComments[2],
+    recentComments[4],
+    recentComments[5],
+  ]);
 });
 
 test("summarizeChecks ignores cancelled default non-gating checks", () => {
@@ -1316,19 +1286,21 @@ test("summarizeChecks still blocks cancelled required checks", () => {
   assert.deepEqual(checks.terminalBlockers, ["required-build:CANCELLED"]);
 });
 
-test("summarizeChecks waits for a cancelled real behavior proof replacement", () => {
-  const checks = summarizeChecks([
-    {
-      name: "Real behavior proof",
-      workflowName: "Real behavior proof",
-      status: "COMPLETED",
-      conclusion: "CANCELLED",
-    },
-  ]);
+test("summarizeChecks waits for cancelled evidence-check replacements under both names", () => {
+  for (const name of ["Real behavior proof", "PR context and evidence"]) {
+    const checks = summarizeChecks([
+      {
+        name,
+        workflowName: name,
+        status: "COMPLETED",
+        conclusion: "CANCELLED",
+      },
+    ]);
 
-  assert.deepEqual(checks.blockers, ["Real behavior proof:CANCELLED"]);
-  assert.deepEqual(checks.pending, ["Real behavior proof:CANCELLED"]);
-  assert.deepEqual(checks.terminalBlockers, []);
+    assert.deepEqual(checks.blockers, [`${name}:CANCELLED`]);
+    assert.deepEqual(checks.pending, [`${name}:CANCELLED`]);
+    assert.deepEqual(checks.terminalBlockers, []);
+  }
 });
 
 test("summarizeChecks separates pending checks from terminal blockers", () => {
@@ -1398,6 +1370,45 @@ test("summarizeChecks uses the latest run for duplicate check names", () => {
   assert.equal(checks.counts.SUCCESS, 2);
 });
 
+test("router status policy keeps representative decisions across the shared rollup", () => {
+  const checks = summarizeChecks([
+    {
+      name: "auto-response",
+      workflowName: "Auto Response",
+      status: "COMPLETED",
+      conclusion: "CANCELLED",
+    },
+    {
+      name: "queued",
+      workflowName: "CI",
+      status: "IN_PROGRESS",
+      conclusion: null,
+    },
+    {
+      name: "failed",
+      workflowName: "CI",
+      status: "COMPLETED",
+      conclusion: "FAILURE",
+    },
+    {
+      name: "passed",
+      workflowName: "CI",
+      status: "COMPLETED",
+      conclusion: "SUCCESS",
+    },
+  ]);
+
+  assert.deepEqual(checks, {
+    total: 4,
+    gatingTotal: 3,
+    counts: { CANCELLED: 1, IN_PROGRESS: 1, FAILURE: 1, SUCCESS: 1 },
+    blockers: ["queued:IN_PROGRESS", "failed:FAILURE"],
+    pending: ["queued:IN_PROGRESS"],
+    terminalBlockers: ["failed:FAILURE"],
+    externalBlockers: [],
+  });
+});
+
 test("skipped automerge ledger entries stay retryable", () => {
   assert.equal(
     shouldSuppressProcessedCommentVersion({
@@ -1433,6 +1444,12 @@ test("mutation actor guard accepts only trusted bot identities", () => {
   const trustedBots = new Set(["clawsweeper[bot]", "openclaw-clawsweeper[bot]"]);
 
   assert.equal(normalizeGitHubActor("ClawSweeper[bot]"), "clawsweeper");
+  // Idempotent suffix strip: a doubled suffix must not survive one pass and
+  // collide with a real bot's normalized identity (#574).
+  assert.equal(normalizeGitHubActor("ClawSweeper[bot][bot]"), "clawsweeper");
+  assert.equal(normalizeGitHubActor("evil[BOT][bot][Bot]"), "evil");
+  assert.equal(normalizeGitHubActor(normalizeGitHubActor("evil[bot][bot]")), "evil");
+  assert.equal(normalizeGitHubActor("keeps[bot]inside"), "keeps[bot]inside");
   assert.equal(isAllowedMutationActor("ClawSweeper[bot]", trustedBots), true);
   assert.equal(isAllowedMutationActor("clawsweeper[bot]", trustedBots), true);
   assert.equal(isAllowedMutationActor("clawsweeper", trustedBots), false);

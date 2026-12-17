@@ -13,8 +13,6 @@ import {
   automationLimit,
   commentSyncBatchOutput,
   countActions,
-  countCommandActions,
-  countRequeueRequired,
   mergeApplyReports,
   planOutputFields,
   plannedItemNumberCsv,
@@ -23,19 +21,223 @@ import {
   proposedItemQualitySummary,
   proposedItemNumbers,
   proposedPrCloseCoverageItemNumbers,
+  pullRequestClosePromotionSignalsForTest,
   summarizeApplyReport,
   writeApplyCursor,
   writeCommentSyncCursor,
 } from "../../dist/repair/workflow-utils.js";
+import { repositoryProfileFor } from "../../dist/repository-profiles.js";
 import {
   AUTOMATION_LIMITS,
   WORKER_CONFIG,
   readWorkerConfig,
   workerLimit,
-} from "../../dist/repair/limits.js";
+} from "../../dist/limits.js";
 
+import { withReviewRecord } from "../helpers.ts";
+import { ReviewRecordFormatError } from "../../dist/review-record.js";
 const APPLY_RUN_PATH = ".github/workflows/sweep.yml";
 const DEFAULT_APPLY_TITLE = "Apply default ClawSweeper closures for openclaw/openclaw";
+
+test("repair promotion signals use recorded ratings and reject unreadable records", () => {
+  const legacy = `---
+repository: openclaw/openclaw
+number: 123
+type: pull_request
+pr_rating_overall: F
+pr_rating_proof: F
+real_behavior_proof_status: missing
+---
+`;
+  const recorded = withReviewRecord(legacy, {
+    prRating: {
+      overallTier: "A",
+      patchTier: "A",
+      proofTier: "A",
+      summary: "Ready.",
+      nextSteps: [],
+    },
+    realBehaviorProof: {
+      status: "sufficient",
+      summary: "Real behavior verified.",
+      evidenceKind: "terminal",
+      needsContributorAction: false,
+    },
+  });
+  assert.throws(
+    () => pullRequestClosePromotionSignalsForTest(legacy),
+    /review_record: missing record/,
+  );
+  assert.deepEqual(pullRequestClosePromotionSignalsForTest(recorded), {
+    authorBudget: false,
+    lowSignal: false,
+  });
+  assert.throws(
+    () =>
+      pullRequestClosePromotionSignalsForTest(
+        recorded.replace(/^review_record: \{/m, "review_record: {broken"),
+      ),
+    /review_record/,
+  );
+});
+
+test("repair close selection follows recorded decisions, confidence and close reason", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "clawsweeper-workflow-record-"));
+  const item = path.join(root, "records/openclaw-openclaw/items/123.md");
+  const legacy = `---
+repository: openclaw/openclaw
+number: 123
+type: issue
+review_status: complete
+decision: close
+confidence: high
+close_reason: implemented_on_main
+action_taken: proposed_close
+item_created_at: 2024-01-01T00:00:00Z
+---
+`;
+  const options = {
+    targetRepo: "openclaw/openclaw",
+    applyKind: "all",
+    applyCloseReasons: "implemented_on_main",
+    staleMinAgeDays: 60,
+    minAgeDays: 0,
+    minAgeMinutes: null,
+  };
+  try {
+    write(item, legacy);
+    assert.deepEqual(
+      withCwd(root, () => proposedItemNumbers(options)),
+      [],
+    );
+    write(
+      item,
+      withReviewRecord(legacy, {
+        decision: "close",
+        confidence: "high",
+        closeReason: "implemented_on_main",
+      }),
+    );
+    assert.deepEqual(
+      withCwd(root, () => proposedItemNumbers(options)),
+      [123],
+    );
+    for (const decision of [
+      { decision: "keep_open", confidence: "high", closeReason: "none" },
+      { decision: "close", confidence: "low", closeReason: "implemented_on_main" },
+      { decision: "close", confidence: "high", closeReason: "not_actionable_in_repo" },
+    ]) {
+      write(item, withReviewRecord(legacy, decision));
+      assert.deepEqual(
+        withCwd(root, () => proposedItemNumbers(options)),
+        [],
+      );
+    }
+    write(item, legacy.replace("\n---\n", "\nreview_record: {broken\n---\n"));
+    assert.deepEqual(
+      withCwd(root, () => proposedItemNumbers(options)),
+      [],
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("repair bulk scans isolate missing and corrupt records from valid proposals", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "clawsweeper-scan-isolation-"));
+  const options = {
+    targetRepo: "openclaw/openclaw",
+    applyKind: "all",
+    applyCloseReasons: "all",
+    staleMinAgeDays: 60,
+    minAgeDays: 0,
+    minAgeMinutes: null,
+  };
+  try {
+    for (const number of [1, 2, 3, 4]) {
+      const header = `---
+repository: openclaw/openclaw
+number: ${number}
+type: pull_request
+review_status: complete
+item_snapshot_hash: snapshot
+action_taken: proposed_close
+item_created_at: 2024-01-01T00:00:00Z
+---
+`;
+      const markdown = withReviewRecord(header, {
+        decision: "close",
+        confidence: "high",
+        closeReason: "duplicate_or_superseded",
+      });
+      write(
+        path.join(root, `records/openclaw-openclaw/items/${number}.md`),
+        number === 2
+          ? header
+          : number === 3
+            ? markdown.replace(/^review_record:.*$/m, "review_record: {broken")
+            : markdown,
+      );
+    }
+    withCwd(root, () => {
+      assert.deepEqual(proposedItemNumbers(options), [1, 4]);
+      assert.deepEqual(proposedPrCloseCoverageItemNumbers(options), [1, 4]);
+      assert.equal(proposedItemCount(options), 2);
+      assert.equal(proposedItemInventory(options).inconsistent_or_stale, 0);
+      assert.equal(proposedItemQualitySummary(options).total, 2);
+      assert.equal(
+        commentSyncBatchOutput({
+          targetRepo: options.targetRepo,
+          applyKind: options.applyKind,
+          batchSize: 10,
+          cursorPath: path.join(root, "cursor.json"),
+        }).item_numbers,
+        "1,4",
+      );
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// Typed root-cause cluster front matter that names PR #400 as the canonical PR.
+const CANONICAL_CLUSTER = {
+  confidence: "high",
+  canonicalRef: "https://github.com/openclaw/openclaw/pull/400",
+  currentItemRelationship: "superseded",
+  summary: "PR #400 carries the same change.",
+  members: [
+    {
+      ref: "https://github.com/openclaw/openclaw/pull/400",
+      relationship: "canonical",
+      reason: "Canonical PR for this work.",
+    },
+  ],
+};
+const CANONICAL_PULL_REQUEST_CLUSTER = `root_cause_cluster: ${JSON.stringify(CANONICAL_CLUSTER)}`;
+
+for (const markdown of [
+  "## PR Rating\n\nOverall tier: F\n\nProof tier: F\n\n## Real Behavior Proof\n\nStatus: missing\n",
+  "---\npr_rating_overall: F\npr_rating_proof: F\nreal_behavior_proof_status: missing\n---\n",
+  "---\npr_rating_overall: A\npr_rating_overall: F\n---\n",
+  "---\npr_rating_overall: F\n---\npr_rating_overall: A\n---\n",
+  '---\npr_rating_overall: ""\npr_rating_proof: F\n---\n',
+]) {
+  test(`repair promotion requires a typed record: ${JSON.stringify(markdown)}`, () => {
+    assert.throws(
+      () => pullRequestClosePromotionSignalsForTest(markdown),
+      /review_record: missing record/,
+    );
+  });
+}
+
+test("repair promotion rejects an ambiguous fenced review record", () => {
+  const markdown = "---\ntype: pull_request\n---\n\n```yaml\nreview_record: {}\n```\n";
+  assert.throws(
+    () => pullRequestClosePromotionSignalsForTest(markdown),
+    new ReviewRecordFormatError("the field is ambiguous"),
+  );
+});
 
 test("apply continuation blocker only shares the default cursor lane", () => {
   const blocker = applyContinuationBlocker(
@@ -145,6 +347,10 @@ test("apply continuation blocker CLI emits workflow fields", () => {
 
 test("workflow utilities expose automation limits", () => {
   assert.equal(
+    automationLimit("audit.max_parallel_targets"),
+    AUTOMATION_LIMITS.audit.max_parallel_targets,
+  );
+  assert.equal(
     automationLimit("exact_review.concurrent_max"),
     AUTOMATION_LIMITS.exact_review.concurrent_max,
   );
@@ -152,11 +358,23 @@ test("workflow utilities expose automation limits", () => {
     automationLimit("review_shards.normal_default"),
     AUTOMATION_LIMITS.review_shards.normal_default,
   );
-  assert.equal(
-    automationLimit("repair_live_runs.default"),
-    AUTOMATION_LIMITS.repair_live_runs.default,
-  );
   assert.throws(() => automationLimit("missing.default"), /unknown automation limit/);
+});
+
+test("worker limits retain review and assist quotas without repair lanes", () => {
+  assert.deepEqual(Object.keys(WORKER_CONFIG.lanes).sort(), ["assist", "exact_review"]);
+  assert.deepEqual(AUTOMATION_LIMITS, {
+    audit: { max_parallel_targets: 3 },
+    exact_review: { concurrent_max: 80, target_concurrent_max: 64 },
+    assist: { default: 10 },
+    review_shards: {
+      normal_default: 89,
+      normal_active_floor: 38,
+      hot_intake_default: 44,
+      exact_item_default: 1,
+      hard_cap: 128,
+    },
+  });
 });
 
 test("workflow utilities accept positional automation limit CLI paths", () => {
@@ -170,8 +388,9 @@ test("workflow utilities accept positional automation limit CLI paths", () => {
 
 test("workflow utility CLI initializes close-selection constants before preselecting", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "clawsweeper-workflow-cli-"));
-  write(
+  writeReview(
     path.join(root, "records/openclaw-clawhub/items/openclaw-clawhub-7.md"),
+    7,
     [
       "---",
       "repository: openclaw/clawhub",
@@ -184,6 +403,7 @@ test("workflow utility CLI initializes close-selection constants before preselec
       "---",
       "",
     ].join("\n"),
+    { decision: "close", confidence: "high", closeReason: "implemented_on_main" },
   );
 
   const output = execFileSync(
@@ -224,33 +444,22 @@ test("worker scheduler lets background lanes yield to active work", () => {
     }),
     1,
   );
-  assert.equal(workerLimit("commit_review"), AUTOMATION_LIMITS.commit_review.page_size_default);
-  assert.equal(workerLimit("commit_review", { activeCritical: quietBackgroundCapacity }), 1);
-  assert.equal(workerLimit("repair"), AUTOMATION_LIMITS.repair_live_runs.default);
-  assert.equal(
-    workerLimit("automerge_repair"),
-    AUTOMATION_LIMITS.repair_live_runs.automerge_default,
-  );
-  assert.equal(
-    workerLimit("issue_implementation"),
-    AUTOMATION_LIMITS.repair_live_runs.issue_implementation_default,
-  );
-  assert.equal(workerLimit("cluster_repair"), AUTOMATION_LIMITS.repair_live_runs.cluster_default);
   assert.equal(workerLimit("assist"), AUTOMATION_LIMITS.assist.default);
   assert.equal(workerLimit("assist", { activeCritical: WORKER_CONFIG.workers.max - 2 }), 2);
 });
 
-test("worker scheduler keeps 104 slots available for steady background work", () => {
+test("worker scheduler preserves reserves within the expanded background budget", () => {
   const quietBackgroundCapacity =
     WORKER_CONFIG.workers.max -
     WORKER_CONFIG.workers.reserve_for_interactive -
     WORKER_CONFIG.workers.expansion_reserve;
   assert.equal(quietBackgroundCapacity, 104);
-  assert.ok(quietBackgroundCapacity >= Math.floor(WORKER_CONFIG.workers.max * 0.8));
+  assert.equal(workerLimit("normal_review"), 89);
+  assert.equal(workerLimit("hot_intake"), 44);
 });
 
 test("workflow worker scheduler applies queue pressure only to background lanes", () => {
-  for (const lane of ["normal_review", "hot_intake", "commit_review"] as const) {
+  for (const lane of ["normal_review", "hot_intake"] as const) {
     const normalBudget = workerLimit(lane);
     assert.equal(workerLimit(lane, { pressureLevel: "soft" }), Math.ceil(normalBudget * 0.5));
     assert.equal(
@@ -258,24 +467,18 @@ test("workflow worker scheduler applies queue pressure only to background lanes"
       Math.max(1, Math.floor(normalBudget * 0.1)),
     );
   }
-  for (const lane of [
-    "repair",
-    "automerge_repair",
-    "issue_implementation",
-    "cluster_repair",
-    "exact_item",
-    "assist",
-  ] as const) {
+  for (const lane of ["exact_item", "assist"] as const) {
     assert.equal(workerLimit(lane, { pressureLevel: "hard" }), workerLimit(lane));
   }
 });
 
-test("worker config defaults imported cluster repair capacity for older configs", () => {
+test("worker config defaults omitted per-lane overrides", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "clawsweeper-limits-"));
   const configPath = path.join(root, "automation-limits.json");
   write(
     configPath,
     JSON.stringify({
+      audit: { max_parallel_targets: 3 },
       workers: {
         max: 55,
         reserve_for_interactive: 8,
@@ -293,7 +496,6 @@ test("worker config defaults imported cluster repair capacity for older configs"
     }),
   );
 
-  assert.equal(readWorkerConfig(configPath).lanes.repair.cluster_max_live_runs, 1);
   assert.equal(readWorkerConfig(configPath).lanes.exact_review.target_max_concurrent, 16);
 });
 
@@ -849,58 +1051,6 @@ test("workflow utilities keep all-benign skip windows quiet", () => {
   assert.deepEqual(summary.attention_reasons, []);
 });
 
-test("workflow utilities count nested command actions by status", () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "clawsweeper-workflow-"));
-  const report = path.join(root, "comment-router-latest.json");
-  write(
-    report,
-    JSON.stringify({
-      commands: [
-        {
-          actions: [
-            { action: "dispatch_repair", status: "waiting" },
-            { action: "dispatch_repair", status: "active" },
-            { action: "dispatch_repair", status: "executed" },
-          ],
-        },
-        {
-          actions: [{ action: "dispatch_clawsweeper", status: "waiting" }],
-        },
-      ],
-    }),
-  );
-
-  assert.equal(countCommandActions(report, "dispatch_repair"), 3);
-  assert.equal(countCommandActions(report, "dispatch_repair", "waiting"), 1);
-  assert.equal(countCommandActions(report, "dispatch_repair", "waiting,active"), 2);
-  assert.equal(countCommandActions(report, "dispatch_clawsweeper", "waiting"), 1);
-});
-
-test("workflow utilities count repair results that require requeue", () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "clawsweeper-workflow-"));
-  write(
-    path.join(root, "runs/a/result.json"),
-    JSON.stringify({
-      actions: [
-        { action: "repair_contributor_branch", status: "blocked", requeue_required: true },
-        { action: "automerge_repair_outcome_comment", status: "updated" },
-      ],
-    }),
-  );
-  write(
-    path.join(root, "runs/b/result.json"),
-    JSON.stringify({ actions: [{ action: "repair_contributor_branch", status: "pushed" }] }),
-  );
-  write(
-    path.join(root, "runs/c/apply-report.json"),
-    JSON.stringify({
-      actions: [{ action: "close_duplicate", status: "blocked", requeue_required: true }],
-    }),
-  );
-
-  assert.equal(countRequeueRequired(path.join(root, "runs")), 2);
-});
-
 test("workflow utilities merge checkpoint reports in numeric order", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "clawsweeper-workflow-"));
   const reports = path.join(root, "reports");
@@ -1086,439 +1236,75 @@ test("workflow utilities cap adaptive apply scan and reset on productive or unsa
 test("workflow utilities select eligible proposed close records", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "clawsweeper-workflow-"));
   const oldDate = "2024-01-01T00:00:00Z";
-  write(
-    path.join(root, "records/openclaw-openclaw/items/openclaw-openclaw-5.md"),
-    [
-      "---",
-      "repository: openclaw/openclaw",
-      "type: issue",
-      "decision: close",
-      "confidence: high",
-      "action_taken: proposed_close",
-      "close_reason: implemented_on_main",
-      `item_created_at: ${oldDate}`,
-      "---",
-      "",
-    ].join("\n"),
-  );
-  write(
-    path.join(root, "records/openclaw-openclaw/items/openclaw-openclaw-9.md"),
-    [
-      "---",
-      "repository: openclaw/openclaw",
-      "type: pull_request",
-      "decision: close",
-      "confidence: high",
-      "action_taken: proposed_close",
-      "close_reason: stale_insufficient_info",
-      `item_created_at: ${oldDate}`,
-      "---",
-      "",
-    ].join("\n"),
-  );
-  write(
-    path.join(root, "records/openclaw-openclaw/items/openclaw-openclaw-12.md"),
-    [
-      "---",
-      "repository: openclaw/openclaw",
-      "type: pull_request",
-      "decision: close",
-      "confidence: high",
-      "action_taken: proposed_close",
-      "close_reason: mostly_implemented_on_main",
-      `item_created_at: ${oldDate}`,
-      "---",
-      "",
-    ].join("\n"),
-  );
-  write(
-    path.join(root, "records/openclaw-openclaw/items/openclaw-openclaw-13.md"),
-    [
-      "---",
-      "repository: openclaw/openclaw",
-      "type: issue",
-      "decision: close",
-      "confidence: high",
-      "action_taken: proposed_close",
-      "close_reason: mostly_implemented_on_main",
-      `item_created_at: ${oldDate}`,
-      "---",
-      "",
-    ].join("\n"),
-  );
-  write(
-    path.join(root, "records/openclaw-openclaw/items/openclaw-openclaw-14.md"),
-    [
-      "---",
-      "repository: openclaw/openclaw",
-      "type: pull_request",
-      "decision: close",
-      "confidence: high",
-      "action_taken: proposed_close",
-      "close_reason: mostly_implemented_on_main",
-      `item_created_at: ${new Date().toISOString()}`,
-      "---",
-      "",
-    ].join("\n"),
-  );
-  write(
-    path.join(root, "records/openclaw-openclaw/items/openclaw-openclaw-15.md"),
-    [
-      "---",
-      "repository: openclaw/openclaw",
-      "type: pull_request",
-      "decision: close",
-      "confidence: high",
-      "action_taken: proposed_close",
-      "close_reason: low_signal_unmergeable_pr",
-      `item_created_at: ${oldDate}`,
-      "---",
-      "",
-    ].join("\n"),
-  );
-  write(
-    path.join(root, "records/openclaw-openclaw/items/openclaw-openclaw-16.md"),
-    [
-      "---",
-      "repository: openclaw/openclaw",
-      "type: issue",
-      "decision: close",
-      "confidence: high",
-      "action_taken: proposed_close",
-      "close_reason: low_signal_unmergeable_pr",
-      `item_created_at: ${oldDate}`,
-      "---",
-      "",
-    ].join("\n"),
-  );
-  write(
-    path.join(root, "records/openclaw-openclaw/items/openclaw-openclaw-17.md"),
-    [
-      "---",
-      "repository: openclaw/openclaw",
-      "type: pull_request",
-      "decision: close",
-      "confidence: high",
-      "action_taken: retry_pr_close_coverage_proof",
-      "close_reason: duplicate_or_superseded",
-      `item_created_at: ${oldDate}`,
-      "---",
-      "",
-    ].join("\n"),
-  );
-  write(
-    path.join(root, "records/openclaw-openclaw/items/openclaw-openclaw-18.md"),
-    [
-      "---",
-      "repository: openclaw/openclaw",
-      "type: pull_request",
-      "decision: close",
-      "confidence: high",
-      "action_taken: kept_open",
-      "close_reason: duplicate_or_superseded",
-      `item_created_at: ${oldDate}`,
-      "---",
-      "",
-    ].join("\n"),
-  );
-  write(
-    path.join(root, "records/openclaw-openclaw/items/openclaw-openclaw-19.md"),
-    [
-      "---",
-      "repository: openclaw/openclaw",
-      "type: pull_request",
-      "decision: close",
-      "confidence: high",
-      "action_taken: skipped_pr_close_coverage_proof",
-      "close_reason: duplicate_or_superseded",
-      `item_created_at: ${oldDate}`,
-      "---",
-      "",
-    ].join("\n"),
-  );
-  write(
-    path.join(root, "records/openclaw-openclaw/items/openclaw-openclaw-20.md"),
-    [
-      "---",
-      "repository: openclaw/openclaw",
-      "type: pull_request",
-      "decision: keep_open",
-      "review_status: complete",
-      "local_checkout_access: verified",
-      "action_taken: kept_open",
-      "close_reason: none",
-      `item_created_at: ${oldDate}`,
-      "---",
-      "",
-    ].join("\n"),
-  );
-  write(
-    path.join(root, "records/openclaw-openclaw/items/openclaw-openclaw-21.md"),
-    [
-      "---",
-      "repository: openclaw/openclaw",
-      "type: pull_request",
-      "decision: keep_open",
-      "review_status: complete",
-      "local_checkout_access: verified",
-      "action_taken: kept_open",
-      "close_reason: none",
-      `item_created_at: ${oldDate}`,
-      `work_cluster_refs: ${JSON.stringify(["Superseded by https://github.com/openclaw/openclaw/pull/400"])}`,
-      "---",
-      "",
-    ].join("\n"),
-  );
-  write(
-    path.join(root, "records/openclaw-openclaw/items/openclaw-openclaw-22.md"),
-    [
-      "---",
-      "repository: openclaw/openclaw",
-      "type: pull_request",
-      "decision: keep_open",
-      "review_status: complete",
-      "local_checkout_access: verified",
-      "action_taken: kept_open",
-      "close_reason: none",
-      "pr_rating_overall: F",
-      "pr_rating_proof: F",
-      `item_created_at: ${oldDate}`,
-      "---",
-      "",
-    ].join("\n"),
-  );
-  write(
-    path.join(root, "records/openclaw-openclaw/items/openclaw-openclaw-24.md"),
-    [
-      "---",
-      "repository: openclaw/openclaw",
-      "type: pull_request",
-      "decision: keep_open",
-      "review_status: complete",
-      "local_checkout_access: verified",
-      "action_taken: kept_open",
-      "close_reason: none",
-      `item_created_at: ${oldDate}`,
-      `work_cluster_refs: ${JSON.stringify(["Superseded by openclaw/openclaw#400"])}`,
-      "---",
-      "",
-    ].join("\n"),
-  );
-  write(
-    path.join(root, "records/openclaw-openclaw/items/openclaw-openclaw-25.md"),
-    [
-      "---",
-      "repository: openclaw/openclaw",
-      "type: pull_request",
-      "decision: keep_open",
-      "review_status: complete",
-      "local_checkout_access: verified",
-      "action_taken: kept_open",
-      "close_reason: none",
-      `item_created_at: ${oldDate}`,
-      `work_cluster_refs: ${JSON.stringify(["Superseded by #400"])}`,
-      "---",
-      "",
-    ].join("\n"),
-  );
-  write(
-    path.join(root, "records/openclaw-openclaw/items/openclaw-openclaw-23.md"),
-    [
-      "---",
-      "repository: openclaw/openclaw",
-      "type: pull_request",
-      "decision: keep_open",
-      "review_status: complete",
-      "local_checkout_access: verified",
-      "action_taken: kept_open",
-      "close_reason: none",
-      "pr_rating_overall: F",
-      `item_created_at: ${new Date().toISOString()}`,
-      "---",
-      "",
-    ].join("\n"),
-  );
-  write(
-    path.join(root, "records/openclaw-openclaw/items/openclaw-openclaw-26.md"),
-    [
-      "---",
-      "repository: openclaw/openclaw",
-      "type: pull_request",
-      "decision: close",
-      "confidence: high",
-      "action_taken: skipped_same_author_pair",
-      "close_reason: duplicate_or_superseded",
-      `item_created_at: ${oldDate}`,
-      "---",
-      "",
-    ].join("\n"),
-  );
-  write(
-    path.join(root, "records/openclaw-openclaw/items/openclaw-openclaw-27.md"),
-    [
-      "---",
-      "repository: openclaw/openclaw",
-      "type: issue",
-      "decision: close",
-      "confidence: high",
-      "action_taken: skipped_open_closing_pr",
-      "close_reason: implemented_on_main",
-      `item_created_at: ${oldDate}`,
-      "---",
-      "",
-    ].join("\n"),
-  );
-  write(
-    path.join(root, "records/openclaw-openclaw/items/openclaw-openclaw-28.md"),
-    [
-      "---",
-      "repository: openclaw/openclaw",
-      "type: pull_request",
-      "decision: close",
-      "confidence: high",
-      "action_taken: skipped_invalid_decision",
-      "close_reason: duplicate_or_superseded",
-      `item_created_at: ${oldDate}`,
-      "---",
-      "",
-    ].join("\n"),
-  );
-  write(
-    path.join(root, "records/openclaw-openclaw/items/openclaw-openclaw-29.md"),
-    [
-      "---",
-      "repository: openclaw/openclaw",
-      "type: pull_request",
-      "decision: close",
-      "confidence: high",
-      "action_taken: skipped_maintainer_authored",
-      "close_reason: duplicate_or_superseded",
-      `item_created_at: ${oldDate}`,
-      "---",
-      "",
-    ].join("\n"),
-  );
-  write(
-    path.join(root, "records/openclaw-openclaw/items/openclaw-openclaw-30.md"),
-    [
-      "---",
-      "repository: openclaw/openclaw",
-      "type: issue",
-      "decision: close",
-      "confidence: high",
-      "action_taken: skipped_invalid_decision",
-      "close_reason: implemented_on_main",
-      `item_created_at: ${oldDate}`,
-      "---",
-      "",
-    ].join("\n"),
-  );
-  write(
-    path.join(root, "records/openclaw-openclaw/items/openclaw-openclaw-31.md"),
-    [
-      "---",
-      "repository: openclaw/openclaw",
-      "type: issue",
-      "decision: close",
-      "confidence: high",
-      "action_taken: skipped_maintainer_authored",
-      "close_reason: implemented_on_main",
-      `item_created_at: ${oldDate}`,
-      "---",
-      "",
-    ].join("\n"),
-  );
-  write(
-    path.join(root, "records/openclaw-openclaw/items/openclaw-openclaw-32.md"),
-    [
-      "---",
-      "repository: openclaw/openclaw",
-      "type: pull_request",
-      "decision: keep_open",
-      "review_status: complete",
-      "local_checkout_access: verified",
-      "action_taken: kept_open",
-      "close_reason: none",
-      "pr_rating_overall: F",
-      "pr_rating_proof: F",
-      `item_created_at: ${oldDate}`,
-      `work_cluster_refs: ${JSON.stringify(["Superseded by #400"])}`,
-      "---",
-      "",
-    ].join("\n"),
-  );
-  write(
-    path.join(root, "records/openclaw-openclaw/items/openclaw-openclaw-33.md"),
-    [
-      "---",
-      "repository: openclaw/openclaw",
-      "type: pull_request",
-      "decision: keep_open",
-      "review_status: complete",
-      "local_checkout_access: verified",
-      "action_taken: kept_open",
-      "close_reason: none",
-      "pr_rating_overall: B",
-      "pr_rating_proof: F",
-      "real_behavior_proof_status: missing",
-      `item_created_at: ${oldDate}`,
-      "---",
-      "",
-    ].join("\n"),
-  );
-  write(
-    path.join(root, "records/openclaw-openclaw/items/openclaw-openclaw-34.md"),
-    [
-      "---",
-      "repository: openclaw/openclaw",
-      "type: pull_request",
-      "decision: keep_open",
-      "review_status: complete",
-      "local_checkout_access: verified",
-      "action_taken: kept_open",
-      "close_reason: none",
-      "pr_rating_overall: F",
-      "pr_rating_proof: A",
-      "real_behavior_proof_status: sufficient",
-      `item_created_at: ${oldDate}`,
-      "---",
-      "",
-    ].join("\n"),
-  );
-  write(
-    path.join(root, "records/openclaw-openclaw/items/openclaw-openclaw-35.md"),
-    [
-      "---",
-      "repository: openclaw/openclaw",
-      "type: pull_request",
-      "decision: keep_open",
-      "review_status: complete",
-      "local_checkout_access: verified",
-      "action_taken: kept_open",
-      "close_reason: none",
-      "pr_rating_overall: F",
-      "pr_rating_proof: A",
-      "real_behavior_proof_status: insufficient",
-      `item_created_at: ${oldDate}`,
-      "---",
-      "",
-    ].join("\n"),
-  );
-  write(
-    path.join(root, "records/openclaw-openclaw/items/openclaw-openclaw-36.md"),
-    [
-      "---",
-      "repository: openclaw/openclaw",
-      "type: pull_request",
-      "decision: close",
-      "confidence: high",
-      "action_taken: skipped_low_signal_live_guard",
-      "close_reason: low_signal_unmergeable_pr",
-      `item_created_at: ${oldDate}`,
-      "---",
-      "",
-    ].join("\n"),
-  );
+  for (const [number, type, action, reason, createdAt = oldDate] of [
+    [5, "issue", "proposed_close", "implemented_on_main"],
+    [9, "pull_request", "proposed_close", "stale_insufficient_info"],
+    [12, "pull_request", "proposed_close", "mostly_implemented_on_main"],
+    [13, "issue", "proposed_close", "mostly_implemented_on_main"],
+    [14, "pull_request", "proposed_close", "mostly_implemented_on_main", new Date().toISOString()],
+    [15, "pull_request", "proposed_close", "low_signal_unmergeable_pr"],
+    [16, "issue", "proposed_close", "low_signal_unmergeable_pr"],
+    [17, "pull_request", "retry_pr_close_coverage_proof", "duplicate_or_superseded"],
+    [18, "pull_request", "kept_open", "duplicate_or_superseded"],
+    [19, "pull_request", "skipped_pr_close_coverage_proof", "duplicate_or_superseded"],
+    [26, "pull_request", "skipped_same_author_pair", "duplicate_or_superseded"],
+    [27, "issue", "skipped_open_closing_pr", "implemented_on_main"],
+    [28, "pull_request", "skipped_invalid_decision", "duplicate_or_superseded"],
+    [29, "pull_request", "skipped_maintainer_authored", "duplicate_or_superseded"],
+    [30, "issue", "skipped_invalid_decision", "implemented_on_main"],
+    [31, "issue", "skipped_maintainer_authored", "implemented_on_main"],
+    [36, "pull_request", "skipped_low_signal_live_guard", "low_signal_unmergeable_pr"],
+    [37, "issue", "skipped_protected_label", "implemented_on_main"],
+    [38, "pull_request", "skipped_close_exempt_label", "stalled_unproven_pr"],
+    [39, "issue", "skipped_locked_conversation", "clawhub"],
+  ] satisfies [number, string, string, string, string?][]) {
+    writeProposedRecord(root, number, type, action, reason, createdAt);
+  }
+  for (const [number, overallTier, proofTier, proofStatus, canonical, createdAt = oldDate] of [
+    [20, "NA", "NA", "not_applicable", false],
+    [21, "NA", "NA", "not_applicable", true],
+    [22, "F", "F", "not_applicable", false],
+    [23, "F", "NA", "not_applicable", false, new Date().toISOString()],
+    [32, "F", "F", "not_applicable", true],
+    [33, "B", "F", "missing", false],
+    [34, "F", "A", "sufficient", false],
+    [35, "F", "A", "insufficient", false],
+  ] as const) {
+    writeReview(
+      path.join(root, `records/openclaw-openclaw/items/openclaw-openclaw-${number}.md`),
+      number,
+      [
+        "---",
+        "repository: openclaw/openclaw",
+        "type: pull_request",
+        "decision: keep_open",
+        "review_status: complete",
+        "local_checkout_access: verified",
+        "local_checkout_access_source: runner_preflight_v1",
+        "action_taken: kept_open",
+        "close_reason: none",
+        `item_created_at: ${createdAt}`,
+        "---",
+        "",
+      ].join("\n"),
+      {
+        ...(canonical ? { rootCauseCluster: CANONICAL_CLUSTER } : {}),
+        prRating: {
+          overallTier,
+          proofTier,
+          patchTier: "NA",
+          summary: "Fixture rating.",
+          nextSteps: [],
+        },
+        realBehaviorProof: {
+          status: proofStatus,
+          summary: "Fixture proof.",
+          evidenceKind: "not_applicable",
+          needsContributorAction: false,
+        },
+      },
+    );
+  }
 
   const selected = withCwd(root, () =>
     proposedItemNumbers({
@@ -1533,7 +1319,7 @@ test("workflow utilities select eligible proposed close records", () => {
 
   assert.deepEqual(
     selected,
-    [5, 12, 15, 17, 18, 21, 22, 24, 25, 26, 27, 30, 31, 32, 33, 34, 35, 36],
+    [5, 12, 15, 17, 18, 21, 22, 26, 27, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39],
   );
   assert.deepEqual(
     withCwd(root, () =>
@@ -1559,7 +1345,7 @@ test("workflow utilities select eligible proposed close records", () => {
         minAgeMinutes: null,
       }),
     ),
-    [17, 18, 21, 24, 25, 26, 32],
+    [17, 18, 21, 26, 32],
   );
   assert.deepEqual(
     withCwd(root, () =>
@@ -1578,8 +1364,9 @@ test("workflow utilities select eligible proposed close records", () => {
 
 test("workflow utilities allow ClawHub implemented-on-main issue proposals", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "clawsweeper-workflow-"));
-  write(
+  writeReview(
     path.join(root, "records/openclaw-clawhub/items/openclaw-clawhub-7.md"),
+    7,
     [
       "---",
       "repository: openclaw/clawhub",
@@ -1592,9 +1379,11 @@ test("workflow utilities allow ClawHub implemented-on-main issue proposals", () 
       "---",
       "",
     ].join("\n"),
+    { decision: "close", confidence: "high", closeReason: "implemented_on_main" },
   );
-  write(
+  writeReview(
     path.join(root, "records/openclaw-clawhub/items/openclaw-clawhub-8.md"),
+    8,
     [
       "---",
       "repository: openclaw/clawhub",
@@ -1607,9 +1396,11 @@ test("workflow utilities allow ClawHub implemented-on-main issue proposals", () 
       "---",
       "",
     ].join("\n"),
+    { decision: "close", confidence: "high", closeReason: "duplicate_or_superseded" },
   );
-  write(
+  writeReview(
     path.join(root, "records/openclaw-clawhub/items/openclaw-clawhub-9.md"),
+    9,
     [
       "---",
       "repository: openclaw/clawhub",
@@ -1617,6 +1408,7 @@ test("workflow utilities allow ClawHub implemented-on-main issue proposals", () 
       "decision: keep_open",
       "review_status: complete",
       "local_checkout_access: verified",
+      "local_checkout_access_source: runner_preflight_v1",
       "action_taken: kept_open",
       "close_reason: none",
       "item_created_at: 2024-01-01T00:00:00Z",
@@ -1673,6 +1465,16 @@ test("workflow utilities summarize proposed close candidate quality buckets", ()
   writeProposedRecord(root, 12, "pull_request", "proposed_close", "abandoned_pr", oldDate);
   writeProposedRecord(root, 13, "issue", "proposed_close", "stalled_unproven_pr", oldDate);
   writeProposedRecord(root, 14, "issue", "proposed_close", "abandoned_pr", oldDate);
+  writeProposedRecord(root, 15, "issue", "skipped_protected_label", "implemented_on_main", oldDate);
+  writeProposedRecord(
+    root,
+    16,
+    "pull_request",
+    "skipped_close_exempt_label",
+    "stalled_unproven_pr",
+    oldDate,
+  );
+  writeProposedRecord(root, 17, "issue", "skipped_locked_conversation", "clawhub", oldDate);
 
   const summary = withCwd(root, () =>
     proposedItemQualitySummary({
@@ -1696,11 +1498,11 @@ test("workflow utilities summarize proposed close candidate quality buckets", ()
     }),
   );
 
-  assert.equal(summary.total, 8);
-  assert.deepEqual(selected, [5, 6, 7, 8, 9, 10, 11, 12]);
+  assert.equal(summary.total, 11);
+  assert.deepEqual(selected, [5, 6, 7, 8, 9, 10, 11, 12, 15, 16, 17]);
   assert.equal(
     summary.summary,
-    "1 implemented-on-main, 1 duplicate/superseded, 1 needs PR close proof, 3 aging/low-signal, 1 policy-sensitive, 1 retry after guard skip",
+    "1 implemented-on-main, 1 duplicate/superseded, 1 needs PR close proof, 3 aging/low-signal, 1 policy-sensitive, 4 retry after guard skip",
   );
   assert.deepEqual(
     summary.buckets.map((bucket) => [bucket.bucket, bucket.count]),
@@ -1710,7 +1512,7 @@ test("workflow utilities summarize proposed close candidate quality buckets", ()
       ["needs_pr_close_coverage", 1],
       ["aging_or_low_signal", 3],
       ["policy_sensitive", 1],
-      ["retry_after_guard_skip", 1],
+      ["retry_after_guard_skip", 4],
     ],
   );
   assert.match(summary.buckets[2]?.next_step ?? "", /close-coverage proof/);
@@ -1745,8 +1547,9 @@ test("workflow utilities select proposed PR closes that can need coverage proof"
     "low_signal_unmergeable_pr",
     oldDate,
   );
-  write(
+  writeReview(
     path.join(root, "records/openclaw-openclaw/items/openclaw-openclaw-10.md"),
+    10,
     [
       "---",
       "repository: openclaw/openclaw",
@@ -1754,16 +1557,19 @@ test("workflow utilities select proposed PR closes that can need coverage proof"
       "decision: keep_open",
       "review_status: complete",
       "local_checkout_access: verified",
+      "local_checkout_access_source: runner_preflight_v1",
       "action_taken: kept_open",
       "close_reason: none",
       `item_created_at: ${oldDate}`,
-      `work_cluster_refs: ${JSON.stringify(["Superseded by #400"])}`,
+      CANONICAL_PULL_REQUEST_CLUSTER,
       "---",
       "",
     ].join("\n"),
+    { rootCauseCluster: CANONICAL_CLUSTER },
   );
-  write(
+  writeReview(
     path.join(root, "records/openclaw-openclaw/items/openclaw-openclaw-11.md"),
+    11,
     [
       "---",
       "repository: openclaw/openclaw",
@@ -1771,6 +1577,7 @@ test("workflow utilities select proposed PR closes that can need coverage proof"
       "decision: keep_open",
       "review_status: complete",
       "local_checkout_access: verified",
+      "local_checkout_access_source: runner_preflight_v1",
       "action_taken: kept_open",
       "close_reason: none",
       `item_created_at: ${oldDate}`,
@@ -1779,8 +1586,9 @@ test("workflow utilities select proposed PR closes that can need coverage proof"
       "",
     ].join("\n"),
   );
-  write(
+  writeReview(
     path.join(root, "records/openclaw-openclaw/items/openclaw-openclaw-12.md"),
+    12,
     [
       "---",
       "repository: openclaw/openclaw",
@@ -1788,6 +1596,7 @@ test("workflow utilities select proposed PR closes that can need coverage proof"
       "decision: keep_open",
       "review_status: complete",
       "local_checkout_access: verified",
+      "local_checkout_access_source: runner_preflight_v1",
       "action_taken: kept_open",
       "close_reason: none",
       `item_created_at: ${oldDate}`,
@@ -1802,9 +1611,20 @@ test("workflow utilities select proposed PR closes that can need coverage proof"
       "---",
       "",
     ].join("\n"),
+    {
+      mergeRiskOptions: [
+        {
+          category: "pause_or_close",
+          recommended: true,
+          title: "Pause or close",
+          body: "No replacement PR is identified.",
+        },
+      ],
+    },
   );
-  write(
+  writeReview(
     path.join(root, "records/openclaw-openclaw/items/openclaw-openclaw-13.md"),
+    13,
     [
       "---",
       "repository: openclaw/openclaw",
@@ -1812,6 +1632,7 @@ test("workflow utilities select proposed PR closes that can need coverage proof"
       "decision: keep_open",
       "review_status: complete",
       "local_checkout_access: verified",
+      "local_checkout_access_source: runner_preflight_v1",
       "action_taken: kept_open",
       "close_reason: none",
       `item_created_at: ${oldDate}`,
@@ -1820,6 +1641,15 @@ test("workflow utilities select proposed PR closes that can need coverage proof"
       "---",
       "",
     ].join("\n"),
+    {
+      prRating: {
+        overallTier: "F",
+        proofTier: "F",
+        patchTier: "NA",
+        summary: "Fixture rating.",
+        nextSteps: [],
+      },
+    },
   );
 
   const options = {
@@ -1897,8 +1727,9 @@ test("workflow utilities select gated product-direction PR close proposals", () 
 
 test("workflow utilities select apply-side author-budget promotion probes", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "clawsweeper-workflow-"));
-  write(
+  writeReview(
     path.join(root, "records/openclaw-openclaw/items/openclaw-openclaw-15.md"),
+    15,
     [
       "---",
       "repository: openclaw/openclaw",
@@ -1906,6 +1737,7 @@ test("workflow utilities select apply-side author-budget promotion probes", () =
       "decision: keep_open",
       "review_status: complete",
       "local_checkout_access: verified",
+      "local_checkout_access_source: runner_preflight_v1",
       "action_taken: kept_open",
       "close_reason: none",
       "item_created_at: 2026-01-01T00:00:00Z",
@@ -1914,6 +1746,21 @@ test("workflow utilities select apply-side author-budget promotion probes", () =
       "---",
       "",
     ].join("\n"),
+    {
+      prRating: {
+        overallTier: "D",
+        proofTier: "NA",
+        patchTier: "NA",
+        summary: "Fixture rating.",
+        nextSteps: [],
+      },
+      realBehaviorProof: {
+        status: "missing",
+        summary: "Fixture proof.",
+        evidenceKind: "not_applicable",
+        needsContributorAction: false,
+      },
+    },
   );
 
   const selected = withCwd(root, () =>
@@ -2001,8 +1848,9 @@ test("workflow utilities run a bounded confirmed prefix before proof and defer p
     oldDate,
   );
   writeProposedRecord(root, 40, "pull_request", "proposed_close", "stalled_unproven_pr", oldDate);
-  write(
+  writeReview(
     path.join(root, "records/openclaw-openclaw/items/openclaw-openclaw-50.md"),
+    50,
     [
       "---",
       "repository: openclaw/openclaw",
@@ -2010,6 +1858,7 @@ test("workflow utilities run a bounded confirmed prefix before proof and defer p
       "decision: keep_open",
       "review_status: complete",
       "local_checkout_access: verified",
+      "local_checkout_access_source: runner_preflight_v1",
       "action_taken: kept_open",
       "close_reason: none",
       `item_created_at: ${oldDate}`,
@@ -2018,6 +1867,15 @@ test("workflow utilities run a bounded confirmed prefix before proof and defer p
       "---",
       "",
     ].join("\n"),
+    {
+      prRating: {
+        overallTier: "F",
+        proofTier: "F",
+        patchTier: "NA",
+        summary: "Fixture rating.",
+        nextSteps: [],
+      },
+    },
   );
 
   assert.deepEqual(
@@ -2064,8 +1922,9 @@ test("workflow utilities backfill promotion probes after confirmed close proposa
     [10, "2026-01-02T00:00:00Z"],
     [20, "2026-01-04T00:00:00Z"],
   ]) {
-    write(
+    writeReview(
       path.join(root, `records/openclaw-openclaw/items/openclaw-openclaw-${number}.md`),
+      number,
       [
         "---",
         "repository: openclaw/openclaw",
@@ -2073,6 +1932,7 @@ test("workflow utilities backfill promotion probes after confirmed close proposa
         "decision: keep_open",
         "review_status: complete",
         "local_checkout_access: verified",
+        "local_checkout_access_source: runner_preflight_v1",
         "action_taken: kept_open",
         "close_reason: none",
         `item_created_at: ${oldDate}`,
@@ -2082,6 +1942,15 @@ test("workflow utilities backfill promotion probes after confirmed close proposa
         "---",
         "",
       ].join("\n"),
+      {
+        prRating: {
+          overallTier: "F",
+          proofTier: "F",
+          patchTier: "NA",
+          summary: "Fixture rating.",
+          nextSteps: [],
+        },
+      },
     );
   }
   write(
@@ -2117,8 +1986,9 @@ test("workflow utilities cool down recently examined promotion probes", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "clawsweeper-workflow-"));
   const oldDate = "2024-01-01T00:00:00Z";
   const promotionRecord = (number, applyCheckedAt, coverageProof = false, reviewedAt = "") =>
-    write(
+    writeReview(
       path.join(root, `records/openclaw-openclaw/items/openclaw-openclaw-${number}.md`),
+      number,
       [
         "---",
         "repository: openclaw/openclaw",
@@ -2126,17 +1996,29 @@ test("workflow utilities cool down recently examined promotion probes", () => {
         "decision: keep_open",
         "review_status: complete",
         "local_checkout_access: verified",
+        "local_checkout_access_source: runner_preflight_v1",
         "action_taken: kept_open",
         "close_reason: none",
         `item_created_at: ${oldDate}`,
         `apply_checked_at: ${applyCheckedAt}`,
         ...(reviewedAt ? [`reviewed_at: ${reviewedAt}`] : []),
         ...(coverageProof
-          ? [`work_cluster_refs: ${JSON.stringify(["Superseded by #400"])}`]
+          ? [CANONICAL_PULL_REQUEST_CLUSTER]
           : ["pr_rating_overall: F", "pr_rating_proof: F"]),
         "---",
         "",
       ].join("\n"),
+      coverageProof
+        ? { rootCauseCluster: CANONICAL_CLUSTER }
+        : {
+            prRating: {
+              overallTier: "F",
+              proofTier: "F",
+              patchTier: "NA",
+              summary: "Fixture rating.",
+              nextSteps: [],
+            },
+          },
     );
   promotionRecord(10, new Date(Date.now() - 60 * 60 * 1000).toISOString());
   promotionRecord(20, new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString());
@@ -2192,8 +2074,9 @@ test("workflow utilities report truthful eligible inventory across cursor and pr
     oldDate,
   );
   const writePromotion = (number, applyCheckedAt) =>
-    write(
+    writeReview(
       path.join(root, `records/openclaw-openclaw/items/openclaw-openclaw-${number}.md`),
+      number,
       [
         "---",
         "repository: openclaw/openclaw",
@@ -2201,6 +2084,7 @@ test("workflow utilities report truthful eligible inventory across cursor and pr
         "decision: keep_open",
         "review_status: complete",
         "local_checkout_access: verified",
+        "local_checkout_access_source: runner_preflight_v1",
         "action_taken: kept_open",
         "close_reason: none",
         `item_created_at: ${oldDate}`,
@@ -2210,11 +2094,21 @@ test("workflow utilities report truthful eligible inventory across cursor and pr
         "---",
         "",
       ].join("\n"),
+      {
+        prRating: {
+          overallTier: "F",
+          proofTier: "F",
+          patchTier: "NA",
+          summary: "Fixture rating.",
+          nextSteps: [],
+        },
+      },
     );
   writePromotion(40, new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString());
   writePromotion(50, new Date(Date.now() - 60 * 60 * 1000).toISOString());
-  write(
+  writeReview(
     path.join(root, "records/openclaw-openclaw/items/openclaw-openclaw-60.md"),
+    60,
     [
       "---",
       "repository: openclaw/openclaw",
@@ -2298,8 +2192,9 @@ test("workflow utilities do not call policy- or age-excluded proposals inconsist
     "stale_insufficient_info",
     staleGateDate,
   );
-  write(
+  writeReview(
     path.join(root, "records/openclaw-openclaw/items/openclaw-openclaw-50.md"),
+    50,
     [
       "---",
       "repository: openclaw/openclaw",
@@ -2312,6 +2207,7 @@ test("workflow utilities do not call policy- or age-excluded proposals inconsist
       "---",
       "",
     ].join("\n"),
+    { decision: "keep_open", confidence: "high", closeReason: "implemented_on_main" },
   );
 
   const inventory = withCwd(root, () =>
@@ -2360,8 +2256,9 @@ test("workflow utilities use spare proof capacity to rotate promotion probes", (
     [60, "2026-01-03T00:00:00Z"],
     [70, "2026-01-04T00:00:00Z"],
   ]) {
-    write(
+    writeReview(
       path.join(root, `records/openclaw-openclaw/items/openclaw-openclaw-${number}.md`),
+      number,
       [
         "---",
         "repository: openclaw/openclaw",
@@ -2369,14 +2266,16 @@ test("workflow utilities use spare proof capacity to rotate promotion probes", (
         "decision: keep_open",
         "review_status: complete",
         "local_checkout_access: verified",
+        "local_checkout_access_source: runner_preflight_v1",
         "action_taken: kept_open",
         "close_reason: none",
         `item_created_at: ${oldDate}`,
         `apply_checked_at: ${applyCheckedAt}`,
-        `work_cluster_refs: ${JSON.stringify(["Superseded by #400"])}`,
+        CANONICAL_PULL_REQUEST_CLUSTER,
         "---",
         "",
       ].join("\n"),
+      { rootCauseCluster: CANONICAL_CLUSTER },
     );
   }
   const options = {
@@ -2533,6 +2432,66 @@ test("workflow utilities advance fast and coverage-proof cursors from the exact 
   assert.equal(cursor.coverage_proof_cursor.next_after_number, 40);
 });
 
+test("runtime-budget cursor resumes the next candidate without rescanning the completed prefix", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "clawsweeper-workflow-"));
+  const cursorPath = path.join(root, "results/apply-cursors/openclaw-openclaw.json");
+  const reportPath = path.join(root, "apply-report.json");
+  const tracePath = path.join(root, "apply-cursor-trace.json");
+  const options = {
+    targetRepo: "openclaw/openclaw",
+    applyKind: "all",
+    applyCloseReasons: "all",
+    staleMinAgeDays: 60,
+    minAgeDays: 0,
+    minAgeMinutes: null,
+    batchSize: 5,
+    cursorPath,
+  };
+  try {
+    for (const [number, day] of [
+      [10, "01"],
+      [20, "02"],
+      [30, "03"],
+      [40, "04"],
+      [50, "05"],
+    ] as const) {
+      writeProposedRecord(
+        root,
+        number,
+        "issue",
+        "proposed_close",
+        "implemented_on_main",
+        "2024-01-01T00:00:00Z",
+        { applyCheckedAt: `2026-01-${day}T00:00:00Z` },
+      );
+    }
+    assert.deepEqual(
+      withCwd(root, () => proposedItemNumbers(options)),
+      [10, 20, 30, 40, 50],
+    );
+    write(reportPath, JSON.stringify([{ number: 0, action: "skipped_runtime_budget" }]));
+    write(tracePath, JSON.stringify({ schema_version: 1, examined_item_numbers: [10, 20] }));
+
+    withCwd(root, () =>
+      writeApplyCursor(
+        cursorPath,
+        reportPath,
+        "openclaw/openclaw",
+        "10,20,30,40,50",
+        "",
+        tracePath,
+      ),
+    );
+
+    assert.deepEqual(
+      withCwd(root, () => proposedItemNumbers({ ...options, batchSize: 3 })),
+      [30, 40, 50],
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("workflow utilities count records advanced by the apply cursor", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "clawsweeper-workflow-"));
   const reportPath = path.join(root, "apply-report.json");
@@ -2564,6 +2523,7 @@ test("workflow utilities select cursor-based PR comment sync batches", () => {
     reviewCommentUrl: "https://github.com/openclaw/openclaw/pull/34#issuecomment-9034",
   });
   writeCommentSyncRecord(root, 35, "pull_request", "retry_stale_canonical_comment_sync");
+  writeCommentSyncRecord(root, 39, "pull_request", "retry_pr_close_coverage_proof");
   writeCommentSyncRecord(root, 36, "pull_request", "corrected_stale_canonical_comment");
   writeCommentSyncRecord(root, 37, "pull_request", "skipped_changed_since_review", {
     decision: "close",
@@ -2606,10 +2566,10 @@ test("workflow utilities select cursor-based PR comment sync batches", () => {
       }),
     ),
     {
-      item_numbers: "30,34,35",
-      count: "3",
+      item_numbers: "30,34,35,39",
+      count: "4",
       cursor: "20",
-      next_cursor: "35",
+      next_cursor: "39",
       wrapped: "false",
     },
   );
@@ -2635,6 +2595,868 @@ test("workflow utilities select cursor-based PR comment sync batches", () => {
   );
 });
 
+test("durable all-item sync publishes guarded reviews without selecting terminal records", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "clawsweeper-workflow-"));
+  const cursorPath = path.join(root, "results/comment-sync-cursors/openclaw-openclaw.json");
+  const now = Date.now();
+  const fresh = new Date(now - 60_000).toISOString();
+  const stale = new Date(now - 8 * 24 * 60 * 60 * 1000).toISOString();
+  try {
+    writeCommentSyncRecord(root, 10, "issue", "kept_open");
+    writeCommentSyncRecord(root, 20, "pull_request", "skipped_changed_since_review", {
+      reviewCommentId: "9020",
+      reviewCommentUrl: "https://github.com/openclaw/openclaw/pull/20#issuecomment-9020",
+      reviewCommentHash: "a".repeat(64),
+      reviewedAt: stale,
+      reviewCommentSyncedAt: fresh,
+    });
+    writeCommentSyncRecord(root, 30, "issue", "kept_open", {
+      reviewCommentId: "9030",
+      reviewCommentUrl: "https://github.com/openclaw/openclaw/issues/30#issuecomment-9030",
+      reviewCommentHash: "b".repeat(64),
+      reviewedAt: fresh,
+      reviewCommentSyncedAt: stale,
+    });
+    writeCommentSyncRecord(root, 40, "pull_request", "kept_open", {
+      reviewCommentId: "9040",
+      reviewCommentUrl: "https://github.com/openclaw/openclaw/pull/40#issuecomment-9040",
+      reviewCommentHash: "c".repeat(64),
+      reviewedAt: stale,
+      reviewCommentSyncedAt: stale,
+    });
+    writeCommentSyncRecord(root, 50, "pull_request", "retry_stale_canonical_comment_sync", {
+      reviewCommentId: "9050",
+      reviewCommentUrl: "https://github.com/openclaw/openclaw/pull/50#issuecomment-9050",
+      reviewCommentHash: "d".repeat(64),
+      reviewedAt: stale,
+      reviewCommentSyncedAt: fresh,
+    });
+    writeCommentSyncRecord(root, 60, "pull_request", "skipped_changed_since_review", {
+      decision: "close",
+      closeReason: "duplicate_or_superseded",
+      reviewCommentId: "9060",
+      reviewCommentUrl: "https://github.com/openclaw/openclaw/pull/60#issuecomment-9060",
+      reviewCommentHash: "e".repeat(64),
+      reviewedAt: stale,
+      reviewCommentSyncedAt: fresh,
+    });
+    writeCommentSyncRecord(root, 70, "pull_request", "kept_open", {
+      reviewCommentId: "9070",
+      reviewCommentUrl: "https://github.com/openclaw/openclaw/pull/70#issuecomment-9070",
+      reviewCommentHash: "none",
+      reviewedAt: stale,
+      reviewCommentSyncedAt: fresh,
+    });
+    writeCommentSyncRecord(root, 80, "issue", "skipped_protected_label");
+    writeCommentSyncRecord(root, 90, "pull_request", "skipped_maintainer_authored");
+    writeCommentSyncRecord(root, 100, "pull_request", "skipped_close_exempt_label");
+    writeCommentSyncRecord(root, 110, "issue", "skipped_invalid_decision");
+    writeCommentSyncRecord(root, 120, "pull_request", "skipped_comment_auth");
+    writeCommentSyncRecord(root, 130, "issue", "skipped_stale_review_comment_sync");
+    writeCommentSyncRecord(root, 140, "issue", "skipped_low_signal_live_guard");
+    writeCommentSyncRecord(root, 150, "pull_request", "kept_open", {
+      reviewCommentId: "9150",
+      reviewCommentUrl: "https://github.com/openclaw/openclaw/pull/150#issuecomment-9150",
+      reviewCommentHash: "corrupt-comment-hash",
+      reviewedAt: stale,
+      reviewCommentSyncedAt: fresh,
+    });
+    writeCommentSyncRecord(root, 160, "issue", "kept_open", {
+      reviewCommentId: "9160",
+      reviewCommentUrl: "https://github.com/openclaw/openclaw/issues/160#issuecomment-9160",
+      reviewCommentHash: "f".repeat(64),
+      reviewedAt: new Date(now - 30_000).toISOString(),
+      reviewCommentSyncedAt: fresh,
+    });
+    writeCommentSyncRecord(root, 170, "pull_request", "kept_open", {
+      reviewCommentId: "9170",
+      reviewCommentUrl: "https://github.com/openclaw/openclaw/pull/170#issuecomment-9170",
+      reviewCommentHash: "1".repeat(64),
+      lastFullReviewAt: new Date(now - 30_000).toISOString(),
+      reviewCommentSyncedAt: fresh,
+    });
+    writeCommentSyncRecord(root, 180, "pull_request", "kept_open", {
+      reviewCommentId: "9180",
+      reviewCommentUrl: "https://github.com/openclaw/openclaw/pull/180#issuecomment-9180",
+      reviewCommentHash: "2".repeat(64),
+      lastFullReviewAt: stale,
+      reviewedAt: new Date(now - 30_000).toISOString(),
+      reviewCommentSyncedAt: fresh,
+    });
+    writeCommentSyncRecord(root, 190, "pull_request", "kept_open", {
+      reviewCommentId: "9190",
+      reviewCommentUrl: "https://github.com/openclaw/openclaw/pull/190#issuecomment-9190",
+      reviewCommentHash: "3".repeat(64),
+      reviewedAt: stale,
+      reviewCommentSyncedAt: fresh,
+      pullHeadSha: "reviewed-head",
+      currentPullHeadSha: "new-head",
+    });
+    writeCommentSyncRecord(root, 200, "issue", "skipped_protected_label", {
+      reviewCommentId: "9200",
+      reviewCommentUrl: "https://github.com/openclaw/openclaw/issues/200#issuecomment-9200",
+      reviewCommentHash: "4".repeat(64),
+      reviewedAt: stale,
+      reviewCommentSyncedAt: fresh,
+    });
+    writeCommentSyncRecord(root, 210, "pull_request", "skipped_maintainer_authored", {
+      reviewCommentId: "9210",
+      reviewCommentUrl: "https://github.com/openclaw/openclaw/pull/210#issuecomment-9210",
+      reviewCommentHash: "5".repeat(64),
+      reviewedAt: stale,
+      reviewCommentSyncedAt: fresh,
+    });
+
+    assert.deepEqual(
+      withCwd(root, () =>
+        commentSyncBatchOutput({
+          targetRepo: "openclaw/openclaw",
+          applyKind: "all",
+          batchSize: 20,
+          cursorPath,
+        }),
+      ),
+      {
+        item_numbers: "10,160,170,180,30,70,150,20,40,50,60,80,90,100,110,190,210",
+        count: "17",
+        cursor: "0",
+        next_cursor: "210",
+        wrapped: "false",
+      },
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("automatic comment sync publishes failed reviews and rechecks guarded PR heads", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "clawsweeper-workflow-"));
+  const cursorPath = path.join(root, "results/comment-sync-cursors/openclaw-openclaw.json");
+  const now = Date.now();
+  const reviewedAt = new Date(now - 30 * 60 * 1000).toISOString();
+  const syncedAt = new Date(now - 60 * 60 * 1000).toISOString();
+  try {
+    writeCommentSyncRecord(root, 101, "pull_request", "kept_open", {
+      reviewStatus: "failed",
+      reviewCommentId: "9101",
+      reviewCommentUrl: "https://github.com/openclaw/openclaw/pull/101#issuecomment-9101",
+      reviewCommentHash: "a".repeat(64),
+      reviewedAt,
+      reviewCommentSyncedAt: syncedAt,
+    });
+    writeCommentSyncRecord(root, 102, "pull_request", "skipped_protected_label", {
+      reviewCommentId: "9102",
+      reviewCommentUrl: "https://github.com/openclaw/openclaw/pull/102#issuecomment-9102",
+      reviewCommentHash: "b".repeat(64),
+      reviewedAt,
+      reviewCommentSyncedAt: syncedAt,
+      pullHeadSha: "reviewed-head",
+      currentPullHeadSha: "new-head",
+    });
+    writeCommentSyncRecord(root, 103, "issue", "skipped_protected_label", {
+      reviewCommentId: "9103",
+      reviewCommentUrl: "https://github.com/openclaw/openclaw/issues/103#issuecomment-9103",
+      reviewCommentHash: "c".repeat(64),
+      reviewedAt: new Date(now - 2 * 60 * 60 * 1000).toISOString(),
+      reviewCommentSyncedAt: syncedAt,
+    });
+    const result = withCwd(root, () =>
+      commentSyncBatchOutput({
+        targetRepo: "openclaw/openclaw",
+        applyKind: "all",
+        batchSize: 40,
+        cursorPath,
+      }),
+    );
+    assert.deepEqual(result.item_numbers.split(",").map(Number), [101, 102]);
+    const failedRecord = path.join(
+      root,
+      "records/openclaw-openclaw/items/openclaw-openclaw-101.md",
+    );
+    fs.writeFileSync(
+      failedRecord,
+      fs
+        .readFileSync(failedRecord, "utf8")
+        .replace(/^---\n/, `---\nreview_comment_checked_at: ${new Date(now).toISOString()}\n`),
+    );
+    const afterPublication = withCwd(root, () =>
+      commentSyncBatchOutput({
+        targetRepo: "openclaw/openclaw",
+        applyKind: "all",
+        batchSize: 40,
+        cursorPath,
+      }),
+    );
+    assert.deepEqual(afterPublication.item_numbers.split(",").map(Number), [102]);
+    const overdue = new Date(now - 8 * 24 * 60 * 60 * 1000).toISOString();
+    fs.writeFileSync(
+      failedRecord,
+      fs
+        .readFileSync(failedRecord, "utf8")
+        .replace(/^review_comment_synced_at:.*$/m, `review_comment_synced_at: ${overdue}`)
+        .replace(/^review_comment_checked_at:.*$/m, `review_comment_checked_at: ${overdue}`)
+        .replace(/^reviewed_at:.*$/m, `reviewed_at: ${overdue}`),
+    );
+    for (const [number, action] of [
+      [104, "skipped_protected_label"],
+      [105, "skipped_maintainer_authored"],
+    ] as const) {
+      writeCommentSyncRecord(root, number, "issue", action, {
+        reviewStatus: "failed",
+        reviewCommentId: String(9_000 + number),
+        reviewCommentUrl: `https://github.com/openclaw/openclaw/issues/${number}#issuecomment-${9_000 + number}`,
+        reviewCommentHash: "d".repeat(64),
+        reviewedAt: overdue,
+        reviewCommentSyncedAt: overdue,
+      });
+    }
+    const afterMaintenanceInterval = withCwd(root, () =>
+      commentSyncBatchOutput({
+        targetRepo: "openclaw/openclaw",
+        applyKind: "all",
+        batchSize: 40,
+        cursorPath,
+      }),
+    );
+    assert.deepEqual(
+      afterMaintenanceInterval.item_numbers
+        .split(",")
+        .map(Number)
+        .sort((left, right) => left - right),
+      [101, 102, 104, 105],
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("checked-only comments and failed durable repairs remain eligible until synchronized", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "clawsweeper-workflow-"));
+  const cursorPath = path.join(root, "results/comment-sync-cursors/openclaw-openclaw.json");
+  const checkedAt = new Date().toISOString();
+  try {
+    for (const [number, type, action, status] of [
+      [201, "issue", "kept_open", "complete"],
+      [202, "issue", "skipped_protected_label", "complete"],
+      [203, "pull_request", "kept_open", "failed"],
+      [204, "pull_request", "retry_stale_canonical_comment_sync", "failed"],
+    ] as const) {
+      writeCommentSyncRecord(root, number, type, action, {
+        reviewStatus: status,
+        reviewCommentId: String(9_000 + number),
+        reviewCommentUrl: `https://github.com/openclaw/openclaw/issues/${number}#issuecomment-${9_000 + number}`,
+        reviewCommentHash: "a".repeat(64),
+        reviewedAt: "2020-01-01T00:00:00Z",
+        ...(number === 204 ? { reviewCommentSyncedAt: checkedAt } : {}),
+      });
+      const reportPath = path.join(
+        root,
+        `records/openclaw-openclaw/items/openclaw-openclaw-${number}.md`,
+      );
+      fs.writeFileSync(
+        reportPath,
+        fs
+          .readFileSync(reportPath, "utf8")
+          .replace(/^---\n/, `---\nreview_comment_checked_at: ${checkedAt}\n`),
+      );
+    }
+    writeCommentSyncRecord(root, 500, "pull_request", "kept_open", {
+      reviewCommentId: "9500",
+      reviewCommentUrl: "https://github.com/openclaw/openclaw/pull/500#issuecomment-9500",
+      reviewCommentHash: "a".repeat(64),
+      reviewedAt: "2020-01-01T00:00:00Z",
+      reviewCommentSyncedAt: checkedAt,
+    });
+    writeCommentSyncCursor(cursorPath, 250, "openclaw/openclaw");
+    assert.equal(
+      withCwd(root, () =>
+        commentSyncBatchOutput({
+          targetRepo: "openclaw/openclaw",
+          applyKind: "all",
+          batchSize: 1,
+          cursorPath,
+        }),
+      ).item_numbers,
+      "201",
+    );
+    writeCommentSyncCursor(cursorPath, 0, "openclaw/openclaw");
+    const select = () =>
+      withCwd(root, () =>
+        commentSyncBatchOutput({
+          targetRepo: "openclaw/openclaw",
+          applyKind: "all",
+          batchSize: 40,
+          cursorPath,
+        }),
+      )
+        .item_numbers.split(",")
+        .filter(Boolean)
+        .map(Number);
+    assert.deepEqual(select(), [204, 201, 202, 203, 500]);
+    for (const number of [201, 202, 203]) {
+      const reportPath = path.join(
+        root,
+        `records/openclaw-openclaw/items/openclaw-openclaw-${number}.md`,
+      );
+      fs.writeFileSync(
+        reportPath,
+        fs
+          .readFileSync(reportPath, "utf8")
+          .replace(/^---\n/, `---\nreview_comment_synced_at: ${checkedAt}\n`),
+      );
+    }
+    assert.deepEqual(select(), [204, 500]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("refreshed and timestamp-less guarded reviews cross an existing automatic cursor", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "clawsweeper-workflow-"));
+  const cursorPath = path.join(root, "results/comment-sync-cursors/openclaw-openclaw.json");
+  const now = Date.now();
+  const syncedAt = new Date(now - 60_000).toISOString();
+  try {
+    for (let number = 101; number <= 140; number += 1) {
+      writeCommentSyncRecord(root, number, "pull_request", "kept_open", {
+        reviewCommentId: `${9_000 + number}`,
+        reviewCommentUrl: `https://github.com/openclaw/openclaw/pull/${number}#issuecomment-${9_000 + number}`,
+        reviewCommentHash: "a".repeat(64),
+        reviewedAt: syncedAt,
+        reviewCommentSyncedAt: syncedAt,
+      });
+    }
+    for (const { number, action, reviewedAt, reviewCommentSyncedAt } of [
+      {
+        number: 5,
+        action: "skipped_protected_label",
+        reviewedAt: new Date(now - 10_000).toISOString(),
+        reviewCommentSyncedAt: syncedAt,
+      },
+      {
+        number: 6,
+        action: "skipped_maintainer_authored",
+        reviewedAt: new Date(now - 30_000).toISOString(),
+      },
+      {
+        number: 7,
+        action: "skipped_close_exempt_label",
+        reviewedAt: new Date(now - 20_000).toISOString(),
+        reviewCommentSyncedAt: "not-a-timestamp",
+      },
+    ]) {
+      writeCommentSyncRecord(root, number, "issue", action, {
+        reviewCommentId: `${9_000 + number}`,
+        reviewCommentUrl: `https://github.com/openclaw/openclaw/issues/${number}#issuecomment-${9_000 + number}`,
+        reviewCommentHash: "b".repeat(64),
+        reviewedAt,
+        reviewCommentSyncedAt,
+      });
+    }
+    writeCommentSyncCursor(cursorPath, 100, "openclaw/openclaw");
+
+    const result = withCwd(root, () =>
+      commentSyncBatchOutput({
+        targetRepo: "openclaw/openclaw",
+        applyKind: "all",
+        batchSize: 40,
+        cursorPath,
+      }),
+    );
+    const selected = result.item_numbers.split(",").map(Number);
+
+    assert.deepEqual(selected.slice(0, 4), [101, 5, 7, 6]);
+    assert.equal(selected.length, 40);
+    assert.equal(result.next_cursor, "137");
+    assert.equal(result.wrapped, "false");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("post-sync guarded action changes return to the durable comment queue", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "clawsweeper-workflow-"));
+  const cursorPath = path.join(root, "results/comment-sync-cursors/openclaw-openclaw.json");
+  try {
+    for (const [number, actionTaken, applyCheckedAt] of [
+      [10, "skipped_protected_label", "2026-08-02T00:00:00Z"],
+      [20, "skipped_maintainer_authored", "2026-08-02T00:00:00Z"],
+      [30, "skipped_close_exempt_label", "2026-08-02T00:00:00Z"],
+      [40, "skipped_protected_label", "2026-08-01T00:30:00Z"],
+    ] as const) {
+      writeCommentSyncRecord(root, number, "pull_request", actionTaken, {
+        reviewCommentId: String(9_000 + number),
+        reviewCommentUrl: `https://github.com/openclaw/openclaw/pull/${number}#issuecomment-${9_000 + number}`,
+        reviewCommentHash: "a".repeat(64),
+        reviewedAt: "2026-08-01T00:00:00Z",
+        reviewCommentSyncedAt: "2026-08-01T01:00:00Z",
+        applyCheckedAt,
+      });
+    }
+
+    const result = withCwd(root, () =>
+      commentSyncBatchOutput({
+        targetRepo: "openclaw/openclaw",
+        applyKind: "all",
+        batchSize: 40,
+        cursorPath,
+      }),
+    );
+
+    assert.equal(result.item_numbers, "40,10,20,30");
+    assert.equal(result.count, "4");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("invalid decisions never enqueue close reasons forbidden by their target repository", () => {
+  for (const { targetRepo, expected } of [
+    { targetRepo: "openclaw/openclaw", expected: "1,2,3" },
+    { targetRepo: "openclaw/clawhub", expected: "2,3" },
+    { targetRepo: "openclaw/clawsweeper", expected: "2,3" },
+    { targetRepo: "steipete/tool.v2_debug", expected: "3" },
+  ]) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "clawsweeper-workflow-"));
+    const targetSlug = targetRepo.replace(/[^a-z0-9_.-]+/g, "-");
+    const cursorPath = path.join(root, `results/comment-sync-cursors/${targetSlug}.json`);
+    try {
+      writeCommentSyncRecord(root, 1, "issue", "skipped_invalid_decision", {
+        targetRepo,
+        decision: "close",
+        closeReason: "duplicate_or_superseded",
+      });
+      writeCommentSyncRecord(root, 2, "issue", "skipped_invalid_decision", {
+        targetRepo,
+        decision: "close",
+        closeReason: "implemented_on_main",
+      });
+      writeCommentSyncRecord(root, 3, "issue", "skipped_invalid_decision", {
+        targetRepo,
+        decision: "keep_open",
+      });
+
+      const result = withCwd(root, () =>
+        commentSyncBatchOutput({ targetRepo, applyKind: "all", batchSize: 40, cursorPath }),
+      );
+      assert.equal(result.item_numbers, expected, targetRepo);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test("unverified checkouts and timestamp-less comments never monopolize urgent sync", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "clawsweeper-workflow-"));
+  const cursorPath = path.join(root, "results/comment-sync-cursors/openclaw-openclaw.json");
+  const syncedAt = new Date().toISOString();
+  try {
+    for (let number = 1; number <= 45; number += 1) {
+      writeCommentSyncRecord(root, number, "pull_request", "kept_open", {
+        reviewCommentId: `${9_000 + number}`,
+        reviewCommentUrl: `https://github.com/openclaw/openclaw/pull/${number}#issuecomment-${9_000 + number}`,
+        reviewCommentHash: "a".repeat(64),
+        reviewedAt: "2025-01-01T00:00:00Z",
+        reviewCommentSyncedAt: syncedAt,
+      });
+    }
+    for (let number = 1_001; number <= 1_040; number += 1) {
+      writeCommentSyncRecord(root, number, "issue", "kept_open", {
+        localCheckoutAccess: "unverified",
+        reviewedAt: syncedAt,
+      });
+    }
+    for (let number = 2_001; number <= 2_040; number += 1) {
+      writeCommentSyncRecord(root, number, "issue", "kept_open", {
+        reviewCommentId: `${9_000 + number}`,
+        reviewCommentUrl: `https://github.com/openclaw/openclaw/issues/${number}#issuecomment-${9_000 + number}`,
+        reviewCommentHash: "b".repeat(64),
+        reviewedAt: "2025-01-01T00:00:00Z",
+      });
+    }
+
+    const options = {
+      targetRepo: "openclaw/openclaw",
+      applyKind: "all",
+      batchSize: 40,
+      cursorPath,
+    };
+    const first = withCwd(root, () => commentSyncBatchOutput(options));
+    assert.equal(first.item_numbers, Array.from({ length: 40 }, (_, index) => index + 1).join(","));
+    assert.equal(first.next_cursor, "40");
+
+    writeCommentSyncCursor(cursorPath, Number(first.next_cursor), options.targetRepo);
+    const second = withCwd(root, () => commentSyncBatchOutput(options));
+    assert.equal(second.item_numbers.startsWith("41,42,43,44,45,"), true);
+    assert.equal(
+      second.item_numbers.split(",").some((number) => Number(number) > 2_000),
+      false,
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("two pending pushes behind the cursor share a window without promoting a matching head", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "clawsweeper-workflow-"));
+  const targetRepo = "openclaw/openclaw",
+    cursorPath = path.join(root, "openclaw-openclaw.json");
+  try {
+    for (const number of [1, 2, 3, 11, 12, 13])
+      writeCommentSyncRecord(root, number, "pull_request", "kept_open", {
+        pullHeadSha: "a".repeat(40),
+        decision: "keep_open",
+        reviewCommentId: String(9000 + number),
+        reviewCommentUrl: "stored",
+        reviewCommentHash: "e".repeat(64),
+        reviewedAt: "2026-05-01T01:00:00Z",
+        reviewCommentSyncedAt: "2026-05-01T01:00:00Z",
+      });
+    writeCommentSyncCursor(cursorPath, 10, targetRepo);
+    const pushes = [2, 1, 3].map((number) => ({
+      number,
+      head: (number === 3 ? "a" : "b").repeat(40),
+      delivery: "push-" + number,
+    }));
+    const opts = { targetRepo, applyKind: "all", batchSize: 3, cursorPath };
+    const batch = withCwd(root, () => commentSyncBatchOutput(opts, pushes));
+    assert.equal(batch.item_numbers, "11,2,1");
+    assert.deepEqual(JSON.parse(batch.pending_pushes), pushes.slice(0, 2));
+    assert.equal(withCwd(root, () => commentSyncBatchOutput(opts, [])).item_numbers, "11,12,13");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("all-item sync reserves its first slot for cursor progress before urgent maintenance", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "clawsweeper-workflow-"));
+  const cursorPath = path.join(root, "results/comment-sync-cursors/openclaw-openclaw.json");
+  const fresh = new Date(Date.now() - 60_000).toISOString();
+  try {
+    for (let number = 1; number <= 45; number += 1) {
+      writeCommentSyncRecord(root, number, "pull_request", "kept_open", {
+        reviewCommentId: `${9000 + number}`,
+        reviewCommentUrl: `https://github.com/openclaw/openclaw/pull/${number}#issuecomment-${9000 + number}`,
+        reviewCommentHash: "a".repeat(64),
+        reviewedAt: fresh,
+        reviewCommentSyncedAt: fresh,
+      });
+    }
+    writeCommentSyncRecord(root, 9999, "issue", "kept_open");
+
+    const result = withCwd(root, () =>
+      commentSyncBatchOutput({
+        targetRepo: "openclaw/openclaw",
+        applyKind: "all",
+        batchSize: 40,
+        cursorPath,
+      }),
+    );
+    const selected = result.item_numbers.split(",").map(Number);
+
+    assert.equal(selected.length, 40);
+    assert.deepEqual(selected.slice(0, 2), [1, 9999]);
+    assert.equal(selected.includes(40), false);
+    assert.equal(result.next_cursor, "39");
+    assert.equal(result.wrapped, "false");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("urgent all-item repair keeps the numeric cursor frontier first", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "clawsweeper-workflow-"));
+  const cursorPath = path.join(root, "results/comment-sync-cursors/openclaw-openclaw.json");
+  const urgent = [97566, 95788, 105342, 87267, 106572];
+  try {
+    for (const [index, number] of urgent.entries()) {
+      writeCommentSyncRecord(root, number, "issue", "kept_open", {
+        reviewedAt: new Date(Date.UTC(2026, 7, 11, 22, index)).toISOString(),
+      });
+    }
+    const confirmedAt = "2026-08-11T22:00:00.000Z";
+    writeCommentSyncRecord(root, 105870, "pull_request", "kept_open", {
+      reviewCommentId: "9105870",
+      reviewCommentUrl: "https://github.com/openclaw/openclaw/pull/105870#issuecomment-9105870",
+      reviewCommentHash: "a".repeat(64),
+      reviewedAt: confirmedAt,
+      reviewCommentSyncedAt: confirmedAt,
+    });
+    writeCommentSyncCursor(cursorPath, 105854, "openclaw/openclaw");
+
+    const result = withCwd(root, () =>
+      commentSyncBatchOutput({
+        targetRepo: "openclaw/openclaw",
+        applyKind: "all",
+        batchSize: 6,
+        cursorPath,
+      }),
+    );
+
+    assert.equal(result.cursor, "105854");
+    assert.equal(result.next_cursor, "105870");
+    assert.deepEqual(result.item_numbers.split(",").map(Number), [105870, ...urgent.toReversed()]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("wrapped urgent comment-sync batches reserve one advancing cursor record", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "clawsweeper-workflow-"));
+  const cursorPath = path.join(root, "results/comment-sync-cursors/openclaw-openclaw.json");
+  try {
+    for (let number = 1; number <= 41; number += 1) {
+      writeCommentSyncRecord(root, number, "issue", "kept_open", {
+        reviewedAt: new Date(Date.now() + number * 1_000).toISOString(),
+      });
+    }
+    writeCommentSyncCursor(cursorPath, 1_000, "openclaw/openclaw");
+    const options = {
+      targetRepo: "openclaw/openclaw",
+      applyKind: "all",
+      batchSize: 40,
+      cursorPath,
+    };
+
+    const first = withCwd(root, () => commentSyncBatchOutput(options));
+    assert.equal(first.count, "40");
+    assert.equal(first.item_numbers.split(",").includes("1"), true);
+    assert.equal(first.next_cursor, "1");
+    assert.equal(first.wrapped, "true");
+
+    writeCommentSyncCursor(cursorPath, Number(first.next_cursor), options.targetRepo);
+    const second = withCwd(root, () => commentSyncBatchOutput(options));
+    assert.equal(second.item_numbers.split(",").includes("2"), true);
+    assert.equal(second.next_cursor, "41");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("fresh proof retries cannot monopolize successive all-item cursor windows", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "clawsweeper-workflow-"));
+  const cursorPath = path.join(root, "results/comment-sync-cursors/openclaw-openclaw.json");
+  const syncedAt = new Date().toISOString();
+  try {
+    for (let number = 1; number <= 45; number += 1) {
+      writeCommentSyncRecord(root, number, "pull_request", "skipped_pr_close_coverage_proof", {
+        reviewCommentId: `${9000 + number}`,
+        reviewCommentUrl: `https://github.com/openclaw/openclaw/pull/${number}#issuecomment-${9000 + number}`,
+        reviewCommentHash: "a".repeat(64),
+        reviewedAt: new Date(Date.now() - (46 - number) * 1000).toISOString(),
+        reviewCommentSyncedAt: syncedAt,
+      });
+    }
+    writeCommentSyncRecord(root, 999, "pull_request", "kept_open", {
+      reviewCommentId: "9999",
+      reviewCommentUrl: "https://github.com/openclaw/openclaw/pull/999#issuecomment-9999",
+      reviewCommentHash: "b".repeat(64),
+      reviewedAt: syncedAt,
+      reviewCommentSyncedAt: syncedAt,
+    });
+    const options = {
+      targetRepo: "openclaw/openclaw",
+      applyKind: "all",
+      batchSize: 40,
+      cursorPath,
+    };
+    const first = withCwd(root, () => commentSyncBatchOutput(options));
+    writeCommentSyncCursor(cursorPath, Number(first.next_cursor), options.targetRepo);
+    const second = withCwd(root, () => commentSyncBatchOutput(options));
+
+    assert.equal(first.item_numbers.split(",").length, 40);
+    assert.equal(second.item_numbers, "41,42,43,44,45,999");
+    assert.equal(second.next_cursor, "999");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("synchronized stale-sync retries cannot pin the urgent cursor", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "clawsweeper-workflow-"));
+  const cursorPath = path.join(root, "results/comment-sync-cursors/openclaw-openclaw.json");
+  const syncedAt = new Date().toISOString();
+  try {
+    for (const [number, action] of [
+      [10, "retry_stale_canonical_comment_sync"],
+      [20, "kept_open"],
+      [30, "kept_open"],
+    ] as const) {
+      writeCommentSyncRecord(root, number, "pull_request", action, {
+        reviewCommentId: `${9000 + number}`,
+        reviewCommentUrl: `https://github.com/openclaw/openclaw/pull/${number}#issuecomment-${9000 + number}`,
+        reviewCommentHash: "a".repeat(64),
+        reviewedAt:
+          number === 10 ? new Date(Date.now() + 1000).toISOString() : "2026-01-01T00:00:00.000Z",
+        reviewCommentSyncedAt: syncedAt,
+      });
+    }
+    const options = {
+      targetRepo: "openclaw/openclaw",
+      applyKind: "all",
+      batchSize: 1,
+      cursorPath,
+    };
+    for (const expectedNumber of [10, 20, 30]) {
+      const result = withCwd(root, () => commentSyncBatchOutput(options));
+      assert.equal(result.item_numbers, String(expectedNumber));
+      writeCommentSyncCursor(cursorPath, Number(result.next_cursor), options.targetRepo);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("manual all-item cursors still include recently synchronized issues", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "clawsweeper-workflow-"));
+  const cursorDir = path.join(root, "results/comment-sync-cursors");
+  const syncedAt = new Date().toISOString();
+  try {
+    writeCommentSyncRecord(root, 5, "issue", "kept_open", {
+      reviewCommentId: "9005",
+      reviewCommentUrl: "https://github.com/openclaw/openclaw/issues/5#issuecomment-9005",
+      reviewCommentHash: "a".repeat(64),
+      reviewedAt: "2026-01-01T00:00:00.000Z",
+      reviewCommentSyncedAt: syncedAt,
+    });
+    const options = {
+      targetRepo: "openclaw/openclaw",
+      applyKind: "all",
+      batchSize: 40,
+    };
+    const automatic = withCwd(root, () =>
+      commentSyncBatchOutput({
+        ...options,
+        cursorPath: path.join(cursorDir, "openclaw-openclaw.json"),
+      }),
+    );
+    const manual = withCwd(root, () =>
+      commentSyncBatchOutput({
+        ...options,
+        cursorPath: path.join(cursorDir, "openclaw-openclaw-all-age0.json"),
+      }),
+    );
+
+    assert.equal(automatic.count, "0");
+    assert.equal(manual.item_numbers, "5");
+    assert.equal(manual.count, "1");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+for (const [input, expectedSlug] of [
+  ["openclaw/some.repo", "openclaw-some.repo"],
+  ["openclaw/some_repo", "openclaw-some_repo"],
+  ["OpenClaw/Some.Repo_Debug", "openclaw-some.repo_debug"],
+  ["openclaw/some-repo", "openclaw-some-repo"],
+  ["openclaw/some--repo", "openclaw-some--repo"],
+  ["openclaw/-some-", "openclaw--some-"],
+] as const) {
+  test(`workflow record lookup preserves the writer slug for ${input}`, (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "clawsweeper-workflow-slug-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const profile = repositoryProfileFor(input);
+    assert.equal(profile.slug, expectedSlug);
+    const checkedAt = "2026-01-02T00:00:00Z";
+    const record = [
+      "---",
+      `repository: ${profile.targetRepo}`,
+      "type: issue",
+      "review_status: complete",
+      "item_snapshot_hash: abc123",
+      "decision: close",
+      "confidence: high",
+      "action_taken: proposed_close",
+      "close_reason: implemented_on_main",
+      "item_created_at: 2024-01-01T00:00:00Z",
+      `apply_checked_at: ${checkedAt}`,
+      "---",
+      "",
+    ].join("\n");
+    const repoRoot = path.join(root, "records", profile.slug);
+    const item = path.join(repoRoot, "items", "41.md");
+    writeReview(item, 41, record, {
+      decision: "close",
+      confidence: "high",
+      closeReason: "implemented_on_main",
+    });
+    writeReview(
+      path.join(repoRoot, "items", "42.md"),
+      42,
+      record.replace("confidence: high", "confidence: low"),
+      { decision: "close", confidence: "low", closeReason: "implemented_on_main" },
+    );
+    const options = {
+      targetRepo: profile.targetRepo,
+      applyKind: "all",
+      applyCloseReasons: "all",
+      staleMinAgeDays: 60,
+      minAgeDays: 0,
+      minAgeMinutes: null,
+    };
+    withCwd(root, () => {
+      assert.deepEqual(proposedItemNumbers(options), [41]);
+      const inventory = proposedItemInventory(options);
+      assert.equal(inventory.eligible_total, 1);
+      assert.equal(inventory.inconsistent_or_stale, 1);
+      assert.equal(
+        commentSyncBatchOutput({
+          targetRepo: profile.targetRepo,
+          applyKind: "all",
+          batchSize: 40,
+          cursorPath: path.join(root, "comment-cursor.json"),
+        }).item_numbers,
+        "41,42",
+      );
+      const report = path.join(root, "apply-report.json");
+      const cursor = path.join(root, "apply-cursor.json");
+      write(report, JSON.stringify([{ number: 41, action: "kept_open" }]));
+      for (const section of ["items", "closed"]) {
+        if (section === "closed") {
+          fs.mkdirSync(path.join(repoRoot, section));
+          fs.renameSync(item, path.join(repoRoot, section, "41.md"));
+        }
+        writeApplyCursor(cursor, report, input);
+        assert.equal(
+          JSON.parse(fs.readFileSync(cursor, "utf8")).next_after_apply_checked_at,
+          checkedAt,
+          section,
+        );
+      }
+    });
+  });
+}
+
+test("fresh review priority crosses an existing maintenance cursor", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "clawsweeper-workflow-"));
+  const cursorPath = path.join(root, "results/comment-sync-cursors/openclaw-openclaw.json");
+  try {
+    writeCommentSyncRecord(root, 5, "issue", "kept_open", {
+      reviewedAt: new Date(Date.now() - 1_000).toISOString(),
+    });
+    writeCommentSyncRecord(root, 30, "pull_request", "kept_open", {
+      reviewedAt: new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString(),
+    });
+    writeCommentSyncCursor(cursorPath, 20, "openclaw/openclaw");
+
+    const result = withCwd(root, () =>
+      commentSyncBatchOutput({
+        targetRepo: "openclaw/openclaw",
+        applyKind: "all",
+        batchSize: 1,
+        cursorPath,
+      }),
+    );
+
+    assert.equal(result.item_numbers, "5");
+    assert.equal(result.count, "1");
+    assert.equal(result.next_cursor, "20");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 function withCwd(cwd, callback) {
   const previous = process.cwd();
   process.chdir(cwd);
@@ -2648,6 +3470,18 @@ function withCwd(cwd, callback) {
 function write(file, content) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, content);
+}
+
+function writeReview(file, number, content, decision = {}) {
+  write(
+    file,
+    withReviewRecord(content.replace(/^---\n/, `---\nnumber: ${number}\n`), {
+      decision: "keep_open",
+      confidence: "high",
+      closeReason: "none",
+      ...decision,
+    }),
+  );
 }
 
 function writeProposedRecord(
@@ -2671,18 +3505,24 @@ function writeProposedRecord(
   ];
   if (options.applyCheckedAt) lines.push(`apply_checked_at: ${options.applyCheckedAt}`);
   lines.push("---", "");
-  write(
+  writeReview(
     path.join(root, `records/openclaw-openclaw/items/openclaw-openclaw-${number}.md`),
+    number,
     lines.join("\n"),
+    { decision: "close", confidence: "high", closeReason },
   );
 }
 
 function writeCommentSyncRecord(root, number, type, actionTaken, options = {}) {
+  const targetRepo = options.targetRepo ?? "openclaw/openclaw";
+  const targetSlug = targetRepo.toLowerCase().replace(/[^a-z0-9_.-]+/g, "-");
   const lines = [
     "---",
-    "repository: openclaw/openclaw",
+    `repository: ${targetRepo}`,
     `type: ${type}`,
-    "review_status: complete",
+    `review_status: ${options.reviewStatus ?? "complete"}`,
+    `local_checkout_access: ${options.localCheckoutAccess ?? "verified"}`,
+    `local_checkout_access_source: ${options.localCheckoutAccessSource ?? "runner_preflight_v1"}`,
     "item_snapshot_hash: abc123",
     `action_taken: ${actionTaken}`,
   ];
@@ -2690,9 +3530,24 @@ function writeCommentSyncRecord(root, number, type, actionTaken, options = {}) {
   if (options.closeReason) lines.push(`close_reason: ${options.closeReason}`);
   if (options.reviewCommentId) lines.push(`review_comment_id: ${options.reviewCommentId}`);
   if (options.reviewCommentUrl) lines.push(`review_comment_url: ${options.reviewCommentUrl}`);
+  if (options.reviewCommentHash) lines.push(`review_comment_sha256: ${options.reviewCommentHash}`);
+  if (options.pullHeadSha) lines.push(`pull_head_sha: ${options.pullHeadSha}`);
+  if (options.currentPullHeadSha)
+    lines.push(`current_pull_head_sha: ${options.currentPullHeadSha}`);
+  if (options.lastFullReviewAt) lines.push(`last_full_review_at: ${options.lastFullReviewAt}`);
+  if (options.reviewedAt) lines.push(`reviewed_at: ${options.reviewedAt}`);
+  if (options.applyCheckedAt) lines.push(`apply_checked_at: ${options.applyCheckedAt}`);
+  if (options.reviewCommentSyncedAt)
+    lines.push(`review_comment_synced_at: ${options.reviewCommentSyncedAt}`);
   lines.push("---", "");
-  write(
-    path.join(root, `records/openclaw-openclaw/items/openclaw-openclaw-${number}.md`),
+  writeReview(
+    path.join(root, `records/${targetSlug}/items/${targetSlug}-${number}.md`),
+    number,
     lines.join("\n"),
+    {
+      decision: options.decision ?? "keep_open",
+      confidence: "high",
+      closeReason: options.closeReason ?? "none",
+    },
   );
 }

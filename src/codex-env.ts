@@ -39,9 +39,14 @@ export function codexModelArgs(requestedModel: string): string[] {
 export function redactInternalCodexModel(
   value: string | null | undefined,
   codexHome = process.env.CODEX_HOME?.trim() || join(homedir(), ".codex"),
+  additionalModels: readonly string[] = [],
 ): string {
   let redacted = value ?? "";
-  const configuredModels = [process.env.CLAWSWEEPER_INTERNAL_MODEL?.trim() ?? ""];
+  const configuredModels = [
+    process.env.CLAWSWEEPER_INTERNAL_MODEL?.trim() ?? "",
+    process.env.CLAWSWEEPER_OPENCLAW_MODEL?.trim() ?? "",
+    ...additionalModels,
+  ];
   const configPath = codexHome ? join(codexHome, "config.toml") : "";
   if (configPath && existsSync(configPath)) {
     const match = readFileSync(configPath, "utf8").match(
@@ -55,7 +60,8 @@ export function redactInternalCodexModel(
       }
     }
   }
-  for (const model of configuredModels.filter(Boolean)) {
+  // Replacing a prefix first would expose the remainder of a longer private ID.
+  for (const model of configuredModels.filter(Boolean).sort((a, b) => b.length - a.length)) {
     redacted = redacted.replaceAll(model, "[REDACTED_INTERNAL_MODEL]");
   }
   return redacted.replace(
@@ -69,6 +75,7 @@ export function codexEnv(options: CodexEnvOptions = {}): NodeJS.ProcessEnv {
   const ghToken = options.ghToken?.trim();
   delete env.GH_TOKEN;
   delete env.GITHUB_TOKEN;
+  delete env.REPO_TOKEN;
   delete env.COMMIT_SWEEPER_TARGET_GH_TOKEN;
   delete env.CLAWSWEEPER_PROOF_INSPECTION_TOKEN;
   delete env.CLAWSWEEPER_APP_ID;
@@ -77,8 +84,13 @@ export function codexEnv(options: CodexEnvOptions = {}): NodeJS.ProcessEnv {
   delete env.CLAWSWEEPER_CRABFLEET_SERVICE_TOKEN;
   delete env.CLAWSWEEPER_CRABFLEET_RUNNER_PTY_URL;
   delete env.CLAWSWEEPER_CRABFLEET_WORK_STATE_URL;
+  for (const key of Object.keys(env)) {
+    // Keep trusted preparation's process-local Git overrides out of model subprocesses.
+    if (/^GIT_CONFIG_(COUNT|PARAMETERS|(KEY|VALUE)_\d+)$/i.test(key)) delete env[key];
+    if (/^CLAWSWEEPER_.*GH_TOKEN$/.test(key)) delete env[key];
+  }
   if (!options.preserveCodexAuth) {
-    delete env.OPENAI_API_KEY;
+    if (env.CLAWSWEEPER_RUNNER !== "openclaw") delete env.OPENAI_API_KEY;
     delete env.CODEX_API_KEY;
     delete env.CODEX_ACCESS_TOKEN;
   }

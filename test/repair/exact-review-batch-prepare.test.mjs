@@ -1,252 +1,208 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { createServer } from "node:http";
+import { createHmac } from "node:crypto";
 
+import { runBoundedPool } from "../../scripts/prepare-exact-review-batch.mjs";
 import {
-  createIsolatedStateClone,
-  importPreparedMutationObjects,
-  run,
-  runBoundedPool,
-} from "../../scripts/prepare-exact-review-batch.mjs";
+  packExactReviewBundle,
+  unpackExactReviewBundle,
+} from "../../scripts/exact-review-artifact-cache.mjs";
 
-test("bounded preparation never exceeds four workers and preserves manifest order", async () => {
-  const completionOrder = [];
+test("bounded preparation pool respects the configured concurrency", async () => {
   let active = 0;
   let peak = 0;
-  const items = Array.from({ length: 32 }, (_, index) => index);
-  const { results, peak: reportedPeak } = await runBoundedPool(items, 4, async (item) => {
+  const result = await runBoundedPool([1, 2, 3, 4, 5], 2, async (value) => {
     active += 1;
     peak = Math.max(peak, active);
-    await new Promise((resolve) => setTimeout(resolve, (7 - (item % 7)) * 2));
-    completionOrder.push(item);
+    await new Promise((resolve) => setTimeout(resolve, 5));
     active -= 1;
-    return `outcome-${item}`;
+    return value * 2;
   });
-
-  assert.equal(peak, 4);
-  assert.equal(reportedPeak, 4);
-  assert.notDeepEqual(completionOrder, items);
-  assert.deepEqual(
-    results,
-    items.map((item) => `outcome-${item}`),
-  );
+  assert.equal(peak, 2);
+  assert.equal(result.peak, 2);
+  assert.deepEqual(result.results, [2, 4, 6, 8, 10]);
 });
 
-test("concurrency one is serial and invalid concurrency fails closed", async () => {
-  const order = [];
-  const { results, peak } = await runBoundedPool([3, 2, 1], 1, async (item) => {
-    order.push(item);
-    return item * 2;
-  });
-  assert.deepEqual(order, [3, 2, 1]);
-  assert.deepEqual(results, [6, 4, 2]);
-  assert.equal(peak, 1);
-  await assert.rejects(() => runBoundedPool([1], 5, async () => 1), /between 1 and 4/);
-});
-
-test("a process timeout terminates the full worker process group", async () => {
-  const startedAt = Date.now();
-  const result = await run(process.execPath, ["-e", "setInterval(() => {}, 1_000)"], {
-    timeoutMs: 25,
-  });
-  assert.equal(result.timedOut, true);
-  assert.ok(Date.now() - startedAt < 1_000);
-});
-
-test("parallel preparers use independent shallow state repositories", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "clawsweeper-exact-review-state-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const origin = join(root, "origin.git");
+test("artifact cache archive round-trips exact file bytes deterministically", () => {
+  const root = mkdtempSync(join(tmpdir(), "exact-review-artifact-archive-"));
   const source = join(root, "source");
-  const stateRoot = join(root, "state");
-  git(root, "init", "--bare", origin);
-  git(root, "clone", origin, source);
-  git(source, "config", "user.name", "ClawSweeper Test");
-  git(source, "config", "user.email", "clawsweeper@example.com");
-  writeFileSync(join(source, "record.md"), "record\n");
-  git(source, "add", "record.md");
-  git(source, "commit", "-m", "seed state");
-  git(source, "branch", "-M", "state");
-  git(source, "push", "origin", "state");
-  const remoteUrl = `file://${origin}`;
-  git(root, "clone", "--depth", "1", "--branch", "state", remoteUrl, stateRoot);
-  git(stateRoot, "config", "--local", "user.name", "State Publisher");
-  git(stateRoot, "config", "--local", "user.email", "state-publisher@example.com");
-  git(
-    stateRoot,
-    "config",
-    "--local",
-    "http.https://github.invalid/.extraheader",
-    "AUTHORIZATION: basic fixture",
-  );
-  const baselineSha = git(stateRoot, "rev-parse", "HEAD");
-  const left = join(root, "left");
-  const right = join(root, "right");
-
-  await Promise.all([
-    createIsolatedStateClone({
-      stateRoot,
-      destination: left,
-      baselineSha,
-      timeoutMs: 5_000,
-    }),
-    createIsolatedStateClone({
-      stateRoot,
-      destination: right,
-      baselineSha,
-      timeoutMs: 5_000,
-    }),
-  ]);
-
-  assert.equal(git(left, "remote", "get-url", "origin"), remoteUrl);
-  assert.equal(git(right, "remote", "get-url", "origin"), remoteUrl);
-  assert.equal(git(left, "config", "--local", "user.name"), "State Publisher");
-  assert.equal(git(right, "config", "--local", "user.email"), "state-publisher@example.com");
-  assert.equal(
-    git(left, "config", "--local", "http.https://github.invalid/.extraheader"),
-    "AUTHORIZATION: basic fixture",
-  );
-  assert.equal(git(left, "rev-parse", "HEAD"), baselineSha);
-  assert.equal(git(right, "rev-parse", "HEAD"), baselineSha);
-  assert.equal(git(left, "rev-parse", "--is-shallow-repository"), "true");
-  assert.equal(git(right, "rev-parse", "--is-shallow-repository"), "true");
-  const leftGitDir = git(left, "rev-parse", "--absolute-git-dir");
-  const rightGitDir = git(right, "rev-parse", "--absolute-git-dir");
-  assert.notEqual(leftGitDir, rightGitDir);
-  assert.notEqual(join(leftGitDir, "shallow"), join(rightGitDir, "shallow"));
-
-  writeFileSync(join(source, "record.md"), "updated\n");
-  git(source, "commit", "-am", "update state");
-  git(source, "push", "origin", "state");
-  const updatedSha = git(source, "rev-parse", "HEAD");
-  const fetches = await Promise.all([
-    run("git", ["-C", left, "fetch", "--depth=1", "origin", "state"]),
-    run("git", ["-C", right, "fetch", "--depth=1", "origin", "state"]),
-  ]);
-  assert.deepEqual(
-    fetches.map(({ code }) => code),
-    [0, 0],
-  );
-  git(left, "reset", "--hard", "FETCH_HEAD");
-  git(right, "reset", "--hard", "FETCH_HEAD");
-  assert.equal(git(left, "rev-parse", "HEAD"), updatedSha);
-  assert.equal(git(right, "rev-parse", "HEAD"), updatedSha);
-});
-
-test("prepared mutation blobs survive isolated worker cleanup", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "clawsweeper-exact-review-objects-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const origin = join(root, "origin.git");
-  const source = join(root, "source");
-  const stateRoot = join(root, "state");
-  const worker = join(root, "worker");
-  const outcomePath = join(root, "outcome.json");
-  git(root, "init", "--bare", origin);
-  git(root, "clone", origin, source);
-  git(source, "config", "user.name", "ClawSweeper Test");
-  git(source, "config", "user.email", "clawsweeper@example.com");
-  writeFileSync(join(source, "record.md"), "record\n");
-  git(source, "add", "record.md");
-  git(source, "commit", "-m", "seed state");
-  git(source, "branch", "-M", "state");
-  git(source, "push", "origin", "state");
-  git(root, "clone", "--depth", "1", "--branch", "state", `file://${origin}`, stateRoot);
-  const baselineSha = git(stateRoot, "rev-parse", "HEAD");
-  await createIsolatedStateClone({
-    stateRoot,
-    destination: worker,
-    baselineSha,
-    timeoutMs: 5_000,
-  });
-
-  const content = "prepared in an isolated worker\n";
-  const targetOid = execFileSync("git", ["-C", worker, "hash-object", "-w", "--stdin"], {
-    encoding: "utf8",
-    input: content,
-    stdio: ["pipe", "pipe", "pipe"],
-  }).trim();
-  const writeOutcome = (bytes) =>
-    writeFileSync(
-      outcomePath,
-      `${JSON.stringify({
-        kind: "eligible",
-        plan: {
-          identity: { itemKey: "openclaw/openclaw#1", revision: 1, claimGeneration: 1 },
-          operations: [
-            {
-              path: "records/openclaw-openclaw/items/1.md",
-              expectedOid: null,
-              targetOid,
-              mode: "100644",
-              bytes,
-            },
-          ],
-          totalBytes: bytes,
-        },
-      })}\n`,
+  const restored = join(root, "restored");
+  try {
+    mkdirSync(join(source, "review"), { recursive: true });
+    mkdirSync(join(source, "metadata"), { recursive: true });
+    writeFileSync(join(source, "review", "42.md"), Buffer.from([0, 1, 2, 10, 255]));
+    writeFileSync(join(source, "metadata", "bundle.json"), '{"version":2}\n');
+    const first = packExactReviewBundle(source);
+    const second = packExactReviewBundle(source);
+    assert.deepEqual(first, second);
+    unpackExactReviewBundle(first, restored);
+    assert.deepEqual(
+      readFileSync(join(restored, "review", "42.md")),
+      Buffer.from([0, 1, 2, 10, 255]),
     );
-  writeFileSync(outcomePath, "x".repeat(2 * 1024 * 1024 + 1));
-  await assert.rejects(
-    () =>
-      importPreparedMutationObjects({
-        stateRoot,
-        stateClone: worker,
-        outcomePath,
-        timeoutMs: 5_000,
-      }),
-    /outcome exceeds the byte limit/,
-  );
-  writeOutcome(Buffer.byteLength(content));
-  assert.throws(() => git(stateRoot, "cat-file", "-e", targetOid));
-  await assert.rejects(
-    () =>
-      importPreparedMutationObjects({
-        stateRoot,
-        stateClone: worker,
-        outcomePath,
-        timeoutMs: 0,
-      }),
-    /deadline expired/,
-  );
-
-  writeOutcome(1);
-  await assert.rejects(
-    () =>
-      importPreparedMutationObjects({
-        stateRoot,
-        stateClone: worker,
-        outcomePath,
-        timeoutMs: 5_000,
-      }),
-    /source object does not match/,
-  );
-  assert.throws(() => git(stateRoot, "cat-file", "-e", targetOid));
-  writeOutcome(Buffer.byteLength(content));
-
-  let eventLoopProgressed = false;
-  const progressTimer = setTimeout(() => {
-    eventLoopProgressed = true;
-  }, 0);
-  await importPreparedMutationObjects({
-    stateRoot,
-    stateClone: worker,
-    outcomePath,
-    timeoutMs: 5_000,
-  });
-  clearTimeout(progressTimer);
-  rmSync(worker, { recursive: true, force: true });
-
-  assert.equal(eventLoopProgressed, true);
-  assert.equal(git(stateRoot, "cat-file", "-t", targetOid), "blob");
-  assert.equal(git(stateRoot, "cat-file", "blob", targetOid), content.trim());
+    assert.equal(
+      readFileSync(join(restored, "metadata", "bundle.json"), "utf8"),
+      '{"version":2}\n',
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
-function git(cwd, ...args) {
-  return execFileSync("git", ["-C", cwd, ...args], {
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-  }).trim();
-}
+test("artifact cache archive rejects corrupted bytes before writing a bundle", () => {
+  const root = mkdtempSync(join(tmpdir(), "exact-review-artifact-corrupt-"));
+  const source = join(root, "source");
+  const restored = join(root, "restored");
+  try {
+    mkdirSync(source, { recursive: true });
+    writeFileSync(join(source, "bundle.txt"), "authoritative bytes\n");
+    const archive = packExactReviewBundle(source);
+    archive[archive.length - 1] ^= 0xff;
+    assert.throws(() => unpackExactReviewBundle(archive, restored), /file digest mismatch/);
+    assert.equal(readFileSync(source + "/bundle.txt", "utf8"), "authoritative bytes\n");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("batch preparation publishes without invoking the retired live-proof CLI", async () => {
+  const root = mkdtempSync(join(tmpdir(), "exact-review-invalid-live-proof-"));
+  const workspace = join(root, "workspace");
+  const workerRoot = join(root, "worker");
+  const bin = join(root, "bin");
+  const outcomePath = join(workspace, ".artifacts", "exact-review-batch", "outcomes", "item.json");
+  const itemPath = join(root, "item.json");
+  const secret = "synthetic-test-secret";
+  const requests = [];
+  const server = createServer((req, res) => {
+    if (req.url === "/internal/exact-review/artifact-cache/receipt/lookup") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ hit: false }));
+      return;
+    }
+    if (req.url.startsWith("/internal/state/blobs/")) {
+      res.writeHead(403, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "fixture_cache_unavailable" }));
+      return;
+    }
+    assert.equal(req.method, "GET");
+    assert.match(
+      req.url,
+      /^\/internal\/state\/records\/openclaw-openclaw\/(items|closed|plans|decision-packets)\/42$/,
+    );
+    assert.equal(
+      req.headers["x-clawsweeper-exact-review-signature"],
+      `sha256=${createHmac("sha256", secret).update("").digest("hex")}`,
+    );
+    requests.push(req.url);
+    res.writeHead(404, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: "record_not_found" }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    mkdirSync(join(workspace, "dist", "repair"), { recursive: true });
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(
+      join(bin, "gh"),
+      `#!/usr/bin/env node
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const output = process.argv[process.argv.indexOf("--dir") + 1];
+mkdirSync(output, { recursive: true });
+writeFileSync(join(output, "bundle.json"), "{}");
+`,
+      "utf8",
+    );
+    chmodSync(join(bin, "gh"), 0o755);
+    writeFileSync(
+      join(workspace, "dist", "repair", "exact-review-bundle-cli.js"),
+      "process.exitCode = 0;\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(workspace, "dist", "clawsweeper.js"),
+      'console.log(JSON.stringify({ status: "invalid_artifact" })); process.exitCode = 1;\n',
+      "utf8",
+    );
+    writeFileSync(
+      join(workspace, "dist", "repair", "publish-event-result.js"),
+      'require("node:fs").writeFileSync(process.env.EXACT_REVIEW_BATCH_MUTATION_OUTPUT, JSON.stringify({ kind: "fixture_published" }));\n',
+      "utf8",
+    );
+    writeFileSync(
+      itemPath,
+      JSON.stringify({
+        outcomePath: ".artifacts/exact-review-batch/outcomes/item.json",
+        itemKey: "openclaw/openclaw#42@publish:123:1",
+        revision: 1,
+        claimGeneration: 1,
+        decision: {
+          targetRepo: "openclaw/openclaw",
+          targetBranch: "main",
+          itemNumber: 42,
+          itemKind: "pull_request",
+          publication: {
+            artifactName: "exact-review-123-1",
+            producerRunId: 123,
+            producerRunAttempt: 1,
+            sourceSha: "a".repeat(40),
+            itemKey: "openclaw/openclaw#42",
+            protocolVersion: 2,
+            leaseRevision: 1,
+            claimGeneration: 1,
+            liveProceeded: true,
+            liveTerminalNoop: false,
+            liveTerminalMissing: false,
+            liveGuardedOpen: false,
+            producerDecision: {
+              targetRepo: "openclaw/openclaw",
+              targetBranch: "main",
+              itemNumber: 42,
+              itemKind: "pull_request",
+              sourceEvent: "pull_request",
+              sourceAction: "opened",
+            },
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    const child = spawn(
+      process.execPath,
+      ["scripts/prepare-exact-review-batch.mjs", "worker", itemPath, workerRoot, workspace],
+      {
+        cwd: process.cwd(),
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          PATH: `${bin}:${process.env.PATH || ""}`,
+          GITHUB_REPOSITORY: "openclaw/clawsweeper",
+          REPO_TOKEN: "test-token",
+          EXACT_REVIEW_QUEUE_URL: `http://127.0.0.1:${server.address().port}`,
+          CLAWSWEEPER_WEBHOOK_SECRET: secret,
+        },
+      },
+    );
+    let stderr = "";
+    child.stderr.on("data", (chunk) => (stderr += chunk));
+    const status = await new Promise((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", resolve);
+    });
+    assert.equal(status, 0, stderr);
+    assert.equal(requests.length, 4);
+    assert.deepEqual(JSON.parse(readFileSync(outcomePath, "utf8")), {
+      kind: "fixture_published",
+    });
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    rmSync(root, { recursive: true, force: true });
+  }
+});

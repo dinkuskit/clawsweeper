@@ -1,17 +1,21 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 
 import {
   buildDecisionPacketFromReport,
   emptyMaintainerDecision,
-  maintainerDecisionBlocksClose,
   maintainerDecisionFromReport,
   parseMaintainerDecision,
+  renderDecisionPacketPublicBlock,
   syncDecisionPacketRecord,
 } from "../dist/decision-packets.js";
-import { tmpPrefix } from "./helpers.ts";
+import { parseDecision } from "../dist/clawsweeper.js";
+import { renderReviewCommentFromReport } from "../dist/clawsweeper-report-comment-presentation.js";
+import { reviewRecordFrontMatterLine } from "../dist/review-record.js";
+import { closeDecision, item, tmpPrefix, withReviewRecord } from "./helpers.ts";
 
 const productDecision = {
   required: true,
@@ -73,6 +77,42 @@ test("decision packets preserve the exact Codex-authored maintainer decision", (
   assert.equal(packet.updatedAt, "2026-06-23T01:00:00Z");
 });
 
+test("packet readers use the typed decision instead of stale report metadata", () => {
+  const subject = item({ number: 321, kind: "pull_request" });
+  const decision = parseDecision(
+    closeDecision({
+      decision: "keep_open",
+      closeReason: "none",
+      triagePriority: "P2",
+      maintainerDecision: productDecision,
+      likelyOwners: closeDecision().likelyOwners.map((owner) => ({
+        ...owner,
+        person: owner.person === "@alice" ? productDecision.likelyOwner.person : owner.person,
+      })),
+    }),
+    subject,
+  );
+  // The review host projects the selected owner's Git facts before storing the decision.
+  decision.maintainerDecision.likelyOwner = { ...productDecision.likelyOwner };
+  const line = reviewRecordFrontMatterLine(
+    { decision },
+    { repo: "openclaw/clawsweeper", number: 321, kind: "pull_request" },
+  );
+  assert.ok(line);
+  const report = decisionReport({ triage_priority: "P3", maintainer_decision: "none" }).replace(
+    /^review_record: .*$/m,
+    line,
+  );
+  const packet = buildDecisionPacketFromReport(report);
+  // Full PR review no longer classifies; stale report priority must not restore it.
+  assert.equal(packet?.priority, "none");
+  assert.deepEqual(packet?.options, productDecision.options);
+  assert.deepEqual(maintainerDecisionFromReport(report), productDecision);
+  const corrupt = report.replace(line, "review_record: {broken");
+  assert.throws(() => buildDecisionPacketFromReport(corrupt), /review_record/);
+  assert.throws(() => maintainerDecisionFromReport(corrupt), /review_record/);
+});
+
 test("labels and report prose cannot invent a maintainer decision", () => {
   const report = `${decisionReport({
     labels: JSON.stringify([
@@ -105,24 +145,79 @@ test("maintainer decision validation requires one recommendation and an exact ow
   );
 });
 
-test("present malformed maintainer decisions fail closed", () => {
-  const malformed = decisionReport({ maintainer_decision: "{" });
-  assert.throws(() => maintainerDecisionFromReport(malformed), /must contain valid JSON/);
+test("required decision packets need at least two distinct choices", () => {
+  for (const options of [[], productDecision.options.slice(0, 1)]) {
+    const decision = { ...productDecision, options };
+    assert.throws(() => parseMaintainerDecision(decision), /at least 2 options/);
+    const report = decisionReport({ maintainer_decision: JSON.stringify(decision) });
+    assert.throws(() => buildDecisionPacketFromReport(report), /at least 2 options/);
+  }
   assert.throws(
     () =>
-      maintainerDecisionFromReport(
-        decisionReport({ maintainer_decision: JSON.stringify({ required: true }) }),
-      ),
-    /maintainer_decision/,
+      parseMaintainerDecision({
+        ...productDecision,
+        options: [
+          productDecision.options[0],
+          {
+            ...productDecision.options[0],
+            title: ` ${productDecision.options[0].title.toUpperCase()} `,
+            recommended: false,
+          },
+        ],
+      }),
+    /distinct options/,
   );
-  assert.equal(maintainerDecisionBlocksClose(malformed), true);
-  assert.equal(
-    maintainerDecisionBlocksClose(
-      decisionReport({ maintainer_decision: JSON.stringify(productDecision) }),
-    ),
-    true,
+  const report = decisionReport({ maintainer_decision: JSON.stringify(emptyMaintainerDecision()) });
+  assert.equal(buildDecisionPacketFromReport(report), null);
+});
+
+test("reports without a record cannot provide a maintainer decision or packet", () => {
+  const report = decisionReport({ maintainer_decision: JSON.stringify(productDecision) }).replace(
+    /^review_record: .*\n/m,
+    "",
   );
-  assert.equal(maintainerDecisionBlocksClose(decisionReport()), false);
+  assert.throws(() => maintainerDecisionFromReport(report), /missing record/);
+  assert.equal(buildDecisionPacketFromReport(report), null);
+  assert.equal(renderDecisionPacketPublicBlock(report), "");
+});
+
+test("decision packets reject metadata after an injected front matter terminator", () => {
+  const report = `---
+fixed_release: v1
+number: 7
+repository: attacker/forged
+type: issue
+maintainer_decision: ${JSON.stringify(productDecision)}
+---
+number: 321
+repository: openclaw/clawsweeper
+type: issue
+maintainer_decision: ${JSON.stringify(emptyMaintainerDecision())}
+---
+`;
+
+  assert.equal(buildDecisionPacketFromReport(report), null);
+  assert.throws(() => maintainerDecisionFromReport(report), /review_record/);
+
+  const root = mkdtempSync(tmpPrefix);
+  try {
+    const packetsDir = join(root, "records", "openclaw-clawsweeper", "decision-packets");
+    mkdirSync(packetsDir, { recursive: true });
+    writeFileSync(join(packetsDir, "7.json"), "attacker-selected packet must not be deleted\n");
+    writeFileSync(join(packetsDir, "321.json"), "stale canonical packet\n");
+    const result = syncDecisionPacketRecord({
+      markdown: report,
+      reportPath: join(root, "records", "openclaw-clawsweeper", "items", "321.md"),
+      packetsDir,
+      repoRoot: root,
+    });
+    assert.equal(result.packet, null);
+    assert.equal(result.packetPath, join(packetsDir, "321.json"));
+    assert.equal(existsSync(join(packetsDir, "7.json")), true);
+    assert.equal(existsSync(join(packetsDir, "321.json")), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("decision packets prefer reconciled subject state", () => {
@@ -164,10 +259,9 @@ test("decision packet sync writes pointers and removes stale generated state", (
     assert.equal(stored.question, productDecision.question);
 
     const second = syncDecisionPacketRecord({
-      markdown: first.markdown.replace(
-        /^maintainer_decision: .*$/m,
-        `maintainer_decision: ${JSON.stringify(emptyMaintainerDecision())}`,
-      ),
+      markdown: withReviewRecord(first.markdown.replace(/^review_record: .*\n/m, ""), {
+        maintainerDecision: emptyMaintainerDecision(),
+      }),
       reportPath,
       packetsDir,
       repoRoot: root,
@@ -177,6 +271,128 @@ test("decision packet sync writes pointers and removes stale generated state", (
     assert.equal(existsSync(first.packetPath), false);
     assert.match(second.markdown, /^decision_packet_path: none$/m);
     assert.match(second.markdown, /^decision_packet_sha256: none$/m);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("decision packet sync writes packet pointers literally and keeps CRLF headers", () => {
+  const root = mkdtempSync(tmpPrefix);
+  try {
+    const packetsDir = join(root, "records", "a$&b$'c$`d", "decision-packets");
+    const markdown = decisionReport({ maintainer_decision: JSON.stringify(productDecision) });
+    for (const input of [
+      markdown,
+      markdown.replace(/^---\n/, "---\ndecision_packet_path: old\n"),
+      markdown.replaceAll("\n", "\r\n"),
+    ]) {
+      const result = syncDecisionPacketRecord({
+        markdown: input,
+        reportPath: join(root, "records", "a$&b$'c$`d", "items", "321.md"),
+        packetsDir,
+        repoRoot: root,
+      });
+      assert.match(
+        result.markdown,
+        /^decision_packet_path: records\/a\$&b\$'c\$`d\/decision-packets\/321\.json\r?$/m,
+      );
+      assert.match(result.markdown, /^decision_packet_sha256: [a-f0-9]{64}\r?$/m);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("packet sync removes invalid legacy sidecars without clearing the report hold", () => {
+  const invalidDecisions = [
+    { ...productDecision, options: productDecision.options.slice(0, 1) },
+    {
+      ...productDecision,
+      options: [productDecision.options[0], { ...productDecision.options[0], recommended: false }],
+    },
+  ];
+  for (const decision of invalidDecisions) {
+    const root = mkdtempSync(tmpPrefix);
+    try {
+      const packetsDir = join(root, "decision-packets");
+      const packetPath = join(packetsDir, "321.json");
+      mkdirSync(packetsDir);
+      writeFileSync(packetPath, "stale legacy packet\n");
+      const rawDecision = JSON.stringify(decision);
+      const result = syncDecisionPacketRecord({
+        markdown: decisionReport({ maintainer_decision: rawDecision }),
+        reportPath: join(root, "items", "321.md"),
+        packetsDir,
+        repoRoot: root,
+      });
+      assert.equal(result.packet, null);
+      assert.equal(existsSync(packetPath), false);
+      assert.ok(result.markdown.includes(`maintainer_decision: ${rawDecision}\n`));
+      assert.match(result.markdown, /^decision_packet_path: none$/m);
+      assert.match(result.markdown, /^decision_packet_sha256: none$/m);
+      assert.throws(() => renderDecisionPacketPublicBlock(result.markdown), /review_record/);
+      assert.throws(() => renderReviewCommentFromReport(result.markdown, "none"), /review_record/);
+
+      mkdirSync(packetPath);
+      assert.throws(
+        () =>
+          syncDecisionPacketRecord({
+            markdown: result.markdown,
+            reportPath: join(root, "items", "321.md"),
+            packetsDir,
+            repoRoot: root,
+          }),
+        /EISDIR|EPERM/,
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test("apply-artifacts anchors packet pointers to an explicit record root", () => {
+  const root = mkdtempSync(tmpPrefix);
+  try {
+    const artifactDir = join(root, "artifacts");
+    const recordRoot = join(root, "worker");
+    const recordDir = join(recordRoot, "records", "openclaw-clawsweeper");
+    const itemsDir = join(recordDir, "items");
+    const closedDir = join(recordDir, "closed");
+    const plansDir = join(recordDir, "plans");
+    const packetsDir = join(recordDir, "decision-packets");
+    mkdirSync(artifactDir, { recursive: true });
+    writeFileSync(
+      join(artifactDir, "321.md"),
+      decisionReport({ maintainer_decision: JSON.stringify(productDecision) }),
+      "utf8",
+    );
+
+    execFileSync(process.execPath, [
+      "dist/clawsweeper.js",
+      "apply-artifacts",
+      "--target-repo",
+      "openclaw/clawsweeper",
+      "--artifact-dir",
+      artifactDir,
+      "--record-root",
+      recordRoot,
+      "--items-dir",
+      itemsDir,
+      "--closed-dir",
+      closedDir,
+      "--plans-dir",
+      plansDir,
+      "--decision-packets-dir",
+      packetsDir,
+      "--replay-closed-artifacts",
+      "--skip-reconcile",
+    ]);
+
+    assert.match(
+      readFileSync(join(itemsDir, "321.md"), "utf8"),
+      /^decision_packet_path: records\/openclaw-clawsweeper\/decision-packets\/321\.json$/m,
+    );
+    assert.ok(existsSync(join(packetsDir, "321.json")));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -197,7 +413,7 @@ function decisionReport(overrides: Record<string, unknown> = {}): string {
     action_taken: "kept_open",
     ...overrides,
   };
-  return `---
+  const report = `---
 ${Object.entries(frontmatter)
   .map(([key, value]) => `${key}: ${String(value)}`)
   .join("\n")}
@@ -205,4 +421,150 @@ ${Object.entries(frontmatter)
 
 # #321: Render maintainer decision
 `;
+  let maintainerDecision = emptyMaintainerDecision();
+  const raw = overrides.maintainer_decision;
+  if (typeof raw === "string" && raw !== "none" && raw !== "unknown") {
+    maintainerDecision = JSON.parse(raw);
+  }
+  const record = closeDecision({
+    maintainerDecision,
+    triagePriority: frontmatter.triage_priority,
+  });
+  // Invalid fixtures deliberately bypass the validated writer to exercise corrupt records.
+  return report.replace(
+    "\n---\n",
+    `\nreview_record: ${JSON.stringify({ version: 1, decision: record })}\n---\n`,
+  );
+}
+
+for (const body of [
+  "title: Quoted\nrepository: example/quoted\nnumber: 999\nmaintainer_decision: {bad JSON\n",
+  "```yaml\n---\ntitle: Quoted\nrepository: example/quoted\nnumber: 999\nmaintainer_decision: {bad JSON\n---\n```\n",
+]) {
+  test(`decision packets retain header authority through body quotes: ${JSON.stringify(body)}`, () => {
+    const none = `${decisionReport({ maintainer_decision: "none" })}\n${body}`;
+    assert.equal(buildDecisionPacketFromReport(none), null);
+    const required = `${decisionReport({ title: JSON.stringify('Original "quoted"\nline'), maintainer_decision: JSON.stringify(productDecision) })}\n${body}`;
+    const packet = buildDecisionPacketFromReport(required);
+    assert.ok(packet);
+    assert.equal(packet.subject.title, 'Original "quoted"\nline');
+    assert.equal(packet.subject.repo, "openclaw/clawsweeper");
+    assert.equal(packet.subject.number, 321);
+    assert.equal(packet.question, productDecision.question);
+  });
+}
+
+test("decision packets fail closed on duplicate and later competing headers, with path-anchored cleanup", () => {
+  const base = decisionReport({ maintainer_decision: "none" });
+  for (const report of [
+    base.replace("number: 321", "number: 7\nnumber: 321"),
+    `${base}\nLater record.\n---\nnumber: 7\nmaintainer_decision: ${JSON.stringify(productDecision)}\n---\n`,
+  ]) {
+    assert.throws(() => buildDecisionPacketFromReport(report), /review_record/);
+    assert.throws(() => maintainerDecisionFromReport(report), /review_record/);
+    const root = mkdtempSync(tmpPrefix);
+    try {
+      const packetsDir = join(root, "decision-packets");
+      mkdirSync(packetsDir);
+      writeFileSync(join(packetsDir, "7.json"), "unrelated packet");
+      writeFileSync(join(packetsDir, "321.json"), "stale packet");
+      const result = syncDecisionPacketRecord({
+        markdown: report,
+        reportPath: join(root, "items", "321.md"),
+        packetsDir,
+        repoRoot: root,
+      });
+      assert.equal(result.packet, null);
+      assert.equal(existsSync(join(packetsDir, "7.json")), true);
+      assert.equal(existsSync(join(packetsDir, "321.json")), false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test("packet structural validation ignores body-only keys and nested data, preserving trimmed keys", () => {
+  const report = decisionReport({ maintainer_decision: JSON.stringify(productDecision) })
+    .replace("title:", "title \t:")
+    .replace(
+      "---\n\n#",
+      'statistics: [\n  {\n    "path": "src/a.ts",\n    "additions": 1\n  },\n  {\n    "path": "src/b.ts",\n    "additions": 2\n  }\n]\nnotes: |\n  title: Nested title\n  number: 7\n---\n\n#',
+    );
+  const packet = buildDecisionPacketFromReport(`${report}\nbody_only: one\nbody_only: two\n`);
+  assert.ok(packet);
+  assert.equal(packet.subject.title, "Render maintainer decision");
+  assert.equal(packet.subject.number, 321);
+  assert.equal(buildDecisionPacketFromReport("maintainer_decision: {bad JSON\n"), null);
+});
+
+for (const [name, suffix] of [
+  ["body heading before a rule", "---\n\n# Review: Original\n\n---\n\nPlain summary.\n"],
+  ["header comments", "# Note: one\n# Note: two\n---\n\nPlain summary.\n"],
+  ["header list value", "notes:\n- detail: one\n- detail: two\n---\n\nPlain summary.\n"],
+  ["body list before a rule", "---\n\n- Detail: one\n- Detail: two\n\n---\n\nPlain summary.\n"],
+]) {
+  test(`decision packets do not treat ${name} as mapping keys`, () => {
+    const report = withReviewRecord(
+      `---\nrepository: openclaw/clawsweeper\ntype: issue\nnumber: 321\ntitle: Original\nmaintainer_decision: none\n${suffix}`,
+    );
+    assert.deepEqual(maintainerDecisionFromReport(report), emptyMaintainerDecision());
+    assert.equal(buildDecisionPacketFromReport(report), null);
+
+    const required = withReviewRecord(report.replace(/^review_record: .*\n/m, ""), {
+      maintainerDecision: productDecision,
+    });
+    assert.deepEqual(maintainerDecisionFromReport(required), productDecision);
+    const packet = buildDecisionPacketFromReport(required);
+    assert.ok(packet);
+    assert.equal(packet.subject.repo, "openclaw/clawsweeper");
+    assert.equal(packet.subject.number, 321);
+    assert.equal(packet.subject.title, "Original");
+    assert.equal(packet.question, productDecision.question);
+    assert.deepEqual(packet.options, productDecision.options);
+  });
+}
+
+test("competing mapping records remain ambiguous through comments and indentless lists", () => {
+  for (const list of ["- detail: one\n- detail: two", "- first\n-\n-\tlast"]) {
+    const report = `${decisionReport({ maintainer_decision: "none" })}\nPlain summary.\n\n---\n# Record metadata\nmaintainer_decision: ${JSON.stringify(productDecision)}\nnumber: 999\nnotes:\n${list}\n---\n`;
+    assert.throws(() => maintainerDecisionFromReport(report), /review_record/);
+    assert.throws(() => buildDecisionPacketFromReport(report), /review_record/);
+  }
+});
+
+for (const [name, body] of [
+  ["delimited body-only key", "Example.\n---\nbody_only: example data\n---\n"],
+  ["repeated delimited body-only keys", "Example.\n---\nbody_only: one\nbody_only: two\n---\n"],
+  ["blockquote before a rule", "> Note: one\n> Note: two\n\n---\n"],
+  ["plus-list before a rule", "+ Detail: one\n+ Detail: two\n\n---\n"],
+  ["star-list before a rule", "* Detail: one\n* Detail: two\n\n---\n"],
+]) {
+  test(`packet ambiguity requires header ownership: ${name}`, () => {
+    const report = `${decisionReport({ title: JSON.stringify("Original"), maintainer_decision: "none" })}\n${body}`;
+    assert.deepEqual(maintainerDecisionFromReport(report), emptyMaintainerDecision());
+    assert.equal(buildDecisionPacketFromReport(report), null);
+
+    const required = withReviewRecord(report.replace(/^review_record: .*\n/m, ""), {
+      maintainerDecision: productDecision,
+    });
+    assert.deepEqual(maintainerDecisionFromReport(required), productDecision);
+    const packet = buildDecisionPacketFromReport(required);
+    assert.ok(packet);
+    assert.equal(packet.subject.repo, "openclaw/clawsweeper");
+    assert.equal(packet.subject.number, 321);
+    assert.equal(packet.subject.title, "Original");
+    assert.equal(packet.question, productDecision.question);
+    assert.deepEqual(packet.options, productDecision.options);
+  });
+}
+
+for (const [headerKey, bodyKey] of [
+  ["title \t", "title"],
+  ["title", "title \t"],
+]) {
+  test(`packet competing keys use trimmed spelling: ${JSON.stringify(headerKey)} -> ${JSON.stringify(bodyKey)}`, () => {
+    const report = `${decisionReport({ maintainer_decision: "none" }).replace("title:", `${headerKey}:`)}\nExample.\n---\n${bodyKey}: Competing\n---\n`;
+    assert.deepEqual(maintainerDecisionFromReport(report), emptyMaintainerDecision());
+    assert.equal(buildDecisionPacketFromReport(report), null);
+  });
 }

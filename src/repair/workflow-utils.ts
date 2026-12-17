@@ -1,16 +1,40 @@
 #!/usr/bin/env node
+import { escapeRegExp } from "../clawsweeper-markdown.js";
 import type { JsonValue, LooseRecord } from "./json-types.js";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "./lib.js";
 import { isJsonObject } from "./json-types.js";
-import { AUTOMATION_LIMITS, WORKER_CONFIG, workerLimit, type WorkerLane } from "./limits.js";
+import {
+  isPendingCommentSync,
+  publishedKeepOpenPullHead,
+  type PendingCommentSync,
+} from "../pr-review-policy.js";
+import { githubReadModelRequestSync } from "../github-webhook-read-model-client.js";
+import { frontMatterValue } from "../report-front-matter.js";
+import { reportReviewDecision } from "../report-review-decision.js";
+import { requireReviewRecord, ReviewRecordFormatError } from "../review-record.js";
+import { AUTOMATION_LIMITS, WORKER_CONFIG, workerLimit, type WorkerLane } from "../limits.js";
 import {
   fetchExactReviewQueuePressure,
   queuePressureLevel,
   type QueuePressureLevel,
 } from "../queue-pressure.js";
+import {
+  isLiveRecheckCloseGuardAction,
+  isSelectableApplyCloseAction,
+} from "../apply-close-actions.js";
+import { repositoryProfileFor, slugForRepo } from "../repository-profiles.js";
+import { recoverReviewShard } from "../review-recovery.js";
+import { exactReviewAdmission } from "./exact-review-admission.js";
+import { exactReviewLiveItemState } from "./exact-review-live-item.js";
+import { pendingOversizedLabelRemoval } from "../clawsweeper-oversized-pr-freshness.js";
+import {
+  oversizedPrCloseEnabled,
+  parseOversizedPullRequestEvidence,
+} from "../clawsweeper-oversized-pr-policy.js";
+import { requiresPrCloseCoverageProof } from "../clawsweeper-policy.js";
 
 type ApplyAction = {
   action: string;
@@ -163,6 +187,12 @@ async function runCli(): Promise<void> {
   if (!command) throw new Error("workflow utility command is required");
 
   switch (command) {
+    case "exact-review-admission":
+      exactReviewAdmission(printOutput);
+      break;
+    case "exact-review-live-item":
+      console.log(JSON.stringify(exactReviewLiveItemState()));
+      break;
     case "plan-output":
       printPlanOutput();
       break;
@@ -172,6 +202,31 @@ async function runCli(): Promise<void> {
     case "artifact-item-numbers":
       process.stdout.write(artifactItemNumbers(requiredString("artifact-dir")).join(","));
       break;
+    case "review-recovery": {
+      const result = recoverReviewShard({
+        ledgerDir: path.resolve(requiredString("ledger-dir")),
+        targetRepo: requiredString("target-repo"),
+        shard: nonNegativeIntegerArg("shard"),
+        shardCount: positiveIntegerArg("shard-count"),
+        itemNumbers: csvItems(requiredString("item-numbers")).map(Number),
+        expectedProducer: {
+          repository: requiredString("producer-repository"),
+          sha: requiredString("producer-sha"),
+          workflow: "sweep.yml",
+          job: "review",
+          runId: requiredString("run-id"),
+          runAttempt: positiveIntegerArg("run-attempt"),
+        },
+        ...(optionalString("reports-dir") || optionalString("stage-dir")
+          ? {
+              reportsDir: path.resolve(requiredString("reports-dir")),
+              stageDir: path.resolve(requiredString("stage-dir")),
+            }
+          : {}),
+      });
+      console.log(JSON.stringify(result));
+      break;
+    }
     case "count-csv":
       console.log(csvItems(optionalString("items")).length);
       break;
@@ -251,18 +306,6 @@ async function runCli(): Promise<void> {
       });
       break;
     }
-    case "count-command-actions":
-      console.log(
-        countCommandActions(
-          requiredString("report"),
-          requiredString("action"),
-          optionalString("status"),
-        ),
-      );
-      break;
-    case "count-requeue-required":
-      console.log(countRequeueRequired(requiredString("dir")));
-      break;
     case "limit":
       process.stdout.write(String(automationLimit(optionalString("path") || positionalString(1))));
       break;
@@ -304,9 +347,50 @@ async function runCli(): Promise<void> {
     case "proposed-pr-close-coverage-item-numbers":
       process.stdout.write(proposedPrCloseCoverageItemNumbers(proposedItemOptions()).join(","));
       break;
-    case "comment-sync-batch":
-      printOutput(commentSyncBatchOutput(commentSyncBatchOptions()));
+    case "comment-sync-batch": {
+      const options = commentSyncBatchOptions();
+      const pending =
+        options.targetRepo === "openclaw/openclaw" && automaticCommentSyncCursor(options)
+          ? pendingCommentSyncEntries(
+              githubReadModelRequestSync("pending-comment-sync", { repository: options.targetRepo })
+                ?.pending,
+            )
+          : [];
+      printOutput(commentSyncBatchOutput(options, pending));
       break;
+    }
+    case "ack-comment-sync-pushes": {
+      const selected = fs
+        .readFileSync(requiredString("batch-path"), "utf8")
+        .split("\n")
+        .find((line) => line.startsWith("pending_pushes="));
+      const examined = itemNumberSet(optionalString("examined-items"));
+      if (!selected || !examined?.size) break;
+      const terminal = new Set(
+        readApplyActions(requiredString("report-path"))
+          .filter(
+            (entry) =>
+              reportsReviewCommentSync(entry) ||
+              entry.action === "skipped_stale_review_comment_sync" ||
+              entry.action === "skipped_already_closed",
+          )
+          .map((entry) => entry.number),
+      );
+      const completed = pendingCommentSyncEntries(
+        JSON.parse(selected.slice("pending_pushes=".length)),
+      ).filter((entry) => examined.has(entry.number) && terminal.has(entry.number));
+      if (
+        completed.length &&
+        !githubReadModelRequestSync("pending-comment-sync", {
+          repository: requiredString("target-repo"),
+          completed,
+        })?.ok
+      )
+        console.warn(
+          "Comment maintenance acknowledgements unavailable; pending pushes remain eligible",
+        );
+      break;
+    }
     case "write-comment-sync-cursor":
       writeCommentSyncCursor(
         requiredString("cursor-path"),
@@ -327,29 +411,24 @@ async function runCli(): Promise<void> {
     case "merge-apply-reports":
       mergeApplyReports(requiredString("dir"), requiredString("output"));
       break;
+    case "apply-requeue-review-item-numbers":
+      process.stdout.write(
+        applyRequeueReviewItemNumbers(requiredString("report"), numberArg("limit", 0)).join(","),
+      );
+      break;
     default:
       throw new Error(`unknown workflow utility command: ${command}`);
   }
 }
 
 function requiredWorkerLane(value: string): WorkerLane {
-  const allowed = new Set<WorkerLane>([
-    "normal_review",
-    "hot_intake",
-    "commit_review",
-    "repair",
-    "automerge_repair",
-    "issue_implementation",
-    "cluster_repair",
-    "exact_item",
-    "assist",
-  ]);
+  const allowed = new Set<WorkerLane>(["normal_review", "hot_intake", "exact_item", "assist"]);
   if (allowed.has(value as WorkerLane)) return value as WorkerLane;
   throw new Error(`unknown worker lane: ${value}`);
 }
 
 function requiredQueuePressureLevel(value: string): QueuePressureLevel {
-  if (value === "none" || value === "soft" || value === "hard") return value;
+  if (value === "none" || value === "soft" || value === "hard" || value === "unknown") return value;
   throw new Error(`unknown queue pressure level: ${value}`);
 }
 
@@ -548,6 +627,35 @@ export function artifactItemNumbers(artifactDir: string): number[] {
 export function countActions(reportPath: string, action: string): number {
   if (!action) return readApplyActions(reportPath).length;
   return readApplyActions(reportPath).filter((entry) => entry.action === action).length;
+}
+
+export const APPLY_REQUEUE_UNVERIFIED_CHECKOUT_REASON =
+  "review lacks verified local checkout access";
+
+// Close-mode apply cannot close a record whose source drifted since review or
+// whose stored review never verified local checkout access. Both blocks have
+// the same cure: a fresh exact review. Source-drift skips come first because
+// their close proposals are already confirmed and only need re-verification.
+export function applyRequeueReviewItemNumbers(reportPath: string, limit: number): number[] {
+  if (!Number.isInteger(limit) || limit <= 0) return [];
+  const actions = readApplyActions(reportPath);
+  const selected: number[] = [];
+  const seen = new Set<number>();
+  const push = (entry: ApplyAction): void => {
+    const number = entry.number;
+    if (number === undefined || seen.has(number) || selected.length >= limit) return;
+    seen.add(number);
+    selected.push(number);
+  };
+  for (const entry of actions) {
+    if (entry.action === "skipped_changed_since_review") push(entry);
+  }
+  for (const entry of actions) {
+    if (entry.action === "kept_open" && entry.reason === APPLY_REQUEUE_UNVERIFIED_CHECKOUT_REASON) {
+      push(entry);
+    }
+  }
+  return selected;
 }
 
 export function applyContinuationBlocker(
@@ -970,64 +1078,47 @@ function applyCycleSummary(options: {
       ? options.cursorAdvanceCount
       : null;
   const cadence = options.scheduledIntervalMinutes;
-  if (!closeCursorMode) {
-    return {
-      basis: "not_close_cursor",
-      apply_ready_count: options.candidateCount,
-      candidate_counts: options.candidateCounts,
-      window_size: windowSize,
-      estimated_full_cycle_windows: null,
-      estimated_full_cycle_minutes: null,
-      scheduled_interval_minutes: cadence,
-      label: "Cycle estimate is only reported for scheduled close cursor windows.",
-    };
-  }
+  const summary: ApplyCycleSummary = {
+    basis: "not_close_cursor",
+    apply_ready_count: options.candidateCount,
+    candidate_counts: options.candidateCounts,
+    window_size: windowSize,
+    estimated_full_cycle_windows: null,
+    estimated_full_cycle_minutes: null,
+    scheduled_interval_minutes: cadence,
+    label: "Cycle estimate is only reported for scheduled close cursor windows.",
+  };
+  if (!closeCursorMode) return summary;
   if (options.candidateCount === null) {
     return {
+      ...summary,
       basis: "missing_candidate_count",
-      apply_ready_count: null,
-      candidate_counts: options.candidateCounts,
-      window_size: windowSize,
-      estimated_full_cycle_windows: null,
-      estimated_full_cycle_minutes: null,
-      scheduled_interval_minutes: cadence,
       label: "Cycle estimate is unavailable because the close-candidate count was not recorded.",
     };
   }
   if (options.candidateCount === 0) {
     return {
+      ...summary,
       basis: "no_apply_ready_candidates",
-      apply_ready_count: 0,
-      candidate_counts: options.candidateCounts,
-      window_size: windowSize,
       estimated_full_cycle_windows: 0,
       estimated_full_cycle_minutes: 0,
-      scheduled_interval_minutes: cadence,
       label: zeroCandidateCycleLabel(options.candidateCounts),
     };
   }
   if (!windowSize) {
     return {
+      ...summary,
       basis: "missing_window_size",
-      apply_ready_count: options.candidateCount,
-      candidate_counts: options.candidateCounts,
-      window_size: null,
-      estimated_full_cycle_windows: null,
-      estimated_full_cycle_minutes: null,
-      scheduled_interval_minutes: cadence,
       label: "Cycle estimate is unavailable because no scan window size was recorded.",
     };
   }
   const windows = Math.ceil(options.candidateCount / windowSize);
   const minutes = cadence && cadence > 0 ? windows * cadence : null;
   return {
+    ...summary,
     basis: "scheduled_close_cursor",
-    apply_ready_count: options.candidateCount,
-    candidate_counts: options.candidateCounts,
-    window_size: windowSize,
     estimated_full_cycle_windows: windows,
     estimated_full_cycle_minutes: minutes,
-    scheduled_interval_minutes: cadence,
     label: cycleLabel(
       options.candidateCount,
       windowSize,
@@ -1110,31 +1201,6 @@ function applyReportHealthSummary(options: {
   const base = `${examined}; ${actionRecords}; ${options.closed} closed, ${options.commentSynced} comments synced, ${options.skipped} skipped; ${cursorText}.`;
   if (options.attentionReasons.length === 0) return base;
   return `${base} Attention: ${options.attentionReasons.join(", ")}.`;
-}
-
-export function countCommandActions(reportPath: string, action: string, status = ""): number {
-  const report = readJsonObject(reportPath);
-  const commands: JsonValue[] = Array.isArray(report.commands) ? report.commands : [];
-  const statuses = new Set(
-    status
-      .split(",")
-      .map((value) => value.trim())
-      .filter(Boolean),
-  );
-  return commands
-    .flatMap((command: JsonValue): JsonValue[] =>
-      isJsonObject(command) && Array.isArray(command.actions) ? command.actions : [],
-    )
-    .filter((entry: JsonValue): entry is LooseRecord => isJsonObject(entry))
-    .filter((entry: LooseRecord) => entry.action === action)
-    .filter((entry: LooseRecord) => statuses.size === 0 || statuses.has(String(entry.status)))
-    .length;
-}
-
-export function countRequeueRequired(reportDir: string): number {
-  return resultFiles(reportDir)
-    .flatMap((file) => resultActions(file))
-    .filter((action) => action.requeue_required === true).length;
 }
 
 export function mergeApplyReports(reportDir: string, outputPath: string): void {
@@ -1229,27 +1295,13 @@ function proposedItemInventorySelection(options: ProposedItemOptions): {
 
 function printProposedItemInventory(options: ProposedItemOptions): void {
   const { inventory, itemNumbers } = proposedItemInventorySelection(options);
-  const candidateCounts: ApplyCandidateCounts = {
-    confirmed_proposal: inventory.confirmed_proposal,
-    guarded_retry: inventory.guarded_retry,
-    proof_required: inventory.proof_required,
-    promotion_total: inventory.promotion_total,
-    promotion_eligible: inventory.promotion_eligible,
-    promotion_cooldown_eligible: inventory.promotion_cooldown_eligible,
-    cooldown_eligible_total: inventory.cooldown_eligible_total,
-    inconsistent_or_stale: inventory.inconsistent_or_stale,
-  };
+  const { eligible_total, ...candidateCounts } = inventory;
   printOutput({
     item_numbers: itemNumbers.join(","),
-    apply_ready_count: String(inventory.eligible_total),
-    confirmed_proposal: String(inventory.confirmed_proposal),
-    guarded_retry: String(inventory.guarded_retry),
-    proof_required: String(inventory.proof_required),
-    promotion_total: String(inventory.promotion_total),
-    promotion_eligible: String(inventory.promotion_eligible),
-    promotion_cooldown_eligible: String(inventory.promotion_cooldown_eligible),
-    cooldown_eligible_total: String(inventory.cooldown_eligible_total),
-    inconsistent_or_stale: String(inventory.inconsistent_or_stale),
+    apply_ready_count: String(eligible_total),
+    ...Object.fromEntries(
+      Object.entries(candidateCounts).map(([key, count]) => [key, String(count)]),
+    ),
     candidate_counts_json: JSON.stringify(candidateCounts),
   });
 }
@@ -1260,14 +1312,12 @@ export function proposedPrCloseCoverageItemNumbers(options: ProposedItemOptions)
   );
 }
 
-type ProposedItemSelection = "all" | "pr-close-coverage-proof" | "quality-summary";
+type ProposedItemSelection = "all" | "pr-close-coverage-proof";
 
 type ProposedItemCandidate = {
   number: number;
   applyCheckedAt: string;
   reviewedAt: string;
-  kind: string;
-  closeReason: string;
   action: string;
   stage: "confirmed_close" | "promotion_probe";
   coverageProof: boolean;
@@ -1332,16 +1382,20 @@ const ALLOWED_CLOSE_REASONS = new Set([
 function prioritizeFastCloseCandidates(
   candidates: ProposedItemCandidate[],
 ): ProposedItemCandidate[] {
-  const rank = new Map(FAST_CLOSE_BUCKET_ORDER.map((bucket, index) => [bucket, index]));
-  return candidates
-    .map((candidate, index) => ({ candidate, index }))
-    .sort(
-      (left, right) =>
-        (rank.get(left.candidate.qualityBucket) ?? Number.MAX_SAFE_INTEGER) -
-          (rank.get(right.candidate.qualityBucket) ?? Number.MAX_SAFE_INTEGER) ||
-        left.index - right.index,
-    )
-    .map(({ candidate }) => candidate);
+  return candidates.toSorted(
+    (left, right) =>
+      FAST_CLOSE_BUCKET_ORDER.indexOf(left.qualityBucket) -
+      FAST_CLOSE_BUCKET_ORDER.indexOf(right.qualityBucket),
+  );
+}
+
+function readableReviewDecision(markdown: string) {
+  try {
+    return reportReviewDecision(markdown);
+  } catch (error) {
+    if (!(error instanceof ReviewRecordFormatError)) throw error;
+    return null;
+  }
 }
 
 function selectedProposedItemCandidates(
@@ -1350,7 +1404,7 @@ function selectedProposedItemCandidates(
   candidateSnapshot?: readonly ProposedItemCandidate[],
   nowMs = Date.now(),
 ): ProposedItemCandidate[] {
-  const itemsDir = path.join("records", targetSlug(options.targetRepo), "items");
+  const itemsDir = path.join("records", slugForRepo(options.targetRepo.toLowerCase()), "items");
   if (!candidateSnapshot && !fs.existsSync(itemsDir)) return [];
 
   const allowedCloseReasons =
@@ -1377,17 +1431,28 @@ function selectedProposedItemCandidates(
           if (options.itemNumbers && !options.itemNumbers.has(number)) return [];
           const markdown = fs.readFileSync(path.join(itemsDir, name), "utf8");
           if (repoFor(markdown, name) !== options.targetRepo) return [];
-          const type = frontMatterValue(markdown, "type");
+          const type = frontMatterValue(markdown, "type") ?? "";
           if (options.applyKind !== "all" && type && type !== options.applyKind) return [];
-          const decision = frontMatterValue(markdown, "decision");
-          const action = frontMatterValue(markdown, "action_taken");
-          const confidence = frontMatterValue(markdown, "confidence");
-          const reason = frontMatterValue(markdown, "close_reason");
+          const reviewed = readableReviewDecision(markdown);
+          if (!reviewed) return [];
+          const { decision, confidence } = reviewed;
+          const reason = reviewed.closeReason ?? "";
+          const action = frontMatterValue(markdown, "action_taken") ?? "";
           const selectableClose =
             decision === "close" &&
             confidence === "high" &&
-            isSelectableCloseAction(action, reason) &&
-            allowedForTarget(options.targetRepo, type, reason, ALLOWED_CLOSE_REASONS) &&
+            isSelectableApplyCloseAction(action, reason) &&
+            (allowedForTarget(options.targetRepo, type, reason, ALLOWED_CLOSE_REASONS) ||
+              (reason === "oversized_pull_request" &&
+                type === "pull_request" &&
+                options.targetRepo === "openclaw/openclaw" &&
+                oversizedPrCloseEnabled() &&
+                parseOversizedPullRequestEvidence(
+                  frontMatterValue(markdown, "oversized_pull_request"),
+                ) &&
+                pendingOversizedLabelRemoval(
+                  frontMatterValue(markdown, "oversized_activity_receipt"),
+                ) !== null)) &&
             (!allowedCloseReasons || allowedCloseReasons.has(reason));
           const promotionCloseReasons = pullRequestClosePromotionReasons(
             markdown,
@@ -1407,6 +1472,7 @@ function selectedProposedItemCandidates(
             type === "pull_request" &&
             frontMatterValue(markdown, "review_status") === "complete" &&
             frontMatterValue(markdown, "local_checkout_access") === "verified" &&
+            frontMatterValue(markdown, "local_checkout_access_source") === "runner_preflight_v1" &&
             hasPullRequestClosePromotionSignal(markdown, options.targetRepo, {
               staleMinAgeMs: options.staleMinAgeDays * 24 * 60 * 60 * 1000,
             }) &&
@@ -1414,11 +1480,11 @@ function selectedProposedItemCandidates(
           const selectableProofPromotion =
             selectablePromotion &&
             selectedPromotionCloseReasons.includes("duplicate_or_superseded") &&
-            hasLinkedPullRequestSupersessionSignal(markdown, options.targetRepo);
+            hasCanonicalPullRequest(markdown, options.targetRepo);
           if (!selectableClose && !selectablePromotion) return [];
           const prCloseCoverageProofCanRun =
             type === "pull_request" &&
-            ((selectableClose && reason === "duplicate_or_superseded") || selectableProofPromotion);
+            ((selectableClose && requiresPrCloseCoverageProof(reason)) || selectableProofPromotion);
           if (selection === "pr-close-coverage-proof" && !prCloseCoverageProofCanRun) return [];
           if (
             (reason === "stale_insufficient_info" || reason === "mostly_implemented_on_main") &&
@@ -1436,10 +1502,8 @@ function selectedProposedItemCandidates(
           return [
             {
               number,
-              applyCheckedAt: frontMatterValue(markdown, "apply_checked_at"),
-              reviewedAt: frontMatterValue(markdown, "reviewed_at"),
-              kind: type,
-              closeReason: candidateCloseReason,
+              applyCheckedAt: frontMatterValue(markdown, "apply_checked_at") ?? "",
+              reviewedAt: frontMatterValue(markdown, "reviewed_at") ?? "",
               action,
               stage: selectablePromotion
                 ? ("promotion_probe" as const)
@@ -1479,11 +1543,11 @@ function selectedProposedItemCandidates(
       .sort(compareApplyCursorCandidate);
     if (!position) return sorted;
     const afterCursor = sorted.filter(
-      (candidate) => compareCandidateToApplyCursor(candidate, position) > 0,
+      (candidate) => compareApplyCursorCandidate(candidate, position) > 0,
     );
     return [
       ...afterCursor,
-      ...sorted.filter((candidate) => compareCandidateToApplyCursor(candidate, position) <= 0),
+      ...sorted.filter((candidate) => compareApplyCursorCandidate(candidate, position) <= 0),
     ];
   };
 
@@ -1538,7 +1602,7 @@ function inconsistentOrStaleProposedItemCount(
   options: ProposedItemOptions,
   candidateNumbers: ReadonlySet<number>,
 ): number {
-  const itemsDir = path.join("records", targetSlug(options.targetRepo), "items");
+  const itemsDir = path.join("records", slugForRepo(options.targetRepo.toLowerCase()), "items");
   if (!fs.existsSync(itemsDir)) return 0;
   const allowedCloseReasons =
     options.applyCloseReasons === "all"
@@ -1562,11 +1626,13 @@ function inconsistentOrStaleProposedItemCount(
       if (options.itemNumbers && !options.itemNumbers.has(number)) return false;
       const markdown = fs.readFileSync(path.join(itemsDir, name), "utf8");
       if (repoFor(markdown, name) !== options.targetRepo) return false;
-      const type = frontMatterValue(markdown, "type");
+      const type = frontMatterValue(markdown, "type") ?? "";
       if (options.applyKind !== "all" && type && type !== options.applyKind) return false;
       const action = frontMatterValue(markdown, "action_taken");
       if (action !== "proposed_close" && action !== "retry_pr_close_coverage_proof") return false;
-      const reason = frontMatterValue(markdown, "close_reason");
+      const reviewed = readableReviewDecision(markdown);
+      if (!reviewed) return false;
+      const reason = reviewed.closeReason ?? "";
       if (allowedCloseReasons && !allowedCloseReasons.has(reason)) return false;
       if (
         ALLOWED_CLOSE_REASONS.has(reason) &&
@@ -1594,7 +1660,7 @@ function promotionProbeCoolingDown(candidate: ProposedItemCandidate, nowMs = Dat
 export function proposedItemQualitySummary(
   options: ProposedItemOptions,
 ): ProposedItemQualitySummary {
-  const candidates = selectedProposedItemCandidates(options, "quality-summary");
+  const candidates = selectedProposedItemCandidates(options, "all");
   const counts = new Map<ProposedItemQualityBucket, number>();
   for (const candidate of candidates) {
     counts.set(candidate.qualityBucket, (counts.get(candidate.qualityBucket) || 0) + 1);
@@ -1686,6 +1752,13 @@ function proposedItemQualityBucket(options: {
   )
     return "policy_sensitive";
   if (
+    options.action === "skipped_invalid_decision" ||
+    options.action === "skipped_maintainer_authored" ||
+    isLiveRecheckCloseGuardAction(options.action)
+  ) {
+    return "retry_after_guard_skip";
+  }
+  if (
     options.closeReason === "abandoned_pr" ||
     options.closeReason === "stale_insufficient_info" ||
     options.closeReason === "stalled_unproven_pr" ||
@@ -1693,12 +1766,6 @@ function proposedItemQualityBucket(options: {
     options.closeReason === "low_signal_unmergeable_pr"
   ) {
     return "aging_or_low_signal";
-  }
-  if (
-    options.action === "skipped_invalid_decision" ||
-    options.action === "skipped_maintainer_authored"
-  ) {
-    return "retry_after_guard_skip";
   }
   if (options.closeReason === "duplicate_or_superseded") return "duplicate_or_superseded";
   if (options.closeReason === "implemented_on_main" || options.closeReason === "clawhub") {
@@ -1713,53 +1780,19 @@ function qualitySummaryText(buckets: ProposedItemQualityBucketSummary[]): string
 }
 
 function compareApplyCursorCandidate(
-  left: ProposedItemCandidate,
-  right: ProposedItemCandidate,
+  left: ApplyCursorPosition,
+  right: ApplyCursorPosition,
 ): number {
   return (
-    compareApplyCheckedAt(left.applyCheckedAt, right.applyCheckedAt) || left.number - right.number
+    timestampValue(left.applyCheckedAt) - timestampValue(right.applyCheckedAt) ||
+    left.number - right.number
   );
-}
-
-function compareCandidateToApplyCursor(
-  candidate: ProposedItemCandidate,
-  cursor: ApplyCursorPosition,
-): number {
-  return (
-    compareApplyCheckedAt(candidate.applyCheckedAt, cursor.applyCheckedAt) ||
-    candidate.number - cursor.number
-  );
-}
-
-function compareApplyCheckedAt(left: string, right: string): number {
-  const leftMs = timestampValue(left);
-  const rightMs = timestampValue(right);
-  return leftMs - rightMs;
 }
 
 function timestampValue(value: string): number {
   if (!value) return 0;
   const parsed = Date.parse(value);
   return Number.isFinite(parsed) ? parsed : 0;
-}
-
-const SELECTABLE_CLOSE_ACTIONS = new Set([
-  "proposed_close",
-  "retry_pr_close_coverage_proof",
-  "kept_open",
-  "skipped_low_signal_live_guard",
-  "skipped_open_closing_pr",
-  "skipped_same_author_pair",
-]);
-
-const RETRYABLE_CLOSE_SKIP_ACTIONS = new Set([
-  "skipped_maintainer_authored",
-  "skipped_invalid_decision",
-]);
-
-function isSelectableCloseAction(action: string, reason: string): boolean {
-  if (RETRYABLE_CLOSE_SKIP_ACTIONS.has(action)) return reason === "implemented_on_main";
-  return SELECTABLE_CLOSE_ACTIONS.has(action);
 }
 
 function hasPullRequestClosePromotionSignal(
@@ -1770,7 +1803,7 @@ function hasPullRequestClosePromotionSignal(
   return (
     (hasAuthorPrBudgetPromotionSignal(markdown) &&
       olderThan(frontMatterValue(markdown, "item_created_at"), 7 * 24 * 60 * 60 * 1000)) ||
-    hasLinkedPullRequestSupersessionSignal(markdown, targetRepo) ||
+    hasCanonicalPullRequest(markdown, targetRepo) ||
     ((hasRecommendedPauseOrCloseOption(markdown) ||
       hasLowSignalPullRequestPromotionSignal(markdown)) &&
       olderThan(frontMatterValue(markdown, "item_created_at"), options.staleMinAgeMs))
@@ -1782,7 +1815,7 @@ function pullRequestClosePromotionReasons(
   targetRepo: string,
   options: { staleMinAgeMs: number },
 ): Array<"author_pr_budget_exceeded" | "duplicate_or_superseded" | "low_signal_unmergeable_pr"> {
-  const linkedSupersession = hasLinkedPullRequestSupersessionSignal(markdown, targetRepo);
+  const canonicalPullRequest = hasCanonicalPullRequest(markdown, targetRepo);
   const recommendedPauseOrClose = hasRecommendedPauseOrCloseOption(markdown);
   const reasons: Array<
     "author_pr_budget_exceeded" | "duplicate_or_superseded" | "low_signal_unmergeable_pr"
@@ -1793,10 +1826,10 @@ function pullRequestClosePromotionReasons(
   ) {
     reasons.push("author_pr_budget_exceeded");
   }
-  if (linkedSupersession || recommendedPauseOrClose) reasons.push("duplicate_or_superseded");
-  // Pause-or-close is a deterministic duplicate promotion. A linked PR is only
+  if (canonicalPullRequest || recommendedPauseOrClose) reasons.push("duplicate_or_superseded");
+  // Pause-or-close is a deterministic duplicate promotion. A canonical PR is only
   // speculative until live hydration, so an F-rated report can still fall back
-  // to the low-signal promotion when that linked candidate does not cover it.
+  // to the low-signal promotion when that canonical PR does not cover it.
   if (
     !recommendedPauseOrClose &&
     hasLowSignalPullRequestPromotionSignal(markdown) &&
@@ -1807,119 +1840,143 @@ function pullRequestClosePromotionReasons(
   return reasons;
 }
 
-function hasLinkedPullRequestSupersessionSignal(markdown: string, targetRepo: string): boolean {
-  const pullRef = sameRepoPullRequestRefRegex(targetRepo);
-  if (!pullRef) return false;
-  const signal =
-    /\b(supersed(?:e|ed|es|ing)|replace(?:s|d|ment)?|duplicate|duplicated|canonical|covered by|landed in)\b/i;
-  return closePromotionSignalTexts(markdown).some(
-    (text) =>
-      pullRef.test(normalizePullRequestMarkdownLinks(text, targetRepo)) && signal.test(text),
-  );
-}
-
-function normalizePullRequestMarkdownLinks(value: string, targetRepo: string): string {
-  const sameRepoPullRequestUrl = sameRepoPullRequestUrlRegex(targetRepo);
-  if (!sameRepoPullRequestUrl) return value;
-  return value.replace(markdownLinkRegex(), (_link, target: string) =>
-    sameRepoPullRequestUrl.test(target) ? target : " ",
-  );
-}
-
-function markdownLinkRegex(): RegExp {
-  return /\[[^\]\n]{1,200}\]\(([^\s)]{1,1000})\)/gi;
-}
-
-function sameRepoPullRequestUrlRegex(targetRepo: string): RegExp | null {
-  const [owner, repo] = targetRepo.split("/");
-  if (!owner || !repo) return null;
-  const escapedRepo = `${escapeRegExp(owner)}\\/${escapeRegExp(repo)}`;
-  return new RegExp(`^https:\\/\\/github\\.com\\/${escapedRepo}\\/pull\\/\\d+\\b`, "i");
-}
-
-function sameRepoPullRequestRefRegex(targetRepo: string): RegExp | null {
-  const [owner, repo] = targetRepo.split("/");
-  if (!owner || !repo) return null;
-  const escapedRepo = `${escapeRegExp(owner)}\\/${escapeRegExp(repo)}`;
-  return new RegExp(
-    [
-      `https:\\/\\/github\\.com\\/${escapedRepo}\\/pull\\/\\d+\\b`,
-      `(?:^|[^\\w/.-])${escapedRepo}#\\d+\\b`,
-      "(?:^|[^\\w/#-])#\\d+\\b",
-    ].join("|"),
-    "i",
-  );
+// The review model names the covering PR in `root_cause_cluster.canonicalRef`.
+// Report prose never selects a supersession candidate.
+function hasCanonicalPullRequest(markdown: string, targetRepo: string): boolean {
+  const cluster = requireReviewRecord(markdown).decision.rootCauseCluster;
+  const canonicalRef = isJsonObject(cluster) ? cluster.canonicalRef : null;
+  if (typeof canonicalRef !== "string") return false;
+  const canonicalNumber = canonicalRef.match(
+    new RegExp(`^https://github\\.com/${escapeRegExp(targetRepo)}/pull/(\\d+)$`, "i"),
+  )?.[1];
+  return Boolean(canonicalNumber) && canonicalNumber !== frontMatterValue(markdown, "number");
 }
 
 function hasRecommendedPauseOrCloseOption(markdown: string): boolean {
-  return jsonArrayFrontMatter(markdown, "merge_risk_options").some((entry) => {
+  const options = requireReviewRecord(markdown).decision.mergeRiskOptions;
+  return options.some((entry) => {
     if (!isJsonObject(entry)) return false;
     return entry.category === "pause_or_close" && entry.recommended === true;
   });
 }
 
 function hasLowSignalPullRequestPromotionSignal(markdown: string): boolean {
-  const ratingSection = sectionValue(markdown, "PR Rating");
-  const proofSection = sectionValue(markdown, "Real Behavior Proof");
-  const overallTier =
-    sectionLineValue(ratingSection, "Overall tier") ||
-    frontMatterValue(markdown, "pr_rating_overall");
-  const proofTier =
-    sectionLineValue(ratingSection, "Proof tier") || frontMatterValue(markdown, "pr_rating_proof");
-  const proofStatus =
-    sectionLineValue(proofSection, "Status") ||
-    frontMatterValue(markdown, "real_behavior_proof_status");
+  const { decision } = requireReviewRecord(markdown);
   return (
-    overallTier === "F" &&
-    (proofTier === "F" || ["missing", "mock_only", "insufficient"].includes(proofStatus))
+    decision.prRating.overallTier === "F" &&
+    (decision.prRating.proofTier === "F" ||
+      ["missing", "mock_only", "insufficient"].includes(decision.realBehaviorProof.status))
   );
 }
 
 function hasAuthorPrBudgetPromotionSignal(markdown: string): boolean {
-  const ratingSection = sectionValue(markdown, "PR Rating");
-  const proofSection = sectionValue(markdown, "Real Behavior Proof");
-  const overallTier =
-    sectionLineValue(ratingSection, "Overall tier") ||
-    frontMatterValue(markdown, "pr_rating_overall");
-  const proofStatus =
-    sectionLineValue(proofSection, "Status") ||
-    frontMatterValue(markdown, "real_behavior_proof_status");
-  if (["S", "A", "B"].includes(overallTier) && ["sufficient", "override"].includes(proofStatus)) {
+  const { decision } = requireReviewRecord(markdown);
+  if (
+    ["S", "A", "B"].includes(decision.prRating.overallTier) &&
+    ["sufficient", "override"].includes(decision.realBehaviorProof.status)
+  ) {
     return false;
   }
   return (
-    ["D", "F"].includes(overallTier) ||
-    ["missing", "mock_only", "insufficient"].includes(proofStatus)
+    ["D", "F"].includes(decision.prRating.overallTier) ||
+    ["missing", "mock_only", "insufficient"].includes(decision.realBehaviorProof.status)
   );
 }
 
-function closePromotionSignalTexts(markdown: string): string[] {
-  return [
-    ...stringArrayFrontMatter(markdown, "work_cluster_refs"),
-    ...jsonArrayFrontMatter(markdown, "merge_risk_options").flatMap((entry) =>
-      isJsonObject(entry) ? [stringValue(entry.title), stringValue(entry.body)] : [],
-    ),
-    sectionValue(markdown, "Best Possible Solution"),
-    sectionValue(markdown, "Evidence"),
-    sectionValue(markdown, "Close Comment"),
-  ].filter(Boolean);
+export function pullRequestClosePromotionSignalsForTest(markdown: string): {
+  authorBudget: boolean;
+  lowSignal: boolean;
+} {
+  return {
+    authorBudget: hasAuthorPrBudgetPromotionSignal(markdown),
+    lowSignal: hasLowSignalPullRequestPromotionSignal(markdown),
+  };
 }
 
-export function commentSyncBatchOutput(options: CommentSyncBatchOptions): Record<string, string> {
-  const candidates = commentSyncCandidates(options.targetRepo, options.applyKind);
+function pendingCommentSyncEntries(value: unknown): PendingCommentSync[] {
+  return Array.isArray(value) ? value.filter(isPendingCommentSync) : [];
+}
+
+function automaticCommentSyncCursor(options: CommentSyncBatchOptions): boolean {
+  const targetSlug = slugForRepo(options.targetRepo.toLowerCase());
+  return options.applyKind === "all" && path.basename(options.cursorPath) === targetSlug + ".json";
+}
+
+export function commentSyncBatchOutput(
+  options: CommentSyncBatchOptions,
+  pending: readonly PendingCommentSync[] = [],
+): Record<string, string> {
+  const urgentCandidates = new Map<number, number>();
+  const automaticAllItemCursor = automaticCommentSyncCursor(options);
+  const candidates = commentSyncCandidates(
+    options.targetRepo,
+    options.applyKind,
+    urgentCandidates,
+    automaticAllItemCursor,
+    new Map(pending.map((push, index) => [push.number, { head: push.head, index }])),
+  );
   const cursor = readCommentSyncCursor(options.cursorPath);
-  const afterCursor = candidates.filter((number) => number > cursor).slice(0, options.batchSize);
-  const selected =
-    afterCursor.length > 0
+  const hasCandidatesAfterCursor = candidates.some((number) => number > cursor);
+  const urgentAfterCursor = candidates.filter(
+    (number) => number > cursor && urgentCandidates.has(number),
+  );
+  const reviewedUrgent = candidates.filter((number) => (urgentCandidates.get(number) ?? 0) > 0);
+  let urgent = (
+    reviewedUrgent.length > 0
+      ? reviewedUrgent
+      : urgentAfterCursor.length > 0
+        ? urgentAfterCursor
+        : candidates.filter((number) => urgentCandidates.has(number))
+  )
+    .sort(
+      (left, right) =>
+        (urgentCandidates.get(right) ?? 0) - (urgentCandidates.get(left) ?? 0) || left - right,
+    )
+    .slice(0, options.batchSize);
+  let urgentSet = new Set(urgent);
+  const blockedCursorCandidate = candidates.find(
+    (number) => !urgentSet.has(number) && (!hasCandidatesAfterCursor || number > cursor),
+  );
+  if (
+    options.batchSize > 1 &&
+    urgent.length === options.batchSize &&
+    blockedCursorCandidate !== undefined
+  ) {
+    urgent = urgent.slice(0, -1);
+    urgentSet = new Set(urgent);
+  }
+  const afterCursor = candidates
+    .filter((number) => number > cursor && !urgentSet.has(number))
+    .slice(0, options.batchSize - urgent.length);
+  const regular =
+    afterCursor.length > 0 || hasCandidatesAfterCursor
       ? afterCursor
-      : candidates.filter((number) => number > 0).slice(0, options.batchSize);
-  const nextCursor = selected.length > 0 ? selected[selected.length - 1] : cursor;
+      : candidates
+          .filter((number) => number > 0 && !urgentSet.has(number))
+          .slice(0, options.batchSize - urgent.length);
+  // The numeric frontier owns cursor progress. Run its first record before
+  // opportunistic urgent repairs so a slow urgent window cannot repeatedly
+  // exhaust the runtime budget without ever reaching the frontier.
+  const selected = regular.length > 0 ? [regular[0]!, ...urgent, ...regular.slice(1)] : urgent;
+  const highestUrgent = urgent.length > 0 ? Math.max(...urgent) : cursor;
+  const urgentCanAdvanceCursor =
+    urgent.length > 0 &&
+    (urgent.every((number) => number > cursor) || !hasCandidatesAfterCursor) &&
+    !candidates.some(
+      (number) =>
+        !urgentSet.has(number) &&
+        number < highestUrgent &&
+        (number > cursor || !hasCandidatesAfterCursor),
+    );
+  const nextCursor = regular.at(-1) ?? (urgentCanAdvanceCursor ? highestUrgent : cursor);
+  const pendingInWindow = pending.filter((push) => selected.includes(push.number));
   return {
+    ...(pendingInWindow.length ? { pending_pushes: JSON.stringify(pendingInWindow) } : {}),
     item_numbers: selected.join(","),
     count: String(selected.length),
     cursor: String(cursor),
     next_cursor: String(nextCursor),
-    wrapped: String(candidates.length > 0 && afterCursor.length === 0),
+    wrapped: String(candidates.length > 0 && !hasCandidatesAfterCursor),
   };
 }
 
@@ -1960,15 +2017,11 @@ function readApplyCursor(cursorPath: string): ApplyCursor | null {
   if (!fs.existsSync(cursorPath)) return null;
   const parsed: unknown = JSON.parse(fs.readFileSync(cursorPath, "utf8"));
   if (!isJsonObject(parsed)) return null;
-  const number = Number(parsed.next_after_number);
-  if (!Number.isInteger(number) || number < 0) return null;
-  const applyCheckedAt =
-    typeof parsed.next_after_apply_checked_at === "string"
-      ? parsed.next_after_apply_checked_at
-      : "";
+  const position = applyCursorPosition(parsed);
+  if (!position) return null;
   const updatedAt = typeof parsed.updated_at === "string" ? parsed.updated_at : null;
   const coverageProof = applyCursorPosition(parsed.coverage_proof_cursor);
-  return { number, applyCheckedAt, updatedAt, coverageProof };
+  return { ...position, updatedAt, coverageProof };
 }
 
 function applyCursorPosition(value: unknown): ApplyCursorPosition | null {
@@ -2086,8 +2139,7 @@ function lastExaminedSelectedNumber(
   selected: readonly number[],
   examined: ReadonlySet<number>,
 ): number | null {
-  const index = selected.findLastIndex((number) => examined.has(number));
-  return index >= 0 ? (selected[index] ?? null) : null;
+  return selected.findLast((number) => examined.has(number)) ?? null;
 }
 
 function readApplyCursorTrace(tracePath: string): number[] {
@@ -2100,7 +2152,7 @@ function readApplyCursorTrace(tracePath: string): number[] {
 }
 
 function applyCheckedAtForItem(targetRepo: string, itemNumber: number): string {
-  const baseDir = path.join("records", targetSlug(targetRepo));
+  const baseDir = path.join("records", slugForRepo(targetRepo.toLowerCase()));
   for (const stateDir of ["items", "closed"]) {
     const dir = path.join(baseDir, stateDir);
     if (!fs.existsSync(dir)) continue;
@@ -2108,7 +2160,9 @@ function applyCheckedAtForItem(targetRepo: string, itemNumber: number): string {
       .readdirSync(dir)
       .find((entry) => /(?:^|[a-z0-9-]-)\d+\.md$/.test(entry) && numberFor(entry) === itemNumber);
     if (!name) continue;
-    return frontMatterValue(fs.readFileSync(path.join(dir, name), "utf8"), "apply_checked_at");
+    return (
+      frontMatterValue(fs.readFileSync(path.join(dir, name), "utf8"), "apply_checked_at") ?? ""
+    );
   }
   return "";
 }
@@ -2184,12 +2238,14 @@ function commentSyncBatchOptions(): CommentSyncBatchOptions {
   };
 }
 
-function commentSyncCandidates(targetRepo: string, applyKind: string): number[] {
-  const targetSlug = targetRepo
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-|-$/g, "");
-  const itemsDir = path.join("records", targetSlug, "items");
+function commentSyncCandidates(
+  targetRepo: string,
+  applyKind: string,
+  urgentCandidates = new Map<number, number>(),
+  automaticAllItemCursor = false,
+  pendingHeads = new Map<number, { head: string; index: number }>(),
+): number[] {
+  const itemsDir = path.join("records", slugForRepo(targetRepo.toLowerCase()), "items");
   if (!fs.existsSync(itemsDir)) return [];
 
   return fs
@@ -2200,9 +2256,32 @@ function commentSyncCandidates(targetRepo: string, applyKind: string): number[] 
       if (repoFor(markdown, name) !== targetRepo) return [];
       const type = frontMatterValue(markdown, "type");
       if (applyKind !== "all" && type !== applyKind) return [];
-      if (frontMatterValue(markdown, "review_status") !== "complete") return [];
+      const reviewStatus = frontMatterValue(markdown, "review_status");
+      const failedReview = reviewStatus === "failed";
+      if (reviewStatus !== "complete" && !failedReview) return [];
       if (!frontMatterValue(markdown, "item_snapshot_hash")) return [];
       const actionTaken = frontMatterValue(markdown, "action_taken");
+      const reviewed = readableReviewDecision(markdown);
+      if (!reviewed) return [];
+      if (actionTaken === "skipped_invalid_decision") {
+        const { decision, closeReason } = reviewed;
+        if (
+          decision === "close" &&
+          !repositoryProfileFor(targetRepo).applyCloseRules[
+            type === "pull_request" ? "pull_request" : "issue"
+          ]?.some((allowedReason) => allowedReason === closeReason)
+        ) {
+          return [];
+        }
+      }
+      const guardedReview =
+        actionTaken === "skipped_protected_label" ||
+        actionTaken === "skipped_maintainer_authored" ||
+        actionTaken === "skipped_close_exempt_label" ||
+        actionTaken === "skipped_invalid_decision";
+      const verifiedLocalCheckout =
+        frontMatterValue(markdown, "local_checkout_access") === "verified" &&
+        frontMatterValue(markdown, "local_checkout_access_source") === "runner_preflight_v1";
       const storedReviewCommentId = frontMatterValue(markdown, "review_comment_id");
       const storedReviewCommentUrl = frontMatterValue(markdown, "review_comment_url");
       const hasStoredReviewComment =
@@ -2210,19 +2289,120 @@ function commentSyncCandidates(targetRepo: string, applyKind: string): number[] 
         Boolean(storedReviewCommentUrl && !["none", "unknown"].includes(storedReviewCommentUrl));
       const changedDuplicateClose =
         actionTaken === "skipped_changed_since_review" &&
-        frontMatterValue(markdown, "decision") === "close" &&
-        frontMatterValue(markdown, "close_reason") === "duplicate_or_superseded" &&
+        reviewed.decision === "close" &&
+        reviewed.closeReason === "duplicate_or_superseded" &&
         hasStoredReviewComment;
+      const changedPullRequestReview =
+        actionTaken === "skipped_changed_since_review" &&
+        type === "pull_request" &&
+        reviewed.decision === "keep_open" &&
+        reviewStatus === "complete" &&
+        verifiedLocalCheckout &&
+        hasStoredReviewComment;
+      const reviewCommentHash = frontMatterValue(markdown, "review_comment_sha256") ?? "";
+      const invalidReviewCommentHash = !/^[a-f\d]{64}$/i.test(reviewCommentHash);
+      const requiresDurableCommentRepair =
+        actionTaken === "retry_stale_canonical_comment_sync" ||
+        changedDuplicateClose ||
+        invalidReviewCommentHash;
+      const syncedAt = Date.parse(frontMatterValue(markdown, "review_comment_synced_at") ?? "");
+      const hasSyncedTimestamp = Number.isFinite(syncedAt);
+      const verifiedAt = Date.parse(frontMatterValue(markdown, "review_comment_checked_at") ?? "");
+      const commentConfirmedAt = Math.max(
+        hasSyncedTimestamp ? syncedAt : 0,
+        Number.isFinite(verifiedAt) ? verifiedAt : 0,
+      );
+      const guardedSourceDrift =
+        guardedReview &&
+        Boolean(
+          frontMatterValue(markdown, "current_item_updated_at") ||
+          frontMatterValue(markdown, "current_item_snapshot_hash"),
+        );
+      const reviewedAt = Math.max(
+        Date.parse(frontMatterValue(markdown, "last_full_review_at") || "") || 0,
+        Date.parse(frontMatterValue(markdown, "reviewed_at") || "") || 0,
+        guardedReview && !guardedSourceDrift
+          ? Date.parse(frontMatterValue(markdown, "apply_checked_at") || "") || 0
+          : 0,
+      );
+      const freshlyReviewedSinceSync = commentConfirmedAt > 0 && reviewedAt > commentConfirmedAt;
+      if (
+        failedReview &&
+        hasStoredReviewComment &&
+        !requiresDurableCommentRepair &&
+        hasSyncedTimestamp &&
+        commentConfirmedAt > 0 &&
+        !freshlyReviewedSinceSync &&
+        Date.now() - commentConfirmedAt < 7 * 24 * 60 * 60 * 1000
+      ) {
+        return [];
+      }
+      if (
+        guardedReview &&
+        type === "issue" &&
+        hasStoredReviewComment &&
+        !invalidReviewCommentHash &&
+        hasSyncedTimestamp &&
+        commentConfirmedAt > 0 &&
+        !freshlyReviewedSinceSync &&
+        (!failedReview || Date.now() - commentConfirmedAt < 7 * 24 * 60 * 60 * 1000)
+      ) {
+        return [];
+      }
+      // Unhinted PRs still get a live head check on ordinary cursor visits.
+      if (
+        automaticAllItemCursor &&
+        type === "issue" &&
+        hasStoredReviewComment &&
+        !requiresDurableCommentRepair &&
+        hasSyncedTimestamp
+      ) {
+        if (
+          commentConfirmedAt > 0 &&
+          (!Number.isFinite(reviewedAt) || reviewedAt <= commentConfirmedAt) &&
+          Date.now() - commentConfirmedAt < 7 * 24 * 60 * 60 * 1000
+        ) {
+          return [];
+        }
+      }
       if (
         actionTaken !== "kept_open" &&
         actionTaken !== "proposed_close" &&
         actionTaken !== "skipped_pr_close_coverage_proof" &&
+        actionTaken !== "retry_pr_close_coverage_proof" &&
         actionTaken !== "retry_stale_canonical_comment_sync" &&
-        !changedDuplicateClose
+        !guardedReview &&
+        !changedDuplicateClose &&
+        !changedPullRequestReview
       ) {
         return [];
       }
-      return [numberFor(name)];
+      const number = numberFor(name);
+      const pushed = pendingHeads.get(number);
+      if (pushed && hasStoredReviewComment && reviewed.decision === "keep_open") {
+        const reviewedHead = publishedKeepOpenPullHead(markdown);
+        if (
+          reviewedHead &&
+          reviewedHead !== pushed.head &&
+          frontMatterValue(markdown, "current_pull_head_sha") !== pushed.head
+        ) {
+          urgentCandidates.set(number, Number.MAX_SAFE_INTEGER - pushed.index);
+          return [number];
+        }
+      }
+      if (
+        automaticAllItemCursor &&
+        verifiedLocalCheckout &&
+        (!hasStoredReviewComment ||
+          invalidReviewCommentHash ||
+          (!hasSyncedTimestamp && Number.isFinite(verifiedAt)) ||
+          (guardedReview && commentConfirmedAt <= 0) ||
+          ((actionTaken === "kept_open" || actionTaken === "proposed_close" || guardedReview) &&
+            freshlyReviewedSinceSync))
+      ) {
+        urgentCandidates.set(number, reviewedAt);
+      }
+      return [number];
     })
     .sort((left, right) => left - right);
 }
@@ -2259,21 +2439,6 @@ function reportsReviewCommentSync(entry: ApplyAction): boolean {
     entry.action === "review_comment_synced" ||
     (entry.reason || "").split("; ").includes("updated durable Codex review comment")
   );
-}
-
-function resultFiles(reportDir: string): string[] {
-  if (!fs.existsSync(reportDir)) return [];
-  return fs
-    .readdirSync(reportDir, { recursive: true })
-    .map((entry) => path.join(reportDir, String(entry)))
-    .filter((candidate) => ["apply-report.json", "result.json"].includes(path.basename(candidate)))
-    .filter((candidate) => fs.statSync(candidate).isFile());
-}
-
-function resultActions(reportPath: string): LooseRecord[] {
-  const parsed = readJsonObject(reportPath);
-  const actions: JsonValue[] = Array.isArray(parsed.actions) ? parsed.actions : [];
-  return actions.filter((action): action is LooseRecord => isJsonObject(action));
 }
 
 function readJsonObject(filePath: string): LooseRecord {
@@ -2384,63 +2549,10 @@ function checkpointNumber(name: string): number {
   return Number(name.match(/\d+/)?.[0] ?? 0);
 }
 
-function frontMatterValue(markdown: string, key: string): string {
-  return (
-    markdown
-      .match(new RegExp(`^${key}:\\s*(.+)$`, "m"))?.[1]
-      ?.trim()
-      .replace(/^"|"$/g, "") ?? ""
-  );
-}
-
-function jsonArrayFrontMatter(markdown: string, key: string): JsonValue[] {
-  const raw = frontMatterValue(markdown, key);
-  if (!raw) return [];
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
-}
-
-function stringArrayFrontMatter(markdown: string, key: string): string[] {
-  return jsonArrayFrontMatter(markdown, key).filter(
-    (entry): entry is string => typeof entry === "string",
-  );
-}
-
-function sectionValue(markdown: string, heading: string): string {
-  const match = markdown.match(
-    new RegExp(`(?:^|\\n)## ${escapeRegExp(heading)}\\n\\n([\\s\\S]*?)(?=\\n## |\\n?$)`),
-  );
-  return match?.[1]?.trim() ?? "";
-}
-
-function sectionLineValue(markdown: string, key: string): string {
-  const match = markdown.match(new RegExp(`^${escapeRegExp(key)}:\\s*(.+)$`, "m"));
-  return match?.[1]?.trim() ?? "";
-}
-
-function stringValue(value: JsonValue): string {
-  return typeof value === "string" ? value : "";
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 function repoFor(markdown: string, name: string): string {
   return (
     frontMatterValue(markdown, "repository") || (/^\d+\.md$/.test(name) ? "openclaw/openclaw" : "")
   );
-}
-
-function targetSlug(targetRepo: string): string {
-  return targetRepo
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-|-$/g, "");
 }
 
 function numberFor(name: string): number {
@@ -2469,9 +2581,9 @@ function allowedForTarget(
   return allowedReasons.has(reason);
 }
 
-function olderThan(iso: string, milliseconds: number): boolean {
+function olderThan(iso: string | undefined, milliseconds: number): boolean {
   if (milliseconds <= 0) return true;
-  const parsed = Date.parse(iso);
+  const parsed = Date.parse(iso ?? "");
   return Number.isFinite(parsed) && Date.now() - parsed > milliseconds;
 }
 

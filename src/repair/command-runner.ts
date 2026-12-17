@@ -1,34 +1,46 @@
+import {
+  parseWorkerResult,
+  serializedWorkerMaxBuffer,
+  type ContainedCommandResult,
+} from "../command-worker-result.js";
+export type { ContainedCommandResult } from "../command-worker-result.js";
+export { runGitAcquisitionResult } from "../git-acquisition.js";
 import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import fs from "node:fs";
+
 import { fileURLToPath } from "node:url";
 import { resolveSpawnCommand } from "../command.js";
-import type { ContainmentCapabilitySummary } from "./contained-command-worker.js";
+import { ValidationRecoveryRequiredError } from "../validation-recovery.js";
 
 const DEFAULT_COMMAND_MAX_BUFFER = 64 * 1024 * 1024;
+
+/** Only emitted after the containment supervisor verifies command-tree completion. */
+export class ContainedCommandTimeoutError extends Error {
+  readonly code = "ETIMEDOUT";
+}
 
 export type CommandRunOptions = {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   input?: string;
+  /** Signal for a timed-out plain command. The default is SIGTERM. */
+  killSignal?: NodeJS.Signals;
   isolateNetwork?: boolean;
   maxBuffer?: number;
+  /** Contained commands only: sandbox paths under /tmp that get private writable storage. */
+  privateDirectories?: readonly string[];
   timeoutMs?: number;
   writableRoots?: readonly string[];
 };
 
-export type ContainedCommandResult = {
-  backgroundProcesses: number;
-  capabilitySummary?: ContainmentCapabilitySummary;
-  error?: { code: string | undefined; message: string };
-  signal: NodeJS.Signals | null;
-  status: number | null;
-  stderr: string;
-  stdout: string;
+type ContainedCommandOptions = CommandRunOptions & {
+  /** Include successful stderr output for callers consuming diagnostic summaries. */
+  includeStderr?: boolean;
 };
 
 export function runCommand(
   command: string,
-  commandArgs: string[],
+  commandArgs: readonly string[],
   options: CommandRunOptions = {},
 ): string {
   const child = runCommandResult(command, commandArgs, options);
@@ -42,7 +54,7 @@ export function runCommand(
 export function runContainedCommand(
   command: string,
   commandArgs: string[],
-  options: CommandRunOptions = {},
+  options: ContainedCommandOptions = {},
 ): string {
   const child = runContainedCommandResult(command, commandArgs, options);
   const detail = [child.stderr, child.stdout].filter(Boolean).join("\n").trim();
@@ -50,7 +62,7 @@ export function runContainedCommand(
     if (child.error.code === "ETIMEDOUT") {
       const rendered = [command, ...commandArgs].join(" ");
       const message = `command timed out after ${options.timeoutMs}ms: ${rendered}`;
-      throw new Error(detail ? `${message}\n${detail}` : message);
+      throw new ContainedCommandTimeoutError(detail ? `${message}\n${detail}` : message);
     }
     throw new Error(detail ? `${child.error.message}\n${detail}` : child.error.message);
   }
@@ -62,7 +74,9 @@ export function runContainedCommand(
       `validation command left ${child.backgroundProcesses} background process(es) after exit`,
     );
   }
-  return child.stdout;
+  return options.includeStderr
+    ? [child.stdout, child.stderr].filter(Boolean).join("\n")
+    : child.stdout;
 }
 
 export function runContainedCommandResult(
@@ -89,6 +103,7 @@ export function runContainedCommandResult(
         input: options.input,
         isolateNetwork: options.isolateNetwork !== false,
         maxBuffer,
+        privateDirectories: options.privateDirectories ?? [],
         timeoutMs: options.timeoutMs,
         writableRoots: options.writableRoots?.map((root) => fs.realpathSync(root)) ?? [],
         windowsVerbatimArguments: invocation.windowsVerbatimArguments === true,
@@ -99,24 +114,28 @@ export function runContainedCommandResult(
       windowsHide: true,
     },
   );
-  if (worker.error) throw worker.error;
-  if (worker.status !== 0) {
-    throw new Error(worker.stderr?.trim() || `validation supervisor exited ${worker.status}`);
+  if (worker.error) {
+    throw new ValidationRecoveryRequiredError(worker.error.message, worker.error);
   }
-  return JSON.parse(worker.stdout) as ContainedCommandResult;
-}
-
-function serializedWorkerMaxBuffer(maxBuffer: number) {
-  const overhead = 64 * 1024;
-  const maximumExpandedBuffer = Math.floor((Number.MAX_SAFE_INTEGER - overhead) / 12);
-  const expanded =
-    maxBuffer > maximumExpandedBuffer ? Number.MAX_SAFE_INTEGER : maxBuffer * 12 + overhead;
-  return Math.max(expanded, 1024 * 1024);
+  if (worker.status !== 0) {
+    throw new ValidationRecoveryRequiredError(
+      worker.stderr?.trim() || `validation supervisor exited ${worker.status}`,
+      new Error(`validation supervisor exited ${worker.status ?? worker.signal}`),
+    );
+  }
+  try {
+    return parseWorkerResult(worker.stdout);
+  } catch (error) {
+    throw new ValidationRecoveryRequiredError(
+      "validation supervisor completion could not be verified",
+      error,
+    );
+  }
 }
 
 export function runCommandResult(
   command: string,
-  commandArgs: string[],
+  commandArgs: readonly string[],
   options: CommandRunOptions = {},
 ): SpawnSyncReturns<string> {
   const env = options.env ?? process.env;
@@ -131,6 +150,7 @@ export function runCommandResult(
     encoding: "utf8",
     maxBuffer: options.maxBuffer ?? DEFAULT_COMMAND_MAX_BUFFER,
     timeout: options.timeoutMs,
+    killSignal: options.killSignal,
     windowsHide: true,
     ...(invocation.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
   });

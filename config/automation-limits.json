@@ -1,4 +1,7 @@
 {
+  "audit": {
+    "max_parallel_targets": 3
+  },
   "workers": {
     "max": 128,
     "reserve_for_interactive": 16,
@@ -7,14 +10,12 @@
   },
   "lanes": {
     "exact_review": {
-      "max_concurrent": 64,
-      "target_max_concurrent": 60
+      "max_concurrent": 80,
+      "target_max_concurrent": 64,
+      "actions_budget": 194
     },
     "assist": {
       "max": 10
-    },
-    "repair": {
-      "cluster_max_live_runs": 2
     }
   }
 }

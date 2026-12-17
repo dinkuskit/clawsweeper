@@ -4,7 +4,7 @@
 # settings as shell variables before sourcing this file.
 # shellcheck disable=SC2034,SC2154
 
-max_close_processed_limit=900
+max_close_processed_limit=1800
 coverage_proof_limit=2
 apply_token_budget_ms=3300000
 
@@ -44,6 +44,366 @@ report_apply_token_budget_stop() {
   fi
 }
 
+normalize_comment_sync_mode() {
+  if [ "${sync_open_pr_batch:-false}" != "true" ]; then
+    return 0
+  fi
+  sync_comments_only=true
+  if [ "${scheduled_comment_sync:-false}" = "true" ]; then
+    apply_kind="all"
+    comment_sync_min_age_days=0
+  fi
+}
+
+prepare_comment_sync_cursor_arg() {
+  comment_sync_cursor_arg=()
+  if [ "${sync_open_pr_batch:-false}" = "true" ]; then
+    comment_sync_cursor_arg=(--comment-sync-cursor "${comment_sync_initial_cursor:-0}")
+  fi
+}
+
+trim_comment_sync_cycle_batch() {
+  if [ "${comment_sync_cycle_wrapped:-false}" != "true" ] ||
+    [ "${comment_sync_cycle_start:-0}" -le 0 ] ||
+    [ -z "${item_numbers:-}" ]; then
+    return 0
+  fi
+  local untrimmed_items="$item_numbers"
+  item_numbers="$(jq -nr \
+    --arg selected "$item_numbers" \
+    --argjson boundary "$comment_sync_cycle_start" '
+      $selected | split(",")
+      | map(tonumber? | select(. > 0 and . <= $boundary))
+      | unique | sort | map(tostring) | join(",")
+    ')"
+  if [ -z "$item_numbers" ]; then
+    local reset_cursor_path
+    reset_cursor_path="$(mktemp "${cursor_path}.reset.XXXXXX")"
+    jq 'del(.cycle_start_after_number, .cycle_wrapped)' "$cursor_path" > "$reset_cursor_path"
+    mv "$reset_cursor_path" "$cursor_path"
+    comment_sync_cycle_start="${comment_sync_initial_cursor:-0}"
+    comment_sync_cycle_wrapped=false
+    item_numbers="$untrimmed_items"
+  fi
+}
+
+comment_sync_uses_default_mutation_policy() {
+  [ "${apply_close_reasons:-${CLAWSWEEPER_AUTO_CLOSE_REASONS:-all}}" = "${CLAWSWEEPER_AUTO_CLOSE_REASONS:-all}" ] &&
+    [ "${stale_min_age_days:-60}" = "60" ] &&
+    [ "${close_delay_ms:-2000}" = "2000" ] &&
+    [ "${checkpoint_size:-40}" = "40" ] &&
+    [ "${limit:-40}" = "40" ]
+}
+
+comment_sync_uses_automatic_policy() {
+  [ "${sync_open_pr_batch:-false}" = "true" ] &&
+    comment_sync_matches_automatic_policy
+}
+
+comment_sync_matches_automatic_policy() {
+  [ "${apply_kind:-all}:${comment_sync_min_age_days:-0}" = "all:0" ] &&
+    [ "${sync_batch_size:-40}" = "40" ] &&
+    [ "${min_age_days:-0}" = "0" ] &&
+    [ -z "${min_age_minutes:-}" ] &&
+    comment_sync_uses_default_mutation_policy
+}
+
+prepare_comment_sync_batch() {
+  comment_sync_pending_items=""
+  comment_sync_cursor_advance_count=0
+  comment_sync_initial_cursor=0
+  comment_sync_cycle_start=0
+  comment_sync_cycle_wrapped=false
+  if [ "${sync_comments_only:-false}" != "true" ]; then
+    return 0
+  fi
+  if [ -z "${item_numbers:-}" ] &&
+    [ "${scheduled_comment_sync:-false}" != "true" ] &&
+    ! comment_sync_matches_automatic_policy; then
+    cursor_path="results/comment-sync-cursors/${target_slug}-${apply_kind:-all}-age${comment_sync_min_age_days:-0}.json"
+    if ! comment_sync_uses_default_mutation_policy ||
+      [ "${sync_batch_size:-40}" != "40" ] ||
+      [ "${min_age_days:-0}" != "0" ] ||
+      [ -n "${min_age_minutes:-}" ]; then
+      local mutation_policy
+      mutation_policy="$(printf '%s\n' \
+        "${apply_close_reasons:-${CLAWSWEEPER_AUTO_CLOSE_REASONS:-all}}" \
+        "${stale_min_age_days:-60}" \
+        "${close_delay_ms:-2000}" \
+        "${checkpoint_size:-40}" \
+        "${limit:-40}" \
+        "${sync_batch_size:-40}" \
+        "${min_age_days:-0}" \
+        "${min_age_minutes:-}" | sha256sum | cut -c1-16)"
+      cursor_path="${cursor_path%.json}-policy-${mutation_policy}.json"
+    fi
+  fi
+  if [ -z "${cursor_path:-}" ] && [ -z "${item_numbers:-}" ]; then
+    cursor_path="results/comment-sync-cursors/${target_slug}.json"
+  fi
+  if [ -f "${cursor_path:-}" ]; then
+    comment_sync_initial_cursor="$(jq -er '
+      if (.next_after_number | type) == "number" and .next_after_number >= 0 and
+         (.next_after_number | floor) == .next_after_number
+      then .next_after_number
+      else error("comment sync cursor is invalid")
+      end
+    ' "$cursor_path")"
+    comment_sync_cycle_start="$(jq -er --argjson cursor "$comment_sync_initial_cursor" '
+      .cycle_start_after_number // $cursor
+      | if type == "number" and . >= 0 and floor == . then .
+        else error("comment sync cycle start is invalid") end
+    ' "$cursor_path")"
+    comment_sync_cycle_wrapped="$(jq -r '
+      .cycle_wrapped // false
+      | if type == "boolean" then . else error("comment sync cycle state is invalid") end
+    ' "$cursor_path")"
+  fi
+  if [ "$sync_batch_size" -le 0 ]; then
+    sync_batch_size="$comment_sync_processed_limit"
+  fi
+  if [ "$sync_batch_size" -gt "$comment_sync_processed_limit" ]; then
+    echo "Capping comment sync batch at $comment_sync_processed_limit items."
+    sync_batch_size="$comment_sync_processed_limit"
+  fi
+  if [ -z "${item_numbers:-}" ] && [ "${sync_open_pr_batch:-false}" != "true" ]; then
+    mkdir -p .artifacts
+    batch_env="$(mktemp .artifacts/comment-sync-all.XXXXXX)"
+    cursor_path="${cursor_path:-results/comment-sync-cursors/${target_slug}.json}"
+    pnpm run --silent workflow -- comment-sync-batch \
+      --target-repo "$TARGET_REPO" \
+      --apply-kind "$apply_kind" \
+      --batch-size "$comment_sync_processed_limit" \
+      --cursor-path "$cursor_path" > "$batch_env"
+    item_numbers="$(awk -F= '$1 == "item_numbers" { print $2 }' "$batch_env")"
+    next_cursor="$(awk -F= '$1 == "next_cursor" { print $2 }' "$batch_env")"
+    sync_open_pr_batch=true
+    sync_batch_size="$comment_sync_processed_limit"
+  elif [ -n "${item_numbers:-}" ]; then
+    local requested_item_numbers="$item_numbers"
+    item_numbers="$(jq -nr --arg selected "$item_numbers" '
+      reduce (
+        $selected | split(",")[] | gsub("^\\s+|\\s+$"; "")
+        | select(length > 0) | tonumber?
+        | select(. > 0 and . == floor)
+      ) as $item ([]; if index($item) == null then . + [$item] else . end)
+      | sort | map(tostring) | join(",")
+    ')"
+    if [ -z "$item_numbers" ]; then
+      echo "Comment sync request contains no valid positive item numbers: $requested_item_numbers" >&2
+      return 1
+    fi
+    local requested_items
+    IFS=, read -r -a requested_items <<<"$item_numbers"
+    if [ "${#requested_items[@]}" -gt "$comment_sync_processed_limit" ]; then
+      comment_sync_pending_items="$(IFS=,; printf '%s' "${requested_items[*]:comment_sync_processed_limit}")"
+      item_numbers="$(IFS=,; printf '%s' "${requested_items[*]:0:comment_sync_processed_limit}")"
+      echo "Splitting comment sync into $comment_sync_processed_limit-item checkpoints."
+    fi
+  fi
+  if [ "${sync_open_pr_batch:-false}" = "true" ]; then
+    trim_comment_sync_cycle_batch
+  fi
+}
+
+complete_comment_sync_batch() {
+  local report_path="$1"
+  local trace_path="$2"
+  local completed_csv
+  if ! completed_csv="$(jq -er --arg selected "${item_numbers:-}" '
+    .examined_item_numbers as $examined
+    | ($selected | if . == "" then [] else split(",") | map(tonumber) end) as $selected
+    | if .schema_version == 1 and
+        ($examined | type) == "array" and
+        (($selected | length) == 0 or
+          (all($examined[]; . as $number | $selected | index($number) != null) and
+            ($examined | unique | length) == ($examined | length)))
+      then $examined | join(",")
+      else error("comment sync trace contains invalid or unselected items")
+      end
+  ' "$trace_path")"; then
+    echo "::warning::Comment sync trace could not be trusted; preserving the canonical checkpoint without cursor advancement."
+    completed_csv=""
+  fi
+  local selected_items=()
+  if [ -n "${item_numbers:-}" ]; then
+    IFS=, read -r -a selected_items <<<"$item_numbers"
+  fi
+  local canonical_target_slug="${target_slug:-}"
+  if [ -z "$canonical_target_slug" ]; then
+    canonical_target_slug="$(printf '%s' "$TARGET_REPO" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_.-]/-/g')"
+  fi
+  local selected_item
+  for selected_item in "${selected_items[@]}"; do
+    case ",$completed_csv," in
+      *",$selected_item,"*) continue ;;
+    esac
+    local canonical_items_dir="records/${canonical_target_slug}/items"
+    local canonical_closed_dir="records/${canonical_target_slug}/closed"
+    if [ ! -f "${canonical_items_dir}/${selected_item}.md" ] &&
+      [ ! -f "${canonical_items_dir}/${canonical_target_slug}-${selected_item}.md" ] &&
+      { [ -f "${canonical_closed_dir}/${selected_item}.md" ] ||
+        [ -f "${canonical_closed_dir}/${canonical_target_slug}-${selected_item}.md" ]; }; then
+      completed_csv="${completed_csv:+$completed_csv,}$selected_item"
+    fi
+  done
+  comment_sync_examined_items="$completed_csv"
+  # Apply removes an interrupted current item before writing this trace, so
+  # completed_csv is the terminal execution prefix. An empty prefix returns
+  # below before any wrap-cycle state can be persisted.
+  local execution_order_items=()
+  if [ -n "$completed_csv" ]; then
+    IFS=, read -r -a execution_order_items <<<"$completed_csv"
+  fi
+  for selected_item in "${selected_items[@]}"; do
+    case ",$completed_csv," in
+      *",$selected_item,"*) ;;
+      *) execution_order_items+=("$selected_item") ;;
+    esac
+  done
+  local completed_count=0
+  local cursor_count=0
+  local safe_cursor=""
+  local blocked_prefix=false
+  local initial_cursor="${comment_sync_initial_cursor:-0}"
+  local unfinished_items=()
+  for selected_item in "${execution_order_items[@]}"; do
+    case ",$completed_csv," in
+      *",$selected_item,"*)
+        completed_count=$((completed_count + 1))
+        if [ "$blocked_prefix" != "true" ]; then
+          if [ "$sync_open_pr_batch" = "true" ] && [ -n "${next_cursor:-}" ] &&
+            { [ "$selected_item" -gt "$next_cursor" ] ||
+              { [ "$selected_item" -le "$initial_cursor" ] &&
+                [ "$next_cursor" -ge "$initial_cursor" ]; }; }; then
+            continue
+          fi
+          local blocks_cursor_advance=false
+          local pending_item
+          for pending_item in "${selected_items[@]}"; do
+            case ",$completed_csv," in
+              *",$pending_item,"*) continue ;;
+            esac
+            if [ "$pending_item" -lt "$selected_item" ] &&
+              { { [ "$selected_item" -gt "$initial_cursor" ] &&
+                [ "$pending_item" -gt "$initial_cursor" ]; } ||
+                { [ "$selected_item" -le "$initial_cursor" ] &&
+                  [ "$pending_item" -le "$initial_cursor" ]; }; }; then
+              blocks_cursor_advance=true
+              break
+            fi
+          done
+          if [ "$blocks_cursor_advance" = "true" ]; then
+            continue
+          fi
+          if [ -z "$safe_cursor" ] || [ "$selected_item" -gt "$safe_cursor" ]; then
+            safe_cursor="$selected_item"
+          fi
+          cursor_count=$((cursor_count + 1))
+        fi
+        ;;
+      *)
+        blocked_prefix=true
+        unfinished_items+=("$selected_item")
+        ;;
+    esac
+  done
+  if [ "${#selected_items[@]}" -eq 0 ] && [ -n "$completed_csv" ]; then
+    completed_count="$(awk -F, '{ print NF }' <<<"$completed_csv")"
+  fi
+  comment_sync_cursor_advance_count="$cursor_count"
+
+  if [ "$sync_open_pr_batch" = "true" ]; then
+    if [ "$cursor_count" -eq 0 ]; then
+      echo "Comment sync made no cursor progress; the next scheduled batch retries it."
+      next_cursor=""
+      return 0
+    fi
+    next_cursor="$safe_cursor"
+    pnpm run workflow -- write-comment-sync-cursor \
+      --cursor-path "$cursor_path" \
+      --next-cursor "$next_cursor" \
+      --target-repo "$TARGET_REPO"
+    if [ "${scheduled_comment_sync:-false}" != "true" ] &&
+      { [ "$TARGET_REPO" != "openclaw/openclaw" ] ||
+        ! comment_sync_uses_automatic_policy; }; then
+      local cycle_start="${comment_sync_cycle_start:-0}"
+      local cycle_wrapped="${comment_sync_cycle_wrapped:-false}"
+      if [ "${#execution_order_items[@]}" -gt 0 ] &&
+        [ "${execution_order_items[0]}" -le "$initial_cursor" ] &&
+        [ "$initial_cursor" -gt 0 ] &&
+        [ "$safe_cursor" -le "$initial_cursor" ]; then
+        cycle_wrapped=true
+      fi
+      local lookahead_env
+      lookahead_env="$(mktemp .artifacts/comment-sync-lookahead.XXXXXX)"
+      pnpm run --silent workflow -- comment-sync-batch \
+        --target-repo "$TARGET_REPO" \
+        --apply-kind "$apply_kind" \
+        --batch-size "$sync_batch_size" \
+        --cursor-path "$cursor_path" > "$lookahead_env"
+      local lookahead_wrapped
+      lookahead_wrapped="$(awk -F= '$1 == "wrapped" { print $2 }' "$lookahead_env")"
+      local lookahead_count
+      lookahead_count="$(awk -F= '$1 == "count" { print $2 }' "$lookahead_env")"
+      if [ "$lookahead_wrapped" = "true" ]; then
+        if [ "$cycle_start" -gt 0 ] && [ "$cycle_wrapped" != "true" ]; then
+          cycle_wrapped=true
+        else
+          lookahead_count=0
+        fi
+      fi
+      if [ "$cycle_wrapped" = "true" ] &&
+        [ "${#execution_order_items[@]}" -gt 0 ] &&
+        [ "${execution_order_items[0]}" -le "$cycle_start" ] &&
+        [ "$safe_cursor" -ge "$cycle_start" ]; then
+        lookahead_count=0
+      fi
+      if [ "$cycle_wrapped" = "true" ] && [ "$lookahead_count" -gt 0 ]; then
+        local lookahead_items
+        lookahead_items="$(awk -F= '$1 == "item_numbers" { print $2 }' "$lookahead_env")"
+        if ! jq -enr --arg selected "$lookahead_items" --argjson boundary "$cycle_start" '
+          $selected | split(",")
+          | map(tonumber? | select(. > 0 and . <= $boundary))
+          | length > 0
+        ' >/dev/null; then
+          lookahead_count=0
+        fi
+      fi
+      if [ "$lookahead_count" -gt 0 ]; then
+        local cycle_cursor_path
+        cycle_cursor_path="$(mktemp "${cursor_path}.cycle.XXXXXX")"
+        jq --argjson start "$cycle_start" \
+          --argjson wrapped "$cycle_wrapped" \
+          '. + {cycle_start_after_number: $start, cycle_wrapped: $wrapped}' \
+          "$cursor_path" > "$cycle_cursor_path"
+        mv "$cycle_cursor_path" "$cursor_path"
+        item_numbers="__cursor__"
+        continue_apply=true
+        echo "Queued the next bounded comment-sync window outside scheduled maintenance coverage."
+        return 0
+      fi
+    fi
+    echo "Comment synchronization yielded its bounded cursor window to scheduled maintenance."
+    return 0
+  fi
+
+  if [ "${#unfinished_items[@]}" -gt 0 ]; then
+    local unfinished
+    unfinished="$(IFS=,; printf '%s' "${unfinished_items[*]}")"
+    comment_sync_pending_items="${unfinished}${comment_sync_pending_items:+,$comment_sync_pending_items}"
+  fi
+  if [ -n "$comment_sync_pending_items" ] && [ "$completed_count" -gt 0 ]; then
+    item_numbers="$comment_sync_pending_items"
+    continue_apply=true
+    echo "Queued the unfinished durable comment-sync checkpoint for continuation."
+  elif [ -n "$comment_sync_pending_items" ]; then
+    echo "Comment sync made no progress; stopping instead of occupying the apply lane with an endless retry."
+  elif jq -e 'any(.[]; .action == "skipped_runtime_budget")' "$report_path" >/dev/null; then
+    echo "Comment sync reached its runtime budget after its selected records completed."
+  fi
+}
+
 validate_coverage_proof_tree() {
   local proof_dir="$1"
   local max_files="${2:-2}"
@@ -57,8 +417,26 @@ validate_coverage_proof_tree() {
     return 1
   fi
   local proof_files=()
+  local manifest_path="$proof_dir/manifest.json"
+  if [ ! -f "$manifest_path" ]; then
+    echo "Coverage proof artifact is missing manifest.json" >&2
+    return 1
+  fi
+  if ! jq -e '
+    type == "object" and
+    .schemaVersion == 1 and
+    (.targetRepo | type == "string" and test("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")) and
+    (.selectedItems | type == "array" and all(.[]; type == "number" and . >= 1 and floor == .)) and
+    (.proofCount | type == "number" and . >= 0 and floor == .)
+  ' "$manifest_path" >/dev/null; then
+    echo "Coverage proof artifact manifest is invalid" >&2
+    return 1
+  fi
   local proof_file
   while IFS= read -r -d '' proof_file; do
+    if [ "$proof_file" = "$manifest_path" ]; then
+      continue
+    fi
     proof_files+=("$proof_file")
   done < <(find "$proof_dir" -mindepth 1 -maxdepth 1 -type f -print0)
   if [ "${#proof_files[@]}" -gt "$max_files" ]; then
@@ -80,10 +458,33 @@ validate_coverage_proof_tree() {
     fi
     total_bytes=$((total_bytes + proof_bytes))
   done
+  if [ "$(jq -r '.proofCount' "$manifest_path")" -ne "${#proof_files[@]}" ]; then
+    echo "Coverage proof artifact manifest count does not match proof files" >&2
+    return 1
+  fi
   if [ "$total_bytes" -gt "$max_total_bytes" ]; then
     echo "Coverage proof artifacts exceed the $max_total_bytes-byte total limit." >&2
     return 1
   fi
+}
+
+write_coverage_proof_manifest() {
+  local proof_dir="$1"
+  local target_repo="$2"
+  local selected_items_csv="${3:-}"
+  mkdir -p "$proof_dir"
+  local proof_count
+  proof_count="$(find "$proof_dir" -mindepth 1 -maxdepth 1 -type f -name '*.proof.json' | wc -l | tr -d ' ')"
+  jq -n \
+    --arg target_repo "$target_repo" \
+    --arg selected_items "$selected_items_csv" \
+    --argjson proof_count "$proof_count" \
+    '{
+      schemaVersion: 1,
+      targetRepo: $target_repo,
+      selectedItems: ($selected_items | split(",") | map(select(length > 0) | tonumber)),
+      proofCount: $proof_count
+    }' > "$proof_dir/manifest.json"
 }
 progress_every=10
 
@@ -107,6 +508,7 @@ publish_changes() {
   target_slug="${target_slug//\//-}"
   local record_paths=()
   local other_paths=()
+  local publishes_comment_sync_cursor=false
   local path
   for path in "$@"; do
     if [ "$path" = "records" ]; then
@@ -115,22 +517,47 @@ publish_changes() {
       record_paths+=("$path")
     else
       other_paths+=("$path")
+      if [ "$path" = "results/comment-sync-cursors" ] ||
+        [[ "$path" = results/comment-sync-cursors/* ]]; then
+        publishes_comment_sync_cursor=true
+      fi
     fi
   done
   if [ "${#record_paths[@]}" -gt 0 ]; then
-    publish_changes_with_strategy reconcile-records "$message" "${record_paths[@]}" || return 1
+    publish_changes_with_strategy normal "$message" "${record_paths[@]}" || return 1
   fi
   if [ "${#other_paths[@]}" -gt 0 ]; then
-    publish_changes_with_strategy apply-records "$message" "${other_paths[@]}" || return 1
+    if ! publish_changes_with_strategy theirs "$message" "${other_paths[@]}"; then
+      echo "::warning title=Operational state publish failed::Canonical work remains valid; continuing after best-effort Git bookkeeping failed: $message" >&2
+      if [ "$publishes_comment_sync_cursor" = "true" ] &&
+        [ "${sync_open_pr_batch:-false}" = "true" ] &&
+        [ "${continue_apply:-false}" = "true" ]; then
+        continue_apply=false
+        echo "Stopping comment-sync continuation because its cursor was not published."
+      fi
+    fi
   fi
 }
 
 publish_status() {
   local message="$1"
-  if ! publish_changes "$message" results/sweep-status; then
+  local target_slug
+  local status_path
+  target_slug="$(printf '%s' "$TARGET_REPO" | tr '[:upper:]' '[:lower:]')"
+  target_slug="${target_slug//\//-}"
+  status_path="results/sweep-status/${target_slug}.json"
+  if ! publish_changes "$message" "$status_path"; then
     echo "Best-effort status update failed: $message"
-    git restore results/sweep-status || true
+    if git ls-files --error-unmatch -- "$status_path" >/dev/null 2>&1; then
+      git restore -- "$status_path"
+    fi
   fi
+}
+
+begin_canonical_record_mutation() {
+  mkdir -p .artifacts
+  CLAWSWEEPER_CANONICAL_RECORD_BASELINE_DIR="$(mktemp -d .artifacts/canonical-record-baseline.XXXXXX)"
+  export CLAWSWEEPER_CANONICAL_RECORD_BASELINE_DIR
 }
 
 publish_reconciled_records() {
@@ -140,6 +567,7 @@ publish_reconciled_records() {
   target_slug="$(printf '%s' "$TARGET_REPO" | tr '[:upper:]' '[:lower:]')"
   target_slug="${target_slug//\//-}"
   local publish_paths=()
+  local tuple_count=0
   local record_file
   local number
 
@@ -162,23 +590,69 @@ publish_reconciled_records() {
       "records/${target_slug}/plans/${record_file}"
       "records/${target_slug}/decision-packets/${number}.json"
     )
+    tuple_count=$((tuple_count + 1))
+    if [ "$tuple_count" -ge 50 ]; then
+      CLAWSWEEPER_CANONICAL_PUBLICATION_KIND=reconcile \
+        CLAWSWEEPER_RECONCILE_DEFERRED_PATH=.artifacts/apply-reconcile-deferred.jsonl \
+        publish_changes_with_strategy normal "$message" "${publish_paths[@]}" || return 1
+      publish_paths=()
+      tuple_count=0
+    fi
   done < <(jq -r '.changedRecordFiles[]' <<<"$reconcile_json")
 
-  if [ "${#publish_paths[@]}" -eq 0 ]; then
+  if [ "${#publish_paths[@]}" -eq 0 ] && [ "$tuple_count" -eq 0 ]; then
+    if [ "$(jq '.changedRecordFiles | length' <<<"$reconcile_json")" -gt 0 ]; then
+      return 0
+    fi
     echo "Reconcile changed no durable record tuples."
     return 0
   fi
   # Reconciliation can move records in either direction. Preserve the newer
   # remote tuple when another publisher changes the same item, while applying
   # non-conflicting tuples independently.
-  publish_changes_with_strategy reconcile-records "$message" "${publish_paths[@]}"
+  CLAWSWEEPER_CANONICAL_PUBLICATION_KIND=reconcile \
+    CLAWSWEEPER_RECONCILE_DEFERRED_PATH=.artifacts/apply-reconcile-deferred.jsonl \
+    publish_changes_with_strategy normal "$message" "${publish_paths[@]}" || return 1
+}
+
+prepare_apply_reconciliation_args() {
+  reconcile_args=(--target-repo "$TARGET_REPO" --skip-closed-at)
+  if [ -z "${item_numbers:-}" ]; then
+    return 0
+  fi
+  reconcile_args+=(--item-numbers "$item_numbers")
+  if [ "${sync_comments_only:-false}" = "true" ]; then
+    reconcile_args+=(--only-item-numbers)
+  fi
 }
 
 persist_reconciliation() {
   local reconcile_json
-  reconcile_json="$(pnpm run --silent reconcile -- "$@")"
+  local canonical_baseline_dir
+  mkdir -p .artifacts
+  canonical_baseline_dir="$(mktemp -d .artifacts/apply-reconcile-baseline.XXXXXX)"
+  if ! reconcile_json="$(pnpm run --silent reconcile -- "$@" --canonical-record-baseline-dir "$canonical_baseline_dir")"; then
+    rm -rf -- "$canonical_baseline_dir"
+    return 1
+  fi
   echo "$reconcile_json"
-  publish_reconciled_records "chore: persist sweep reconciliation" "$reconcile_json"
+  if ! CLAWSWEEPER_CANONICAL_RECORD_BASELINE_DIR="$canonical_baseline_dir" \
+    publish_reconciled_records "chore: persist sweep reconciliation" "$reconcile_json"; then
+    rm -rf -- "$canonical_baseline_dir"
+    return 1
+  fi
+  rm -rf -- "$canonical_baseline_dir"
+  load_reconciliation_deferred_items
+}
+
+load_reconciliation_deferred_items() {
+  deferred_item_numbers=""
+  if [ -s .artifacts/apply-reconcile-deferred.jsonl ]; then
+    deferred_item_numbers="$(jq -rs 'map(.itemNumber) | unique | join(",")' .artifacts/apply-reconcile-deferred.jsonl)"
+    echo "Deferring canonical conflict items to re-review: $deferred_item_numbers"
+  fi
+  CLAWSWEEPER_RECONCILIATION_DEFERRED_ITEM_NUMBERS="$deferred_item_numbers"
+  export CLAWSWEEPER_RECONCILIATION_DEFERRED_ITEM_NUMBERS
 }
 
 write_apply_health() {
@@ -220,6 +694,14 @@ write_apply_health() {
   pnpm run --silent workflow -- summarize-apply-report "${health_args[@]}" > "$output_path"
 }
 
+write_comment_sync_health() {
+  write_apply_health "$1" "$2" "comment_sync" \
+    "$comment_sync_health_processed_limit" \
+    "$comment_sync_health_cursor_path" \
+    "$comment_sync_health_cursor_required" "" "" \
+    "$comment_sync_cursor_advance_count"
+}
+
 apply_checkpoint_examined_count() {
   if [ "$auto_selected_apply_batch" = "true" ] && [ -n "$cursor_advance_count" ]; then
     printf '%s\n' "$cursor_advance_count"
@@ -231,7 +713,7 @@ apply_checkpoint_examined_count() {
 select_automatic_apply_runtime() {
   max_runtime_arg=()
   if [ "$auto_selected_apply_batch" = "true" ]; then
-    max_runtime_arg=(--max-runtime-ms 600000)
+    max_runtime_arg=(--max-runtime-ms 1200000)
   fi
 }
 
@@ -328,6 +810,7 @@ publish_automatic_apply_idle() {
     echo "APPLY_PROGRESS_EVERY=$progress_every"
     echo "APPLY_CHECKPOINT_SIZE=$checkpoint_size"
     echo "APPLY_ITEM_NUMBERS="
+    echo "APPLY_AUTO_SELECTED_BATCH=$auto_selected_apply_batch"
     echo "APPLY_SYNC_COMMENTS_ONLY=false"
     echo "APPLY_COMMENT_SYNC_MIN_AGE_DAYS=$comment_sync_min_age_days"
     echo "APPLY_NOOP=true"

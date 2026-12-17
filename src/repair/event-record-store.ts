@@ -32,6 +32,13 @@ export type EventRecordPaths = {
   snapshotDecisionPacket: string;
 };
 
+export type EventRecordDirectories = {
+  items: string;
+  closed: string;
+  plans: string;
+  decisionPackets: string;
+};
+
 export type EventSnapshotApplyResult =
   | "closed"
   | "open"
@@ -72,17 +79,33 @@ export function eventRecordPaths(store: EventRecordStore): EventRecordPaths {
   };
 }
 
+export function eventRecordDirectories(
+  paths: EventRecordPaths,
+  root: string,
+): EventRecordDirectories {
+  return {
+    items: path.resolve(root, path.dirname(paths.itemRecord)),
+    closed: path.resolve(root, path.dirname(paths.closedRecord)),
+    plans: path.resolve(root, path.dirname(paths.planRecord)),
+    decisionPackets: path.resolve(root, path.dirname(paths.decisionPacket)),
+  };
+}
+
 export function resetEventSnapshot(store: EventRecordStore): void {
   fs.rmSync(store.snapshotDir, { recursive: true, force: true });
   fs.mkdirSync(store.snapshotDir, { recursive: true });
 }
 
-export function captureEventBaseSnapshot(store: EventRecordStore): EventRecordPaths {
+export function captureEventBaseSnapshot(
+  store: EventRecordStore,
+  options: { sourceRoot?: string } = {},
+): EventRecordPaths {
   const paths = eventRecordPaths(store);
-  copyIfExists(paths.itemRecord, paths.snapshotBaseItem);
-  copyIfExists(paths.closedRecord, paths.snapshotBaseClosed);
-  copyIfExists(paths.planRecord, paths.snapshotBasePlan);
-  copyIfExists(paths.decisionPacket, paths.snapshotBaseDecisionPacket);
+  const sourceRoot = options.sourceRoot ?? ".";
+  copyIfExists(path.resolve(sourceRoot, paths.itemRecord), paths.snapshotBaseItem);
+  copyIfExists(path.resolve(sourceRoot, paths.closedRecord), paths.snapshotBaseClosed);
+  copyIfExists(path.resolve(sourceRoot, paths.planRecord), paths.snapshotBasePlan);
+  copyIfExists(path.resolve(sourceRoot, paths.decisionPacket), paths.snapshotBaseDecisionPacket);
   return paths;
 }
 

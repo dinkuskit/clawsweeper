@@ -1,12 +1,20 @@
+import { renderReviewCommentFromReport } from "../dist/clawsweeper-report-comment-presentation.js";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
+import { writeFakeScanner } from "./agent-input-scan-helpers.ts";
+import { mockCommandBinEnv } from "./mock-command-bin-env.ts";
 
-import { renderReviewCommentFromReport } from "../dist/clawsweeper.js";
+import { reviewPromptForTest } from "../dist/clawsweeper.js";
+import { frontMatterValue, reportWithoutReviewRecord } from "../dist/report-front-matter.js";
+import { reviewRecordFrontMatterLine } from "../dist/review-record.js";
 import { createReviewedPrActivityCursor } from "../dist/review-activity-cursor.js";
+import { reviewDecisionParser } from "../dist/clawsweeper-decision-parser.js";
+
+export { mockCommandBinEnv };
 
 export const tmpPrefix = join(tmpdir(), "clawsweeper-test-");
 export const emptyReviewedPrActivityCursor =
@@ -35,6 +43,11 @@ export function item(overrides = {}) {
   };
 }
 
+/** Assembled static review prompt for one item kind and target repository. */
+export function reviewPrompt(kind: "issue" | "pull_request", repo = "openclaw/openclaw"): string {
+  return reviewPromptForTest(item({ kind, repo }), { issue: {}, comments: [], timeline: [] }, git);
+}
+
 export function closeDecision(overrides = {}) {
   return {
     decision: "close",
@@ -42,8 +55,12 @@ export function closeDecision(overrides = {}) {
     confidence: "high",
     summary: "Current main already implements this.",
     changeSummary: "Requests confirmation that the feature works on current main.",
+    changeExample: { scenario: "", before: "", after: "" },
+    systemContext: "",
+    architectureDiagram: "",
     evidence: [
       {
+        repo: "openclaw/openclaw",
         label: "implementation",
         detail: "The feature is present in source.",
         file: "src/example.ts",
@@ -52,6 +69,7 @@ export function closeDecision(overrides = {}) {
         sha: "abcdef1234567890",
       },
       {
+        repo: "openclaw/openclaw",
         label: "git history provenance",
         detail: "git blame traces the implemented line to abcdef1234567890.",
         file: "src/example.ts",
@@ -60,6 +78,7 @@ export function closeDecision(overrides = {}) {
         sha: "abcdef1234567890",
       },
       {
+        repo: "openclaw/openclaw",
         label: "release provenance",
         detail: "The fix is on current main and no containing release tag was found.",
         file: null,
@@ -88,14 +107,39 @@ export function closeDecision(overrides = {}) {
     ],
     risks: [],
     bestSolution: "Keep the implementation as-is.",
-    maintainerDecision: {
-      required: false,
-      kind: "none",
-      question: "",
-      rationale: "",
-      options: [],
-      likelyOwner: { person: "", reason: "", confidence: "low" },
-    },
+    maintainerDecision: [
+      "unconfirmed_product_direction",
+      "unsponsored_feature_request",
+      "clawhub",
+      "not_actionable_in_repo",
+    ].includes(String((overrides as { closeReason?: unknown }).closeReason))
+      ? {
+          required: true,
+          kind: "product_direction",
+          question: "Should a maintainer close this scope?",
+          rationale: "Scope rejection needs a maintainer decision.",
+          options: [
+            { title: "Keep open", body: "Preserve this scope.", recommended: true },
+            {
+              title: "Close manually",
+              body: "A maintainer may reject this scope.",
+              recommended: false,
+            },
+          ],
+          likelyOwner: {
+            person: "@maintainer",
+            reason: "Repository product owner.",
+            confidence: "high",
+          },
+        }
+      : {
+          required: false,
+          kind: "none",
+          question: "",
+          rationale: "",
+          options: [],
+          likelyOwner: { person: "", reason: "", confidence: "low" },
+        },
     triagePriority: "P2",
     impactLabels: [],
     maturityLabels: [],
@@ -118,9 +162,6 @@ export function closeDecision(overrides = {}) {
       "Yes. Current main can be checked by inspecting src/example.ts and git blame evidence.",
     solutionAssessment:
       "Yes. Keeping the implementation as-is is the narrowest maintainable outcome.",
-    visionFit: "not_applicable",
-    visionFitReason: "Vision-fit assessment is not needed for this implemented close decision.",
-    visionFitEvidence: [],
     implementationComplexity: "not_applicable",
     autoImplementationCandidate: "none",
     rootCauseCluster: {
@@ -136,6 +177,19 @@ export function closeDecision(overrides = {}) {
       applied: true,
       status: "found_applied",
       summary: "Found AGENTS.md and applied relevant repository review guidance.",
+    },
+    productReview: {
+      kind: "not_applicable",
+      userProblem: "",
+      fixScope: "not_applicable",
+      worthIt: "not_applicable",
+      reason: "Product review does not apply to this issue cleanup decision.",
+    },
+    provenance: [],
+    testingReview: {
+      proofPath: "not_applicable",
+      lowValueTests: [],
+      missingE2e: "",
     },
     reviewFindings: [],
     securityReview: {
@@ -156,16 +210,6 @@ export function closeDecision(overrides = {}) {
       summary: "PR readiness rating is not applicable to this issue cleanup decision.",
       nextSteps: [],
     },
-    telegramVisibleProof: {
-      status: "not_needed",
-      summary: "This non-PR issue triage does not need Telegram visible proof.",
-    },
-    mantisRecommendation: {
-      status: "not_recommended",
-      scenario: "none",
-      reason: "Mantis proof is not useful for this issue triage.",
-      maintainerComment: "",
-    },
     featureShowcase: {
       status: "none",
       reason: "This item is not an unusually compelling feature idea.",
@@ -175,6 +219,8 @@ export function closeDecision(overrides = {}) {
     fixedRelease: null,
     fixedSha: "abcdef1234567890",
     fixedAt: "2026-04-28T12:00:00Z",
+    regressionAssessment: null,
+    regressionProvenance: null,
     closeComment: "Closing this as implemented after Codex review.\n\n- Evidence.",
     workCandidate: "none",
     workConfidence: "low",
@@ -220,7 +266,7 @@ export function changelogReviewDecision(overrides = {}) {
 }
 
 export function reportFrontMatter(overrides = {}) {
-  const values = {
+  const values: Record<string, unknown> = {
     repository: "openclaw/openclaw",
     type: "issue",
     decision: "keep_open",
@@ -229,15 +275,38 @@ export function reportFrontMatter(overrides = {}) {
     action_taken: "kept_open",
     ...overrides,
   };
+  if (
+    values.local_checkout_access === "verified" &&
+    !Object.hasOwn(values, "local_checkout_access_source")
+  ) {
+    Object.assign(values, { local_checkout_access_source: "runner_preflight_v1" });
+  }
   if (values.type === "pull_request" && !Object.hasOwn(values, "review_activity_cursor")) {
     Object.assign(values, { review_activity_cursor: emptyReviewedPrActivityCursor });
   }
+  if (values.type === "pull_request" && !Object.hasOwn(values, "reviewed_at")) {
+    Object.assign(values, { reviewed_at: "2026-05-01T00:00:00Z" });
+  }
+  // Current reports always carry a typed next step. Pass `next_step: undefined` for a legacy report.
+  if (values.type === "pull_request" && !Object.hasOwn(values, "next_step")) {
+    Object.assign(values, { next_step: JSON.stringify({ kind: "none", text: "" }) });
+  }
   return `---
 ${Object.entries(values)
+  .filter(([, value]) => value !== undefined)
   .map(([key, value]) => `${key}: ${value}`)
   .join("\n")}
 ---
 `;
+}
+
+export function reviewReportFrontMatter(overrides: Record<string, unknown> = {}): string {
+  return reportFrontMatter({
+    ...(overrides.type === "pull_request"
+      ? { review_lease_owner: "fixture", review_lease_comment_id: "1059" }
+      : {}),
+    ...overrides,
+  });
 }
 
 export function realBehaviorProofReportSection(overrides = {}) {
@@ -295,12 +364,163 @@ ${values.nextSteps}
 `;
 }
 
+/** A pull request report with a recorded proof assessment. */
+export function pullRequestProofReport(options: {
+  author: string;
+  association: string;
+  status?: "missing" | "mock_only" | "insufficient" | "sufficient";
+  securityAttention?: boolean;
+  authorityChainProofRequired?: boolean;
+  labels?: string[];
+  frontMatter?: Record<string, unknown>;
+  sections?: string;
+  decision?: Record<string, unknown>;
+}): string {
+  const status = options.status ?? "missing";
+  const sufficient = status === "sufficient";
+  const proofTier = sufficient ? "A" : status === "missing" ? "F" : "D";
+  const report = `${reviewReportFrontMatter({
+    type: "pull_request",
+    number: "119610",
+    decision: "keep_open",
+    close_reason: "none",
+    review_status: "complete",
+    confidence: "high",
+    author: options.author,
+    author_association: options.association,
+    labels: JSON.stringify(options.labels ?? ["clawsweeper:automerge"]),
+    work_candidate: "none",
+    pull_head_sha: "abc123def456abc123def456abc123def456abcd",
+    ...options.frontMatter,
+  })}
+
+## Summary
+
+Keep this focused pull request open for maintainer review.
+
+## What This Changes
+
+Keeps pull request evidence checks aligned with their actual scope.
+
+## Best Possible Solution
+
+Continue normal maintainer review.
+
+${realBehaviorProofReportSection({
+  status,
+  evidenceKind: sufficient ? "terminal" : "none",
+  needsContributorAction: !sufficient,
+  summary: options.authorityChainProofRequired
+    ? sufficient
+      ? "Authority-chain proof required: a terminal trace shows the nearest forbidden principal rejected before provider I/O."
+      : "Authority-chain proof required: the nearest forbidden principal was not exercised before provider I/O."
+    : sufficient
+      ? "The maintainer supplied terminal output from the changed production path."
+      : "The reviewer did not find contributor-supplied live proof.",
+})}
+
+${prRatingReportSection({
+  overallTier: proofTier,
+  proofTier,
+  patchTier: "A",
+  summary: "The model capped readiness based on its recorded proof assessment.",
+  nextSteps: sufficient ? "- none" : "- Add real behavior proof.",
+})}
+
+${
+  options.securityAttention
+    ? `## Security Review
+
+Status: needs_attention
+
+Summary: The changed authorization boundary requires maintainer review.
+
+`
+    : ""
+}${options.sections ?? ""}## Review Findings
+
+Overall correctness: patch is correct
+
+Overall confidence: 0.9
+
+Full review comments:
+
+- none
+`;
+  return withReviewRecord(report, {
+    decision: "keep_open",
+    closeReason: "none",
+    summary: "Keep this focused pull request open for maintainer review.",
+    changeSummary: "Keeps pull request evidence checks aligned with their actual scope.",
+    bestSolution: "Continue normal maintainer review.",
+    realBehaviorProof: {
+      status,
+      evidenceKind: sufficient ? "terminal" : "none",
+      needsContributorAction: !sufficient,
+      summary: options.authorityChainProofRequired
+        ? sufficient
+          ? "Authority-chain proof required: a terminal trace shows the nearest forbidden principal rejected before provider I/O."
+          : "Authority-chain proof required: the nearest forbidden principal was not exercised before provider I/O."
+        : sufficient
+          ? "The maintainer supplied terminal output from the changed production path."
+          : "The reviewer did not find contributor-supplied live proof.",
+    },
+    prRating: {
+      overallTier: proofTier,
+      proofTier,
+      patchTier: "A",
+      summary: "The model capped readiness based on its recorded proof assessment.",
+      nextSteps: sufficient ? [] : ["Add real behavior proof."],
+    },
+    securityReview: {
+      status: options.securityAttention ? "needs_attention" : "not_applicable",
+      summary: options.securityAttention
+        ? "The changed authorization boundary requires maintainer review."
+        : "",
+      concerns: [],
+    },
+    overallCorrectness: "patch is correct",
+    overallConfidenceScore: 0.9,
+    ...options.decision,
+  });
+}
+
 export function detailsBody(markdown, summary) {
   const marker = `<summary>${summary}</summary>`;
-  const markerIndex = markdown.indexOf(marker);
+  let markerIndex = markdown.indexOf(marker);
+  let matchedMarker = marker;
+  if (markerIndex === -1 && summary === "Agent review details") {
+    matchedMarker = "<summary><strong>Agent review details</strong></summary>";
+    markerIndex = markdown.indexOf(matchedMarker);
+  }
+  if (
+    markerIndex === -1 &&
+    ["Review details", "Label changes", "Evidence reviewed"].includes(summary)
+  ) {
+    matchedMarker = "<summary><strong>Agent review details</strong></summary>";
+    markerIndex = markdown.indexOf(matchedMarker);
+  }
   assert.notEqual(markerIndex, -1, `missing details summary ${summary}`);
-  const bodyStart = markerIndex + marker.length;
-  const bodyEnd = markdown.indexOf("</details>", bodyStart);
+  const bodyStart = markerIndex + matchedMarker.length;
+  let depth = 1;
+  let cursor = bodyStart;
+  let bodyEnd = -1;
+  while (depth > 0) {
+    const nextOpen = markdown.indexOf("<details>", cursor);
+    const nextClose = markdown.indexOf("</details>", cursor);
+    if (nextClose === -1) break;
+    if (nextOpen !== -1 && nextOpen < nextClose) {
+      depth += 1;
+      cursor = nextOpen + "<details>".length;
+      continue;
+    }
+    depth -= 1;
+    if (depth === 0) {
+      bodyEnd = nextClose;
+      break;
+    }
+    cursor = nextClose + "</details>".length;
+  }
   assert.notEqual(bodyEnd, -1, `missing details close for ${summary}`);
   return markdown.slice(bodyStart, bodyEnd);
 }
@@ -323,8 +543,8 @@ export function auditRecord(number, overrides = {}) {
   };
 }
 
-export function workPlanCandidateReport(overrides = {}) {
-  const frontmatter = {
+export function workPlanCandidateReport(overrides = {}, decisionOverrides = {}) {
+  const frontmatter: Record<string, unknown> = {
     number: 321,
     repository: "openclaw/clawsweeper",
     type: "issue",
@@ -332,6 +552,7 @@ export function workPlanCandidateReport(overrides = {}) {
     reviewed_at: new Date().toISOString(),
     review_status: "complete",
     local_checkout_access: "verified",
+    local_checkout_access_source: "runner_preflight_v1",
     decision: "keep_open",
     action_taken: "kept_open",
     work_candidate: "queue_fix_pr",
@@ -349,7 +570,7 @@ export function workPlanCandidateReport(overrides = {}) {
   ) {
     Object.assign(frontmatter, { review_activity_cursor: emptyReviewedPrActivityCursor });
   }
-  return `---
+  const report = `---
 ${Object.entries(frontmatter)
   .map(([key, value]) => `${key}: ${value}`)
   .join("\n")}
@@ -365,6 +586,47 @@ The dashboard has queue_fix_pr candidates but no generated coding plan.
 
 Render generated plan markdown from existing report fields.
 `;
+  return withReviewRecord(report, {
+    decision: frontmatter.decision,
+    closeReason: frontmatter.close_reason ?? "none",
+    confidence: frontmatter.confidence ?? "high",
+    triagePriority: frontmatter.triage_priority ?? "none",
+    summary: "The dashboard has queue_fix_pr candidates but no generated coding plan.",
+    workCandidate: frontmatter.work_candidate,
+    workConfidence: frontmatter.work_confidence,
+    workPriority: frontmatter.work_priority,
+    workPrompt: "Render generated plan markdown from existing report fields.",
+    workLikelyFiles: JSON.parse(String(frontmatter.work_likely_files)),
+    workValidation: JSON.parse(String(frontmatter.work_validation)),
+    workClusterRefs: JSON.parse(String(frontmatter.work_cluster_refs)),
+    fixedSha: frontmatter.fixed_sha ?? null,
+    fixedRelease: frontmatter.fixed_release ?? null,
+    fixedAt: frontmatter.fixed_at ?? null,
+    ...(frontmatter.next_step
+      ? { nextStep: JSON.parse(String(frontmatter.next_step)) }
+      : { nextStep: { kind: "none", text: "" } }),
+    ...(frontmatter.root_cause_cluster
+      ? { rootCauseCluster: JSON.parse(String(frontmatter.root_cause_cluster)) }
+      : {}),
+    ...(frontmatter.merge_risk_options
+      ? { mergeRiskOptions: JSON.parse(String(frontmatter.merge_risk_options)) }
+      : {}),
+    ...(frontmatter.fixed_pr_url
+      ? {
+          fixedPullRequest: {
+            repo: String(frontmatter.repository),
+            number: Number(frontmatter.fixed_pr_number),
+            url: String(frontmatter.fixed_pr_url),
+            title: "",
+            mergedAt: String(frontmatter.fixed_pr_merged_at),
+            sha: null,
+            confidence: frontmatter.fixed_pr_confidence,
+            source: frontmatter.fixed_pr_source,
+          },
+        }
+      : {}),
+    ...decisionOverrides,
+  });
 }
 
 export function implementedCloseReport(overrides = {}) {
@@ -382,35 +644,67 @@ export function implementedCloseReport(overrides = {}) {
     reproduction_confidence: "high",
     fixed_sha: "1234567890abcdef1234567890abcdef12345678",
     fixed_at: "2026-05-01T02:00:00Z",
+    required_docs_sources: "{}",
     ...overrides,
   })}\n\n## Evidence\n\n- **main fix:** git show confirms current main has the replacement implementation and it is not in the latest release yet\n  - file: [src/clawsweeper.ts](https://github.com/openclaw/clawsweeper/blob/1234567890abcdef1234567890abcdef12345678/src/clawsweeper.ts)\n  - sha: [1234567890ab](https://github.com/openclaw/clawsweeper/commit/1234567890abcdef1234567890abcdef12345678)\n\n## Close Comment\n\nClosing this because the requested behavior is already on main.\n`;
 }
 
-export function stalePullRequestReport(overrides = {}) {
-  return `${workPlanCandidateReport({
-    repository: "openclaw/openclaw",
-    number: 330,
-    type: "pull_request",
-    title: "Stale F PR",
-    url: "https://github.com/openclaw/openclaw/pull/330",
-    author: "reporter",
-    author_association: "CONTRIBUTOR",
-    decision: "keep_open",
-    close_reason: "none",
-    confidence: "high",
-    action_taken: "kept_open",
-    work_candidate: "manual_review",
-    work_status: "manual_review",
-    item_snapshot_hash: "reviewed-snapshot",
-    item_created_at: "2026-02-01T00:00:00Z",
-    item_updated_at: "2026-05-01T00:00:00Z",
-    reviewed_at: "2026-05-01T00:00:00Z",
-    labels: JSON.stringify(["status: 📣 needs proof"]),
-    pr_rating_overall: "F",
-    pr_rating_proof: "F",
-    pr_rating_patch: "F",
+export function verifiedImplementationPullRequestReport(overrides = {}) {
+  const repository = String(
+    (overrides as { repository?: unknown }).repository ?? "openclaw/clawsweeper",
+  );
+  return implementedCloseReport({
+    fixed_pr_url: `https://github.com/${repository}/pull/900`,
+    fixed_pr_number: "900",
+    fixed_pr_merged_at: "2026-05-01T02:00:00Z",
+    fixed_pr_confidence: "high",
+    fixed_pr_source: "GitHub linked-issue current closing PR",
     ...overrides,
-  })}\n\n## Real Behavior Proof\n\nStatus: missing\nEvidence kind: none\nNeeds contributor action: true\nSummary: No live proof was supplied.\n\n## PR Rating\n\nOverall tier: F\nProof tier: F\nPatch tier: F\nSummary: The PR is not merge-ready.\nNext rank-up steps:\n- Rebase and provide proof.\n`;
+  });
+}
+
+export function stalePullRequestReport(overrides = {}) {
+  return `${workPlanCandidateReport(
+    {
+      repository: "openclaw/openclaw",
+      number: 330,
+      type: "pull_request",
+      title: "Stale F PR",
+      url: "https://github.com/openclaw/openclaw/pull/330",
+      author: "reporter",
+      author_association: "CONTRIBUTOR",
+      decision: "keep_open",
+      close_reason: "none",
+      confidence: "high",
+      action_taken: "kept_open",
+      work_candidate: "manual_review",
+      work_status: "manual_review",
+      item_snapshot_hash: "reviewed-snapshot",
+      item_created_at: "2026-02-01T00:00:00Z",
+      item_updated_at: "2026-05-01T00:00:00Z",
+      reviewed_at: "2026-05-01T00:00:00Z",
+      labels: JSON.stringify(["status: 📣 needs proof"]),
+      pr_rating_overall: "F",
+      pr_rating_proof: "F",
+      pr_rating_patch: "F",
+      ...overrides,
+    },
+    {
+      realBehaviorProof: {
+        status: "missing",
+        evidenceKind: "none",
+        needsContributorAction: true,
+        summary: "No live proof was supplied.",
+      },
+      prRating: {
+        overallTier: "F",
+        proofTier: "F",
+        patchTier: "F",
+        summary: "The PR is not merge-ready.",
+        nextSteps: ["Rebase and provide proof."],
+      },
+    },
+  )}\n\n## Real Behavior Proof\n\nStatus: missing\nEvidence kind: none\nNeeds contributor action: true\nSummary: No live proof was supplied.\n\n## PR Rating\n\nOverall tier: F\nProof tier: F\nPatch tier: F\nSummary: The PR is not merge-ready.\nNext rank-up steps:\n- Rebase and provide proof.\n`;
 }
 
 export function stripProofAndRatingFrontMatter(report: string): string {
@@ -418,6 +712,23 @@ export function stripProofAndRatingFrontMatter(report: string): string {
     /\n(?:real_behavior_proof_status|pr_rating_overall|pr_rating_proof|pr_rating_patch):[^\n]*/g,
     "",
   );
+}
+
+// Front matter value for a typed root-cause cluster that names one canonical PR.
+// A duplicate/superseded PR close needs this; prose PR links never count.
+export function canonicalPullRequestClusterForTest(
+  canonicalUrl: string,
+  currentItemRelationship: "duplicate" | "superseded" = "superseded",
+): string {
+  return JSON.stringify({
+    confidence: "high",
+    canonicalRef: canonicalUrl,
+    currentItemRelationship,
+    summary: "The canonical PR carries the same change.",
+    members: [
+      { ref: canonicalUrl, relationship: "canonical", reason: "Canonical PR for this work." },
+    ],
+  });
 }
 
 export function lowSignalCloseReport(overrides = {}) {
@@ -433,6 +744,7 @@ export function lowSignalCloseReport(overrides = {}) {
     item_snapshot_hash: "reviewed-snapshot",
     item_created_at: "2026-05-01T00:00:00Z",
     item_updated_at: "2026-05-01T00:00:00Z",
+    review_timeline_revision: sha256ForTest("[]"),
     author_association: "CONTRIBUTOR",
     ...overrides,
   })}\n\n## Evidence\n\n- **branch shape:** PR diff is mostly unrelated provider churn around a tiny possible useful tweak\n\n## Close Comment\n\nClosing this PR because the branch is not a useful landing base.\n`;
@@ -440,7 +752,12 @@ export function lowSignalCloseReport(overrides = {}) {
 
 export function promotionGhMock(options: {
   number: number;
+  kind?: "issue" | "pull_request";
   title?: string;
+  body?: string;
+  draft?: boolean;
+  trackCommentActivity?: boolean;
+  trackLabelActivity?: boolean;
   labels?: string[];
   itemCreatedAt?: string;
   itemUpdatedAt?: string;
@@ -449,15 +766,24 @@ export function promotionGhMock(options: {
   itemUpdatedAtAfterProof?: string;
   itemUpdatedAtAfterProofLogPath?: string;
   headSha?: string;
+  headRef?: string;
+  headRepository?: string;
   changedFiles?: number;
+  additions?: number;
+  deletions?: number;
+  pullAfterCommentWrite?: Record<string, unknown>;
+  pullAfterCommentRead?: Record<string, unknown>;
+  commandLogPath?: string;
   sourceFiles?: Array<string | { filename: string; status: string }>;
   issueCommentCount?: number;
   comment: string;
   commentWriteLogPath?: string;
   commentWriteError?: string;
+  commentWriteErrorAfterClose?: string;
   closeAppliedBodyLogPath?: string;
   closeCommandLogPath?: string;
   closeCommandDelayMs?: number;
+  closeCommandError?: string;
   comments?: unknown[];
   commentsAfterFirstRead?: unknown[];
   commentsAfterCommentWrite?: unknown[];
@@ -483,12 +809,17 @@ export function promotionGhMock(options: {
   assignees?: unknown[];
   requestedReviewers?: unknown[];
   requestedTeams?: unknown[];
+  lastEditedAt?: string | null;
+  editorType?: "User" | "Bot";
   linkedPulls?: Record<number, unknown>;
   linkedPullsAfterProof?: Record<number, unknown>;
   linkedPullsAfterCommentRead?: Record<number, unknown>;
   linkedPullHangAfterProof?: boolean;
   linkedIssues?: Record<number, unknown>;
   defaultBranch?: string;
+  mainSha?: string;
+  mainComparisonStatus?: string;
+  mainShaAfterProof?: string;
   postHeadPathChanges?: Record<string, string | null>;
   deletedMainPaths?: string[];
   pathLookupError?: string;
@@ -499,12 +830,13 @@ export function promotionGhMock(options: {
   const comments = options.comments ?? [
     {
       id: 9000 + options.number,
+      node_id: `IC_${9000 + options.number}`,
       html_url: `https://github.com/openclaw/openclaw/pull/${options.number}#issuecomment-${
         9000 + options.number
       }`,
       created_at: "2026-05-01T01:00:00Z",
       updated_at: "2026-05-01T01:00:00Z",
-      user: { login: "clawsweeper[bot]" },
+      user: { login: "clawsweeper[bot]", type: "Bot" },
       body: options.comment,
     },
   ];
@@ -516,6 +848,7 @@ export function promotionGhMock(options: {
 	const { appendFileSync, existsSync, readFileSync, writeFileSync } = require("fs");
 	const { join } = require("path");
 	const rawArgs = process.argv.slice(2);
+  if (${JSON.stringify(options.commandLogPath ?? "")}) appendFileSync(${JSON.stringify(options.commandLogPath ?? "")}, JSON.stringify(rawArgs) + "\\n");
 	const args = rawArgs[0] === "--repo" ? rawArgs.slice(2) : rawArgs;
 	const path = args[1] || "";
 	const slurp = args.includes("--slurp");
@@ -550,15 +883,18 @@ export function promotionGhMock(options: {
 	const closeCommandDelayMs = ${JSON.stringify(options.closeCommandDelayMs ?? 0)};
 	const number = ${options.number};
 	const commentStatePath = join(__dirname, "..", "comment-state-" + number + ".json");
+	const closedAtPath = join(__dirname, "..", "pr-closed-at-" + number);
+	const closedAt = existsSync(closedAtPath) ? readFileSync(closedAtPath, "utf8") : null;
 	const commentReadStatePath = join(__dirname, "..", "comment-read-" + number);
 	const reviewReadStatePath = join(__dirname, "..", "review-read-" + number);
 	const reviewThreadReadStatePath = join(__dirname, "..", "review-thread-read-" + number);
 	const mutationComment = (id, body) => ({
 	  id,
+	  node_id: "IC_" + id,
 	  html_url: "https://github.com/openclaw/openclaw/pull/" + number + "#issuecomment-" + id,
 	  created_at: "2026-05-01T01:00:00Z",
 	  updated_at: "2026-05-01T02:00:00Z",
-	  user: { login: "clawsweeper[bot]" },
+	  user: { login: "clawsweeper[bot]", type: "Bot" },
 	  body
 	});
 	const writeMutationComment = () => {
@@ -583,7 +919,11 @@ export function promotionGhMock(options: {
 	  return sourceComments.map((comment, index) => index === existingIndex ? { ...comment, ...written } : comment);
 	};
 		const title = ${JSON.stringify(title)};
-		const labels = ${JSON.stringify(options.labels ?? ["status: 📣 needs proof"])};
+		const labelStatePath = join(__dirname, "..", "label-state-" + number + ".json");
+		const labelState = ${Boolean(options.trackLabelActivity)} && existsSync(labelStatePath)
+      ? JSON.parse(readFileSync(labelStatePath, "utf8")) : null;
+		const labels = labelState?.labels ?? ${JSON.stringify(options.labels ?? ["status: 📣 needs proof"])};
+    if (labelState) timeline.push(...labelState.events);
 		const itemCreatedAt = ${JSON.stringify(itemCreatedAt)};
 		const itemUpdatedAt = ${JSON.stringify(itemUpdatedAt)};
 		const changedFiles = ${options.changedFiles ?? 2};
@@ -641,6 +981,25 @@ export function promotionGhMock(options: {
 	  }
 	  console.log(JSON.stringify({ total_count: openPrCount, incomplete_results: authorSearchIncomplete, items: [] }));
 	} else if (args[0] === "api" && args[1] === "graphql") {
+	  const query = args.find(arg => arg.startsWith("query=")) || "";
+	  if (query.includes("HEAD_REF_FORCE_PUSHED_EVENT")) {
+	    // Served from the same timeline fixture the REST timeline reads.
+	    const nodes = timeline
+	      .filter(event => event.event === "head_ref_force_pushed")
+	      .map(event => ({
+	        createdAt: event.createdAt ?? event.created_at,
+	        afterCommit: { oid: event.commitId ?? event.commit_id },
+	      }));
+	    console.log(JSON.stringify({ data: { repository: { pullRequest: { timelineItems: {
+	      nodes, pageInfo: { hasPreviousPage: false, startCursor: null }
+	    } } } } }));
+	    process.exit(0);
+	  }
+	  if (query.includes("nodes(ids:")) {
+	    const ids = JSON.parse(query.split("nodes(ids:")[1].split(")")[0]);
+	    console.log(JSON.stringify({ data: { nodes: ids.map(id => ({ id, lastEditedAt: null, userContentEdits: { totalCount: 0, nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } })) } }));
+	    process.exit(0);
+	  }
 	  const currentReviewThreads =
 	    reviewThreadsAfterFirstRead && existsSync(reviewThreadReadStatePath)
 	      ? reviewThreadsAfterFirstRead
@@ -650,6 +1009,9 @@ export function promotionGhMock(options: {
 	    data: {
 	      repository: {
 	        pullRequest: {
+	          id: "PR_" + number,
+	          lastEditedAt: ${JSON.stringify(options.lastEditedAt ?? null)},
+	          editor: { __typename: ${JSON.stringify(options.editorType ?? "User")} },
 	          reviewThreads: {
 	            nodes: currentReviewThreads,
 	            pageInfo: { hasNextPage: false, endCursor: null }
@@ -662,6 +1024,7 @@ export function promotionGhMock(options: {
 	  console.log("HTTP/2 200\\n\\n" + JSON.stringify(timeline));
 	} else if (args[0] === "api" && new RegExp("/issues/" + number + "/comments$").test(path) && args.includes("--method")) {
 	  if (commentWriteLogPath) appendFileSync(commentWriteLogPath, args.join(" ") + "\\n");
+	  if (${JSON.stringify(options.commentWriteErrorAfterClose ?? "")} && closeCommandLogPath && existsSync(closeCommandLogPath) && readFileSync(closeCommandLogPath, "utf8").includes("pr close")) { console.error(${JSON.stringify(options.commentWriteErrorAfterClose ?? "")}); process.exit(1); }
 	  if (commentWriteError) {
 	    console.error(commentWriteError);
 	    process.exit(1);
@@ -676,6 +1039,7 @@ export function promotionGhMock(options: {
 	  console.log("");
 	} else if (args[0] === "api" && new RegExp("/issues/comments/\\\\d+$").test(path) && args.includes("--method")) {
 	  if (commentWriteLogPath) appendFileSync(commentWriteLogPath, args.join(" ") + "\\n");
+	  if (${JSON.stringify(options.commentWriteErrorAfterClose ?? "")} && closeCommandLogPath && existsSync(closeCommandLogPath) && readFileSync(closeCommandLogPath, "utf8").includes("pr close")) { console.error(${JSON.stringify(options.commentWriteErrorAfterClose ?? "")}); process.exit(1); }
 	  if (commentWriteError) {
 	    console.error(commentWriteError);
 	    process.exit(1);
@@ -703,38 +1067,48 @@ export function promotionGhMock(options: {
     number,
     title,
     html_url: "https://github.com/openclaw/openclaw/pull/" + number,
-    body: "Stale PR body.",
+    body: ${JSON.stringify(options.body ?? "Stale PR body.")},
     created_at: itemCreatedAt,
-    updated_at: liveUpdatedAt,
-    closed_at: null,
-    state: "open",
+    updated_at: ${options.trackCommentActivity ? 'labelState?.events.at(-1)?.created_at ?? (existsSync(commentStatePath) ? JSON.parse(readFileSync(commentStatePath, "utf8")).updated_at : liveUpdatedAt)' : "liveUpdatedAt"},
+    closed_at: closedAt,
+    state: closedAt ? "closed" : "open",
     locked: false,
     active_lock_reason: null,
     author_association: authorAssociation,
     user: { login: authorLogin },
     labels,
     assignees: ${JSON.stringify(options.assignees ?? [])},
-    comments: issueCommentCount,
-    pull_request: { url: "https://api.github.com/repos/openclaw/openclaw/pulls/" + number }
+    comments: ${options.trackCommentActivity ? "liveComments().length" : "issueCommentCount"},
+    pull_request: ${options.kind === "issue" ? "null" : '{ url: "https://api.github.com/repos/openclaw/openclaw/pulls/" + number }'}
   }));
 } else if (args[0] === "api" && new RegExp("/pulls/" + number + "$").test(path)) {
   console.log(JSON.stringify({
     number,
     title,
     html_url: "https://github.com/openclaw/openclaw/pull/" + number,
-    state: "open",
+    state: closedAt ? "closed" : "open",
+    closed_at: closedAt,
     created_at: itemCreatedAt,
+    updated_at: ${options.trackCommentActivity ? 'labelState?.events.at(-1)?.created_at ?? (existsSync(commentStatePath) ? JSON.parse(readFileSync(commentStatePath, "utf8")).updated_at : liveUpdatedAt)' : "liveUpdatedAt"},
     mergeable,
     mergeable_state: mergeableState,
     changed_files: changedFiles,
+    labels,
+    locked: false,
+    additions: ${options.additions ?? 0},
+    deletions: ${options.deletions ?? 0},
     commits: 1,
     review_comments: 0,
-    body: "Stale PR body.",
+    comments: ${options.trackCommentActivity ? "liveComments().length" : "issueCommentCount"},
+    draft: ${options.draft ?? false},
+    body: ${JSON.stringify(options.body ?? "Stale PR body.")},
     requested_reviewers: ${JSON.stringify(options.requestedReviewers ?? [])},
     requested_teams: ${JSON.stringify(options.requestedTeams ?? [])},
-    head: { sha: ${JSON.stringify(options.headSha ?? "head-sha")}, ref: "branch", repo: { id: 123, full_name: "fork/openclaw" } },
+    head: { sha: ${JSON.stringify(options.headSha ?? "head-sha")}, ref: ${JSON.stringify(options.headRef ?? "branch")}, repo: { id: 123, full_name: ${JSON.stringify(options.headRepository ?? "fork/openclaw")} } },
     base: { sha: "base-sha", ref: "main", repo: { full_name: "openclaw/openclaw" } },
-    user: { login: authorLogin }
+    user: { login: authorLogin },
+    ...(existsSync(commentStatePath) ? ${JSON.stringify(options.pullAfterCommentWrite ?? {})} : {}),
+    ...(existsSync(commentReadStatePath) ? ${JSON.stringify(options.pullAfterCommentRead ?? {})} : {})
   }));
 	} else if (args[0] === "api" && /\\/actions\\/runs\\?/.test(path)) {
 	  console.log(JSON.stringify({
@@ -749,6 +1123,7 @@ export function promotionGhMock(options: {
 	} else if (args[0] === "api" && /\\/commits\\/head-sha\\/status(?:\\?|$)/.test(path)) {
 	  console.log(JSON.stringify({
 	    state: "success",
+	    total_count: statusActivityAt ? 1 : 0,
 	    statuses: statusActivityAt ? [{ state: "success", updated_at: statusActivityAt }] : []
 	  }));
 	} else if (args[0] === "api" && /\\/commits\\/head-sha\\/check-runs(?:\\?|$)/.test(path)) {
@@ -760,6 +1135,10 @@ export function promotionGhMock(options: {
 	  console.log(JSON.stringify({ commit: { committer: { date: headCommittedAt } } }));
 	} else if (args[0] === "api" && path === "repos/openclaw/openclaw") {
 	  console.log(JSON.stringify({ default_branch: defaultBranch }));
+	} else if (args[0] === "api" && path === "repos/openclaw/openclaw/commits/" + defaultBranch) {
+	  console.log(JSON.stringify({ sha: proofHasRun() ? ${JSON.stringify(options.mainShaAfterProof ?? options.mainSha ?? "a".repeat(40))} : ${JSON.stringify(options.mainSha ?? "a".repeat(40))} }));
+	} else if (args[0] === "api" && path.startsWith("repos/openclaw/openclaw/compare/")) {
+	  console.log(JSON.stringify({ status: ${JSON.stringify(options.mainComparisonStatus ?? "ahead")} }));
 	} else if (args[0] === "api" && path.startsWith("repos/openclaw/openclaw/commits?")) {
 	  if (pathLookupError) {
 	    console.error(pathLookupError);
@@ -849,12 +1228,24 @@ export function promotionGhMock(options: {
   console.log(JSON.stringify(slurp ? [pullReviewComments] : pullReviewComments));
 } else if (args[0] === "api" && new RegExp("/pulls/" + number + "/(files|commits)(?:\\\\?|$)").test(path)) {
   console.log(JSON.stringify([[]]));
+} else if (args[0] === "api" && path === "repos/openclaw/openclaw/labels?per_page=100") {
+  console.log("[[]]");
 } else if (args[0] === "pr" && args[1] === "close" && args[2] === String(number)) {
   if (closeCommandLogPath) appendFileSync(closeCommandLogPath, args.join(" ") + "\\n");
+  if (${JSON.stringify(options.closeCommandError ?? "")}) { console.error(${JSON.stringify(options.closeCommandError ?? "")}); process.exit(1); }
+  writeFileSync(closedAtPath, new Date().toISOString());
   if (closeCommandDelayMs > 0) setTimeout(() => console.log(""), closeCommandDelayMs);
   else console.log("");
 	} else if (args[0] === "issue" && args[1] === "edit") {
 	  if (itemUpdatedAtAfterLabelSyncLogPath) appendFileSync(itemUpdatedAtAfterLabelSyncLogPath, args.join(" ") + "\\n");
+    if (${Boolean(options.trackLabelActivity)}) {
+      const removed = args.flatMap((arg, index) => arg === "--remove-label" ? args[index + 1].split(",") : []);
+      const events = [...(labelState?.events ?? [])];
+      for (const label of removed.filter((label) => labels.includes(label))) {
+        events.push({ id: 800000 + events.length, event: "unlabeled", label: { name: label }, actor: { login: "clawsweeper[bot]" }, created_at: new Date().toISOString() });
+      }
+      writeFileSync(labelStatePath, JSON.stringify({ labels: labels.filter((label) => !removed.includes(label)), events }));
+    }
 	  console.log("");
 	} else if (args[0] === "label" || args[0] === "issue") {
 	  console.log("");
@@ -889,13 +1280,49 @@ export function reportWithSyncedReviewComment(
         "---",
         `review_comment_sha256: ${sha256ForTest(comment)}`,
         `review_comment_id: ${9000 + number}`,
-        `review_comment_url: https://github.com/openclaw/clawsweeper/issues/${number}#issuecomment-${9000 + number}`,
+        `review_comment_url: https://github.com/${frontMatterValue(report, "repository")}/issues/${number}#issuecomment-${9000 + number}`,
         "review_comment_synced_at: 2026-05-01T01:00:00Z",
         "",
       ].join("\n"),
     ),
     comment,
   };
+}
+
+/** Writes exactly one typed record as the last front-matter line. */
+export function withReviewRecord(report: string, decision: Record<string, unknown> = {}): string {
+  report = reportWithoutReviewRecord(report);
+  const subject = {
+    repo: frontMatterValue(report, "repository"),
+    number: Number(frontMatterValue(report, "number")),
+    kind: frontMatterValue(report, "type"),
+  };
+  const {
+    oversizedPullRequest,
+    oversizedPullRequestSource,
+    localCheckoutAccess,
+    checkoutInspectionFailed,
+    codexTerminalFailure,
+    fixedPullRequest,
+    ...schemaFields
+  } = decision;
+  // The model parser normalizes schema fields only; the record writer validates
+  // runner-owned evidence after it is restored to the complete decision.
+  const parsedDecision = reviewDecisionParser.parseStoredDecisionFields(
+    closeDecision(schemaFields),
+    subject,
+  );
+  Object.assign(parsedDecision, {
+    oversizedPullRequest,
+    oversizedPullRequestSource,
+    localCheckoutAccess,
+    checkoutInspectionFailed,
+    codexTerminalFailure,
+    fixedPullRequest,
+  });
+  const line = reviewRecordFrontMatterLine({ decision: parsedDecision }, subject);
+  assert.ok(line, "fixture decision must be a valid review record");
+  return report.replace(/\n---\n/, () => `\n${line}\n---\n`);
 }
 
 export function withMockCodexProof(
@@ -918,6 +1345,7 @@ export function withMockCodexProof(
   const originalCodexBin = process.env.CODEX_BIN;
   const binDir = join(root, "bin");
   mkdirSync(binDir, { recursive: true });
+  writeFakeScanner(binDir);
   const codexPath = join(binDir, "codex");
   const script =
     result.type === "decision"
@@ -1005,21 +1433,92 @@ export function runApplyDecisionsForTest(options: {
   ]);
 }
 
+export function withApplyTestWorkspace(
+  prefix: string,
+  run: (workspace: {
+    root: string;
+    itemsDir: string;
+    closedDir: string;
+    plansDir: string;
+    reportPath: string;
+  }) => void,
+): void {
+  const root = mkdtempSync(prefix);
+  const workspace = {
+    root,
+    itemsDir: join(root, "items"),
+    closedDir: join(root, "closed"),
+    plansDir: join(root, "plans"),
+    reportPath: join(root, "apply-report.json"),
+  };
+  try {
+    mkdirSync(workspace.itemsDir, { recursive: true });
+    mkdirSync(workspace.plansDir, { recursive: true });
+    run(workspace);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+export function runOpenClawApplyDecisionsForTest(options: {
+  itemsDir: string;
+  closedDir: string;
+  plansDir: string;
+  reportPath: string;
+  dryRun?: boolean;
+  extraArgs?: string[];
+}): void {
+  runApplyDecisionsForTest({
+    itemsDir: options.itemsDir,
+    closedDir: options.closedDir,
+    plansDir: options.plansDir,
+    reportPath: options.reportPath,
+    extraArgs: [
+      "--target-repo",
+      "openclaw/openclaw",
+      ...(options.dryRun ? ["--dry-run"] : []),
+      "--apply-kind",
+      "all",
+      ...(options.extraArgs ?? []),
+      "--processed-limit",
+      "3",
+    ],
+  });
+}
+
 export const git = {
   mainSha: "abcdef1234567890",
   latestRelease: null,
 };
 
 export function withMockGh(root: string, script: string, run: () => void): void {
-  const originalGhBin = process.env.GH_BIN;
-  const originalGhBinArgs = process.env.GH_BIN_ARGS;
   const binDir = join(root, "bin");
   mkdirSync(binDir, { recursive: true });
-  const ghPath = join(binDir, "gh.js");
+  const ghPath = join(binDir, "gh.cjs");
   writeFileSync(ghPath, script, { mode: 0o755 });
+  withGhCommand(mockGhBinEnv(ghPath), run);
+}
+
+export function withHangingGh(root: string, marker: string, run: () => void): void {
+  if (process.platform === "win32") {
+    withMockGh(
+      root,
+      `require("node:fs").appendFileSync(${JSON.stringify(marker)}, "attempted\\n"); setTimeout(() => {}, 10_000);`,
+      run,
+    );
+    return;
+  }
+  const shim = join(root, "hanging-gh.sh");
+  writeFileSync(shim, '#!/bin/sh\nprintf "attempted\\n" >> "$1"\nexec sleep 10\n');
+  withGhCommand({ GH_BIN: "/bin/sh", GH_BIN_ARGS: JSON.stringify([shim, marker]) }, run);
+}
+
+export function withGhCommand(override: NodeJS.ProcessEnv, run: () => void): void {
+  const originalGhBin = process.env.GH_BIN;
+  const originalGhBinArgs = process.env.GH_BIN_ARGS;
   try {
-    process.env.GH_BIN = process.execPath;
-    process.env.GH_BIN_ARGS = JSON.stringify([ghPath]);
+    process.env.GH_BIN = override.GH_BIN;
+    process.env.GH_BIN_ARGS = override.GH_BIN_ARGS;
     run();
   } finally {
     if (originalGhBin === undefined) delete process.env.GH_BIN;
@@ -1027,14 +1526,6 @@ export function withMockGh(root: string, script: string, run: () => void): void 
     if (originalGhBinArgs === undefined) delete process.env.GH_BIN_ARGS;
     else process.env.GH_BIN_ARGS = originalGhBinArgs;
   }
-}
-
-export function mockCommandBinEnv(command: string, commandPath: string): NodeJS.ProcessEnv {
-  const key = command.replace(/[^A-Za-z0-9]/g, "_").toUpperCase();
-  return {
-    [`${key}_BIN`]: process.execPath,
-    [`${key}_BIN_ARGS`]: JSON.stringify([commandPath]),
-  };
 }
 
 export function mockGhBinEnv(ghPath: string, binDir?: string): NodeJS.ProcessEnv {

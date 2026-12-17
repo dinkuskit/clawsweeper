@@ -1,13 +1,17 @@
 #!/usr/bin/env node
 import { setTimeout as sleep } from "node:timers/promises";
+import { runCommand } from "./command-runner.js";
+import { appendFileSync } from "node:fs";
 import { ghJsonWithRetry, ghPagedWithRetry, ghText } from "./github-cli.js";
+import { isLockedConversationCommentError } from "../github-retry.js";
 import type { JsonValue, LooseRecord } from "./json-types.js";
 import { repoRoot } from "./paths.js";
+import { terminalCommandStatusFence } from "./terminal-command-status-fence.js";
 import { DEFAULT_TRUSTED_BOTS } from "./config.js";
+import { isAllowedMutationActor } from "./comment-router/admission.js";
 import {
   commaSet,
   commentBodySha256,
-  isAllowedMutationActor,
   issueNumberFromUrl,
   writePayload,
 } from "./comment-router-utils.js";
@@ -18,9 +22,29 @@ import {
   runCommandLifecycleMutation,
   type CommandLifecycleInput,
 } from "./command-action-ledger.js";
+import {
+  COMMAND_PROGRESS_START as PROGRESS_START,
+  compareCommentsByCreatedAt,
+  legacyCommandCommentId,
+  selectCommandAckKeeper,
+  statusMarkerDiffersFromRequested,
+} from "./command-ack-convergence.js";
+import {
+  commandAckCommentIds,
+  commandAckMarkerFromBody,
+  commandResponseMarkersInBody,
+  commandStatusMarkerFromBody,
+  commandStatusMarkersInBody,
+  hasCommandAckMarker,
+  parseCommandStatusMarker,
+} from "./markers.js";
+import { commandReviewStartLeaseCommentMarker } from "../review-comment-markers.js";
 
-const PROGRESS_START = "<!-- clawsweeper-command-progress:start -->";
 const PROGRESS_END = "<!-- clawsweeper-command-progress:end -->";
+// The 120-minute job reserves at most 56 minutes for review work. The remaining
+// 64 minutes cover setup before the reservation and finalization afterward. The
+// workflow refreshes this lease when reservation begins.
+const COMMAND_REVIEW_LEASE_MS = 64 * 60_000;
 
 type Options = {
   repo: string;
@@ -32,6 +56,33 @@ type Options = {
   detail: string;
   runUrl: string;
   waitMs: number;
+  requireMutation: boolean;
+  refuseTerminalState: boolean;
+  requireQueueAuthorityFence: boolean;
+  lockedConversationTerminalSkip: boolean;
+  verifyTerminalStatusReceipt: boolean;
+  requireTerminalFinalizationFence: boolean;
+};
+
+type CommandStatusUpdateOutcome =
+  | "completed"
+  | "unchanged"
+  | "skipped"
+  | "locked_conversation"
+  | "missing_status_comment"
+  | "terminal_state"
+  | "queue_superseded";
+
+type TerminalStatusReceipt = {
+  commandCommentId: number;
+  completionCommentId: number;
+};
+
+type CommandStatusUpdateResult = {
+  outcome: CommandStatusUpdateOutcome;
+  statusCommentId?: number;
+  terminalStatusReceipt?: TerminalStatusReceipt;
+  terminalStatusCompletedAt?: string;
 };
 
 if (import.meta.url === `file://${process.argv[1]}`) {
@@ -39,67 +90,210 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   await runCommandStatusUpdate(options);
 }
 
-async function updateCommandStatus(options: Options) {
+async function updateCommandStatus(options: Options): Promise<CommandStatusUpdateResult> {
   const lifecycle = commandStatusLifecycle(options);
+  const fenceAddress = { marker: options.marker, statusCommentId: options.statusCommentId };
   if (!options.marker && !options.statusCommentId) {
     recordCommandProgress(lifecycle, {
       state: options.state,
       status: "skipped",
       mutation: false,
     });
-    return;
+    if (options.requireMutation)
+      throw new Error("command status mutation required but no address was provided");
+    return { outcome: "skipped" };
   }
   validateRepo(options.repo);
   validateItemNumber(options.itemNumber);
-  const comment = await findCommandStatusComment(options, lifecycle);
+  if (options.requireQueueAuthorityFence && !exactReviewQueueAuthorityFence(process.env)) {
+    recordCommandProgress(lifecycle, {
+      state: "superseded",
+      status: "skipped",
+      mutation: false,
+    });
+    return { outcome: "queue_superseded" };
+  }
+  let comment: LooseRecord | null;
+  try {
+    comment = await findCommandStatusComment(options);
+  } catch (error) {
+    if (
+      options.requireTerminalFinalizationFence &&
+      !(await terminalCommandStatusFence(fenceAddress))
+    )
+      return { outcome: "skipped" };
+    if (!recordTerminalLockedConversationSkip(options, lifecycle, error)) throw error;
+    return { outcome: "locked_conversation" };
+  }
+  // Lookup can await multiple GitHub pages. Re-fence only after those reads.
+  if (
+    options.requireTerminalFinalizationFence &&
+    !(await terminalCommandStatusFence(fenceAddress))
+  ) {
+    recordCommandProgress(lifecycle, { state: "superseded", status: "skipped", mutation: false });
+    return { outcome: "skipped" };
+  }
   if (!comment?.id || typeof comment.body !== "string") {
     console.warn(`No command status comment found for ${options.repo}#${options.itemNumber}.`);
+    if (options.requireMutation && options.verifyTerminalStatusReceipt) {
+      // Terminal-acknowledgement finalization: the status comment was deleted
+      // (or never existed), so there is nothing left to acknowledge. Surface a
+      // dedicated outcome so the workflow can complete a durable skip instead
+      // of requeueing the driver forever.
+      console.warn("Command status update skipped because the command status comment is missing.");
+      recordCommandProgress(lifecycle, {
+        state: "missing_status_comment",
+        status: "skipped",
+        mutation: false,
+      });
+      return { outcome: "missing_status_comment" };
+    }
     recordCommandProgress(lifecycle, {
       state: options.state,
       status: "skipped",
       mutation: false,
     });
-    return;
+    if (options.requireMutation)
+      throw new Error("command status mutation required but no comment was found");
+    return { outcome: "skipped" };
   }
-  const body = mergeCommandProgressSection(comment.body, options);
+  if (options.requireQueueAuthorityFence && !exactReviewQueueAuthorityFence(process.env)) {
+    recordCommandProgress(lifecycle, {
+      state: "superseded",
+      status: "skipped",
+      mutation: false,
+    });
+    return { outcome: "queue_superseded" };
+  }
+  const statusCommentId = Number(comment.id);
+  const terminalStatusReceipt = verifiedTerminalStatusReceipt(comment, options);
+  if (terminalStatusReceipt) {
+    recordCommandProgress(lifecycle, {
+      state: options.state,
+      status: "unchanged",
+      mutation: false,
+    });
+    return {
+      outcome: options.refuseTerminalState ? "terminal_state" : "unchanged",
+      statusCommentId,
+      terminalStatusReceipt,
+      terminalStatusCompletedAt: verifiedTerminalStatusCompletedAt(comment),
+    };
+  }
+  if (options.refuseTerminalState) {
+    const currentProgress =
+      /<!--\s*clawsweeper-command-progress:start\s*-->([\s\S]*?)<!--\s*clawsweeper-command-progress:end\s*-->/i.exec(
+        comment.body,
+      )?.[1] ?? "";
+    const currentState = /^- State:\s*(.+)$/im.exec(currentProgress)?.[1]?.trim();
+    if (
+      currentState &&
+      !new Set(["Queued", "Waiting", "Review in progress", "Failed", "Interrupted"]).has(
+        currentState,
+      )
+    ) {
+      recordCommandProgress(lifecycle, {
+        state: currentState,
+        status: "unchanged",
+        mutation: false,
+      });
+      return { outcome: "terminal_state", statusCommentId };
+    }
+  }
+  const queueLease = (() => {
+    if (!options.requireQueueAuthorityFence || options.state !== "Review in progress") {
+      return undefined;
+    }
+    const startedAtMs = Date.now();
+    return {
+      itemNumber: Number(options.itemNumber),
+      headSha: commandReviewLeaseHeadSha({
+        repo: options.repo,
+        itemNumber: Number(options.itemNumber),
+        sourceHeadSha: process.env.EXACT_REVIEW_SOURCE_HEAD_SHA,
+        sourceRevision: process.env.EXACT_REVIEW_SOURCE_REVISION,
+        liveHeadSha: process.env.EXACT_REVIEW_LIVE_HEAD_SHA,
+        marker: options.marker,
+      }),
+      owner: `github-run-${process.env.GITHUB_RUN_ID}-${process.env.GITHUB_RUN_ATTEMPT}`,
+      startedAt: new Date(startedAtMs).toISOString(),
+      expiresAt: new Date(startedAtMs + COMMAND_REVIEW_LEASE_MS).toISOString(),
+    };
+  })();
+  const body = mergeCommandProgressSection(comment.body, {
+    ...options,
+    ...(queueLease ? { queueLease } : {}),
+  });
   if (body === comment.body) {
     recordCommandProgress(lifecycle, {
       state: options.state,
       status: "unchanged",
       mutation: false,
     });
-    return;
+    return { outcome: "unchanged", statusCommentId };
   }
   const payload = writePayload(repoRoot(), `command-status-progress-${comment.id}`, { body });
-  runCommandLifecycleMutation(lifecycle, {
-    kind: "status_comment_update",
-    identity: {
-      repository: options.repo,
-      commentId: comment.id,
-      bodySha256: commentBodySha256(body),
-    },
-    component: "command_status",
-    operation: () =>
-      ghText([
-        "api",
-        `repos/${options.repo}/issues/comments/${comment.id}`,
-        "--method",
-        "PATCH",
-        "--input",
-        payload,
-      ]),
-  });
+  let mutationResponse: string;
+  try {
+    mutationResponse = runCommandLifecycleMutation(lifecycle, {
+      kind: "status_comment_update",
+      identity: {
+        repository: options.repo,
+        commentId: comment.id,
+        bodySha256: commentBodySha256(body),
+      },
+      component: "command_status",
+      operation: () =>
+        ghText(
+          [
+            "api",
+            `repos/${options.repo}/issues/comments/${comment.id}`,
+            "--method",
+            "PATCH",
+            "--input",
+            payload,
+          ],
+          options.requireTerminalFinalizationFence ? { timeoutMs: 20_000 } : {},
+        ),
+    });
+  } catch (error) {
+    if (!recordTerminalLockedConversationSkip(options, lifecycle, error)) throw error;
+    return { outcome: "locked_conversation" };
+  }
+  if (options.requireTerminalFinalizationFence)
+    await terminalCommandStatusFence(fenceAddress, true);
   recordCommandProgress(lifecycle, {
     state: options.state,
     status: "completed",
     mutation: true,
   });
+  const verifiedReceipt = verifiedTerminalStatusReceipt({ ...comment, body }, options);
+  return {
+    outcome: "completed",
+    statusCommentId,
+    ...(verifiedReceipt
+      ? {
+          terminalStatusReceipt: verifiedReceipt,
+          terminalStatusCompletedAt: verifiedTerminalStatusCompletedAt(
+            JSON.parse(mutationResponse),
+          ),
+        }
+      : {}),
+  };
 }
 
-async function runCommandStatusUpdate(options: Options) {
+export async function runCommandStatusUpdate(options: Options) {
   let commandError: unknown = null;
+  let outcome: CommandStatusUpdateOutcome | null = null;
+  let terminalStatusReceipt: TerminalStatusReceipt | undefined;
+  let terminalStatusCompletedAt: string | undefined;
+  let statusCommentId: number | undefined;
   try {
-    await updateCommandStatus(options);
+    const result = await updateCommandStatus(options);
+    outcome = result.outcome;
+    statusCommentId = result.statusCommentId;
+    terminalStatusReceipt = result.terminalStatusReceipt;
+    terminalStatusCompletedAt = result.terminalStatusCompletedAt;
   } catch (error) {
     commandError = error;
     recordCommandLifecycleFailure(commandStatusLifecycle(options), {
@@ -120,7 +314,64 @@ async function runCommandStatusUpdate(options: Options) {
       commandError = error;
     }
   }
+  if (!commandError && outcome === "locked_conversation" && process.env.GITHUB_OUTPUT) {
+    appendFileSync(process.env.GITHUB_OUTPUT, "locked_conversation=true\n");
+  }
+  if (!commandError && outcome === "missing_status_comment" && process.env.GITHUB_OUTPUT) {
+    appendFileSync(process.env.GITHUB_OUTPUT, "missing_status_comment=true\n");
+  }
+  if (!commandError && outcome === "terminal_state" && process.env.GITHUB_OUTPUT) {
+    appendFileSync(process.env.GITHUB_OUTPUT, "terminal_state=true\n");
+  }
+  if (!commandError && outcome === "queue_superseded" && process.env.GITHUB_OUTPUT) {
+    appendFileSync(process.env.GITHUB_OUTPUT, "queue_superseded=true\n");
+  }
+  if (!commandError && statusCommentId && process.env.GITHUB_OUTPUT) {
+    appendFileSync(process.env.GITHUB_OUTPUT, `status_comment_id=${statusCommentId}\n`);
+  }
+  if (!commandError && terminalStatusReceipt && process.env.GITHUB_OUTPUT) {
+    appendFileSync(
+      process.env.GITHUB_OUTPUT,
+      [
+        "terminal_status_verified=true",
+        `command_comment_id=${terminalStatusReceipt.commandCommentId}`,
+        `completion_comment_id=${terminalStatusReceipt.completionCommentId}`,
+        `completion_completed_at=${terminalStatusCompletedAt}`,
+        "",
+      ].join("\n"),
+    );
+  }
   if (commandError) throw commandError;
+}
+
+function verifiedTerminalStatusCompletedAt(comment: LooseRecord): string {
+  const completedAt = String(comment.updated_at ?? "").trim();
+  if (!completedAt || !Number.isFinite(Date.parse(completedAt))) {
+    throw new Error("verified terminal status comment has no valid update timestamp");
+  }
+  return completedAt;
+}
+
+export function terminalLockedConversationSkip(
+  options: Pick<Options, "lockedConversationTerminalSkip">,
+  error: unknown,
+) {
+  return options.lockedConversationTerminalSkip && isLockedConversationCommentError(error);
+}
+
+function recordTerminalLockedConversationSkip(
+  options: Options,
+  lifecycle: CommandLifecycleInput,
+  error: unknown,
+) {
+  if (!terminalLockedConversationSkip(options, error)) return false;
+  console.warn("Command status update skipped because the conversation is locked.");
+  recordCommandProgress(lifecycle, {
+    state: "locked_conversation",
+    status: "skipped",
+    mutation: false,
+  });
+  return true;
 }
 
 function commandStatusLifecycle(options: Options): CommandLifecycleInput {
@@ -133,10 +384,7 @@ function commandStatusLifecycle(options: Options): CommandLifecycleInput {
   };
 }
 
-async function findCommandStatusComment(
-  options: Options,
-  lifecycle: CommandLifecycleInput,
-): Promise<LooseRecord | null> {
+async function findCommandStatusComment(options: Options): Promise<LooseRecord | null> {
   const deadline = Date.now() + Math.max(0, options.waitMs);
   while (true) {
     const exact = fetchExactStatusComment(options);
@@ -159,7 +407,13 @@ async function findCommandStatusComment(
     }
     const match = selectCommandStatusComment(comments, options);
     if (match) {
-      pruneDuplicateCommandAckComments({ comments, keep: match, options, lifecycle });
+      if (
+        options.statusCommentId &&
+        Number(match.id) !== options.statusCommentId &&
+        (!exact || statusMarkerDiffersFromRequested(exact.body, options.marker))
+      ) {
+        options.statusCommentId = Number(match.id);
+      }
       return match;
     }
     if (exact && !statusMarkerDiffersFromRequested(exact.body, options.marker)) return exact;
@@ -231,40 +485,6 @@ function matchingAckCommentForStatus(
   return selectCommandAckKeeper(matching);
 }
 
-function pruneDuplicateCommandAckComments({
-  comments,
-  keep,
-  options,
-  lifecycle,
-}: {
-  comments: LooseRecord[];
-  keep: LooseRecord;
-  options: Pick<Options, "marker" | "repo" | "trustedBots">;
-  lifecycle: CommandLifecycleInput;
-}) {
-  const marker = commandAckMarkerFromBody(keep.body);
-  if (!marker) return;
-  const matching = commandAckComments(comments, marker, options.trustedBots);
-  const keepId = Number(keep.id ?? 0) || 0;
-  for (const comment of matching) {
-    const id = Number(comment.id ?? 0) || 0;
-    if (id <= 0 || id === keepId) continue;
-    if (!isPrunableCommandAckDuplicate(comment, options.marker)) continue;
-    try {
-      runCommandLifecycleMutation(lifecycle, {
-        kind: "ack_comment_delete",
-        identity: { repository: options.repo, commentId: id },
-        component: "command_status",
-        operation: () =>
-          ghText(["api", `repos/${options.repo}/issues/comments/${id}`, "--method", "DELETE"]),
-        knownNoMutation: (error) => /\b404\b|Not Found/i.test(String(error)),
-      });
-    } catch (error) {
-      if (!/\b404\b|Not Found/i.test(String(error))) throw error;
-    }
-  }
-}
-
 function commandAckComments(comments: LooseRecord[], marker: string, trustedBots: Set<string>) {
   return comments
     .filter(
@@ -276,77 +496,184 @@ function commandAckComments(comments: LooseRecord[], marker: string, trustedBots
     .sort(compareCommentsByCreatedAt);
 }
 
-function commandAckMarkerFromBody(body: JsonValue) {
-  return String(body ?? "").match(/<!--\s*clawsweeper-command-ack:\d+\s*-->/)?.[0] ?? null;
-}
-
-function commandStatusMarkerFromBody(body: JsonValue) {
-  return (
-    String(body ?? "").match(new RegExp("<!--\\s*clawsweeper-command-status:[^>]+-->"))?.[0] ?? null
-  );
-}
-
-function statusMarkerDiffersFromRequested(body: JsonValue, requestedStatusMarker: string) {
-  const statusMarker = commandStatusMarkerFromBody(body);
-  return Boolean(requestedStatusMarker && statusMarker && statusMarker !== requestedStatusMarker);
-}
-
-function isPrunableCommandAckDuplicate(comment: LooseRecord, requestedStatusMarker: string) {
-  const statusMarker = commandStatusMarkerFromBody(comment.body);
-  return !statusMarker || statusMarker === requestedStatusMarker;
-}
-
-function selectCommandAckKeeper(comments: LooseRecord[]) {
-  return [...comments].sort(compareCommandAckKeepPriority)[0] ?? null;
-}
-
-function compareCommandAckKeepPriority(left: LooseRecord, right: LooseRecord) {
-  const leftStatus = commandAckStatusScore(left);
-  const rightStatus = commandAckStatusScore(right);
-  if (leftStatus !== rightStatus) return rightStatus - leftStatus;
-  if (leftStatus > 0) return compareCommentsByUpdatedAtDesc(left, right);
-  return compareCommentsByCreatedAt(left, right);
-}
-
-function commandAckStatusScore(comment: LooseRecord) {
-  const body = String(comment.body ?? "");
-  return body.includes("clawsweeper-command-status:") || body.includes(PROGRESS_START) ? 1 : 0;
-}
-
-function compareCommentsByUpdatedAtDesc(left: LooseRecord, right: LooseRecord) {
-  const leftUpdated = String(left.updated_at ?? left.created_at ?? "");
-  const rightUpdated = String(right.updated_at ?? right.created_at ?? "");
-  return (
-    rightUpdated.localeCompare(leftUpdated) || (Number(right.id) || 0) - (Number(left.id) || 0)
-  );
-}
-
-function compareCommentsByCreatedAt(left: LooseRecord, right: LooseRecord) {
-  const leftCreated = String(left.created_at ?? "");
-  const rightCreated = String(right.created_at ?? "");
-  return (
-    leftCreated.localeCompare(rightCreated) || (Number(left.id) || 0) - (Number(right.id) || 0)
-  );
+// A queued review may bind its source only when claimed. Prefer that claimed
+// source, then the admission live head; the status marker is a fallback when
+// the live read did not supply a head.
+export function commandReviewLeaseHeadSha(input: {
+  repo: string;
+  itemNumber: number;
+  sourceHeadSha?: string | undefined;
+  sourceRevision?: string | undefined;
+  liveHeadSha?: string | undefined;
+  marker?: string | undefined;
+}): string {
+  const normalize = (value: string | undefined) =>
+    String(value ?? "")
+      .trim()
+      .toLowerCase();
+  const markerStatus = parseCommandStatusMarker(String(input.marker ?? "").trim(), {
+    ignoreCase: true,
+  });
+  const markerHead =
+    markerStatus && /^[0-9a-f]{40}$/i.test(markerStatus.revision) ? markerStatus : null;
+  const headSha =
+    normalize(input.sourceHeadSha) ||
+    normalize(input.sourceRevision) ||
+    normalize(input.liveHeadSha) ||
+    (markerHead && Number(markerHead.issueNumber) === input.itemNumber
+      ? normalize(markerHead.revision)
+      : "");
+  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(headSha)) {
+    throw new Error(
+      `queue-owned command review lease for ${input.repo}#${input.itemNumber} has no valid head SHA ` +
+        "(checked the claimed decision, the admission live head, and the command status marker)",
+    );
+  }
+  return headSha;
 }
 
 export function mergeCommandProgressSection(
   body: string,
-  options: Pick<Options, "state" | "detail" | "runUrl">,
+  options: Pick<Options, "state" | "detail" | "runUrl"> & {
+    verifyTerminalStatusReceipt?: boolean;
+    queueLease?: {
+      itemNumber: number;
+      headSha: string;
+      owner: string;
+      startedAt: string;
+      expiresAt: string;
+    };
+  },
 ) {
+  const sourceBody = body
+    // Retire the intake sentence only in the bot acknowledgement header.
+    // A quotation or note elsewhere in the comment belongs to its author.
+    .replace(
+      /^(<!-- clawsweeper-command-ack:\d+ -->(?:\r?\n<!-- clawsweeper-command-status:[^>\r\n]+-->)?(?:\r?\n🦞👀)?)\r?\nExact review queued\.(?=\r?\n|$)/,
+      "$1",
+    )
+    .replace(
+      /\n*<!--\s*clawsweeper-review-status:started\b[^>]*-->\s*<!--\s*clawsweeper-command-review-lease\s+item=[1-9]\d*\s*-->\s*$/i,
+      options.state === "Waiting for publication" ? "$&" : "",
+    )
+    .trimEnd();
   const section = renderCommandProgressSection(options);
-  const start = body.indexOf(PROGRESS_START);
-  const end = body.indexOf(PROGRESS_END);
+  const start = sourceBody.indexOf(PROGRESS_START);
+  const end = sourceBody.indexOf(PROGRESS_END);
+  let merged: string;
   if (start >= 0 && end > start) {
-    return `${body.slice(0, start).trimEnd()}\n\n${section}\n${body.slice(end + PROGRESS_END.length).trimStart()}`;
+    merged = `${sourceBody.slice(0, start).trimEnd()}\n\n${section}\n${sourceBody.slice(end + PROGRESS_END.length).trimStart()}`;
+  } else {
+    merged = `${sourceBody.trimEnd()}\n\n${section}`;
   }
-  return `${body.trimEnd()}\n\n${section}`;
+  if (!options.queueLease) return merged;
+  const lease = options.queueLease;
+  if (
+    !Number.isInteger(lease.itemNumber) ||
+    lease.itemNumber < 1 ||
+    !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(lease.headSha) ||
+    !/^[A-Za-z0-9._-]{1,200}$/.test(lease.owner)
+  ) {
+    throw new Error("invalid queue-owned command review lease");
+  }
+  return `${merged.trimEnd()}\n\n<!-- clawsweeper-review-status:started item=${lease.itemNumber} sha=${lease.headSha} started_at=${lease.startedAt} lease_expires_at=${lease.expiresAt} owner=${lease.owner} v=1 -->\n${commandReviewStartLeaseCommentMarker(lease.itemNumber)}`;
+}
+
+export function verifiedTerminalStatusReceipt(
+  comment: Pick<LooseRecord, "id" | "body">,
+  options: Pick<
+    Options,
+    "verifyTerminalStatusReceipt" | "marker" | "statusCommentId" | "state" | "detail"
+  >,
+): TerminalStatusReceipt | null {
+  if (!options.verifyTerminalStatusReceipt || (!options.marker && !options.statusCommentId))
+    return null;
+  const completionCommentId = Number(comment.id);
+  const commandCommentIds = commandAckCommentIds(comment.body);
+  const statusMarkers = commandStatusMarkersInBody(comment.body);
+  if (
+    !Number.isSafeInteger(completionCommentId) ||
+    !terminalProgressMatches(comment.body, options)
+  ) {
+    return null;
+  }
+  if (options.marker) {
+    if (statusMarkers.length !== 1 || statusMarkers[0] !== options.marker) {
+      return null;
+    }
+    const commandCommentId =
+      commandCommentIds.length === 1
+        ? commandCommentIds[0]!
+        : commandCommentIds.length === 0 &&
+            !hasCommandAckMarker(comment.body) &&
+            (options.statusCommentId === null || completionCommentId === options.statusCommentId)
+          ? (legacyCommandCommentId(comment.body, options.marker) ??
+            syntheticLegacyCommandCommentId(comment.body, options.marker, completionCommentId))
+          : null;
+    return commandCommentId === null ? null : { commandCommentId, completionCommentId };
+  }
+  const statusCommentId = options.statusCommentId;
+  if (
+    statusCommentId === null ||
+    !Number.isSafeInteger(statusCommentId) ||
+    statusCommentId < 1 ||
+    completionCommentId !== statusCommentId ||
+    commandCommentIds.length !== 1 ||
+    statusMarkers.length !== 0
+  ) {
+    return null;
+  }
+  return { commandCommentId: commandCommentIds[0]!, completionCommentId };
+}
+
+function terminalProgressMatches(body: JsonValue, options: Pick<Options, "state" | "detail">) {
+  const progressBlocks = Array.from(
+    String(body ?? "").matchAll(
+      /<!--\s*clawsweeper-command-progress:start\s*-->([\s\S]*?)<!--\s*clawsweeper-command-progress:end\s*-->/gi,
+    ),
+  );
+  if (progressBlocks.length !== 1) return false;
+  const lines = progressBlocks[0]![1]!.split(/\r?\n/).map((line) => line.trimEnd());
+  const stateLines = lines.filter((line) => line.startsWith("- State: "));
+  const detailLines = lines.filter((line) => line.startsWith("- Detail: "));
+  return (
+    stateLines.length === 1 &&
+    detailLines.length === 1 &&
+    stateLines[0] === `- State: ${options.state}` &&
+    detailLines[0] === `- Detail: ${options.detail}`
+  );
+}
+
+function syntheticLegacyCommandCommentId(
+  body: JsonValue,
+  statusMarker: string,
+  completionCommentId: number,
+) {
+  const status = parseCommandStatusMarker(statusMarker);
+  if (!status) return null;
+  if (commandResponseMarkersInBody(body).length !== 1) return null;
+  const syntheticCommands = Array.from(
+    String(body ?? "").matchAll(
+      /<!--\s*clawsweeper-command:repair-loop-label-sweep:(autofix|automerge):(\d+):(autofix|automerge):([^:\s>]+)\s*-->/g,
+    ),
+  );
+  if (
+    syntheticCommands.length !== 1 ||
+    syntheticCommands[0]![1] !== status.intent ||
+    syntheticCommands[0]![2] !== status.issueNumber ||
+    syntheticCommands[0]![3] !== status.intent ||
+    syntheticCommands[0]![4] !== status.revision
+  ) {
+    return null;
+  }
+  return completionCommentId;
 }
 
 function renderCommandProgressSection(options: Pick<Options, "state" | "detail" | "runUrl">) {
   const lines = [
     PROGRESS_START,
     "Re-review progress:",
-    `- State: ${options.state}`,
+    `- State: ${options.state === "Waiting for publication" ? "Waiting" : options.state}`,
     `- Detail: ${options.detail}`,
   ];
   if (options.runUrl) lines.push(`- Run: ${options.runUrl}`);
@@ -382,7 +709,96 @@ export function parseOptions(argv: string[]): Options {
     detail: args.detail ?? process.env.COMMAND_STATUS_DETAIL ?? "",
     runUrl: args["run-url"] ?? process.env.RUN_URL ?? "",
     waitMs: Number.parseInt(args["wait-ms"] ?? process.env.COMMAND_STATUS_WAIT_MS ?? "0", 10) || 0,
+    requireMutation:
+      (args["require-mutation"] ?? process.env.COMMAND_STATUS_REQUIRE_MUTATION ?? "") === "true",
+    refuseTerminalState:
+      (args["refuse-terminal-state"] ?? process.env.COMMAND_STATUS_REFUSE_TERMINAL_STATE ?? "") ===
+      "true",
+    requireQueueAuthorityFence:
+      (args["require-queue-authority-fence"] ??
+        process.env.COMMAND_STATUS_REQUIRE_QUEUE_AUTHORITY_FENCE ??
+        "") === "true",
+    lockedConversationTerminalSkip:
+      (args["locked-conversation-terminal-skip"] ??
+        process.env.COMMAND_STATUS_LOCKED_CONVERSATION_TERMINAL_SKIP ??
+        "") === "true",
+    requireTerminalFinalizationFence:
+      (args["require-terminal-finalization-fence"] ??
+        process.env.COMMAND_STATUS_REQUIRE_TERMINAL_FENCE ??
+        "") === "true",
+    verifyTerminalStatusReceipt:
+      (args["verify-terminal-status-receipt"] ??
+        process.env.COMMAND_STATUS_VERIFY_TERMINAL_RECEIPT ??
+        "") === "true",
   };
+}
+
+export function exactReviewQueueAuthorityFence(
+  env: NodeJS.ProcessEnv = process.env,
+  execute: (file: string, args: string[], options: { maxBuffer: number }) => string = runCommand,
+  phase: "status" | "review" = "status",
+): boolean {
+  const origin = new URL(env.QUEUE_URL || "");
+  if (
+    origin.username ||
+    origin.password ||
+    (origin.protocol !== "https:" &&
+      !(
+        origin.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(origin.hostname)
+      ))
+  ) {
+    throw new Error("invalid exact-review queue fence origin");
+  }
+  const leaseRevision = Number(env.EXACT_REVIEW_LEASE_REVISION);
+  const claimGeneration = Number(env.EXACT_REVIEW_CLAIM_GENERATION);
+  const runAttempt = Number(env.GITHUB_RUN_ATTEMPT);
+  const runId = env.GITHUB_RUN_ID || "";
+  const sourceHeadSha = String(env.EXACT_REVIEW_SOURCE_HEAD_SHA || "")
+    .trim()
+    .toLowerCase();
+  if (
+    !env.EXACT_REVIEW_ITEM_KEY ||
+    !env.EXACT_REVIEW_LEASE_ID ||
+    !/^[1-9][0-9]*$/.test(runId) ||
+    ![leaseRevision, claimGeneration, runAttempt].every(
+      (value) => Number.isSafeInteger(value) && value > 0,
+    ) ||
+    (sourceHeadSha && !/^[0-9a-f]{40}$/.test(sourceHeadSha))
+  ) {
+    throw new Error("missing exact-review queue fence tuple");
+  }
+  const payload = writePayload(repoRoot(), `command-status-fence-${runId}-${runAttempt}`, {
+    item_key: env.EXACT_REVIEW_ITEM_KEY,
+    lease_id: env.EXACT_REVIEW_LEASE_ID,
+    lease_revision: leaseRevision,
+    claim_generation: claimGeneration,
+    run_id: runId,
+    run_attempt: runAttempt,
+    ...(sourceHeadSha ? { source_head_sha: sourceHeadSha } : {}),
+    phase,
+  });
+  const output = execute(
+    "bash",
+    [
+      "-c",
+      'source "$1"; control_plane_curl --silent --show-error --connect-timeout 5 --max-time 20 --write-out "\\n%{http_code}" --request POST --header "content-type: application/json" --data-binary "@$2" "$3"',
+      "_",
+      `${repoRoot()}/scripts/control-plane-curl.sh`,
+      payload,
+      new URL("/internal/exact-review/heartbeat", origin).toString(),
+    ],
+    { maxBuffer: 1024 * 1024 },
+  );
+  const separator = output.lastIndexOf("\n");
+  const status = Number(output.slice(separator + 1).trim());
+  const result = JSON.parse(output.slice(0, separator) || "{}") as Record<string, JsonValue>;
+  if (status === 409 && ["lease_superseded", "lease_not_active"].includes(String(result.error))) {
+    return false;
+  }
+  if (status < 200 || status >= 300 || result.ok !== true) {
+    throw new Error(`exact-review queue fence failed (HTTP ${status})`);
+  }
+  return true;
 }
 
 function validateRepo(repo: string) {

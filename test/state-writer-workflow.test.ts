@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { parse } from "yaml";
@@ -8,187 +8,220 @@ type WorkflowStep = {
   name?: string;
   uses?: string;
   run?: string;
+  "continue-on-error"?: boolean;
   env?: Record<string, unknown>;
   with?: Record<string, unknown>;
-  "continue-on-error"?: boolean;
 };
 
-type WorkflowJob = {
-  env?: Record<string, unknown>;
-  steps?: WorkflowStep[];
-};
-
-type WorkflowDocument = {
-  jobs?: Record<string, WorkflowJob>;
-};
+type WorkflowJob = { env?: Record<string, unknown>; steps?: WorkflowStep[] };
+type WorkflowDocument = { jobs?: Record<string, WorkflowJob> };
 
 const workflowDirectory = ".github/workflows";
-const coordinatorGate = "${{ vars.CLAWSWEEPER_STATE_COORDINATOR_ENABLED || 'false' }}";
-const coordinatorUrl =
+const workerUrl =
   "${{ vars.CLAWSWEEPER_EXACT_REVIEW_QUEUE_URL || 'https://clawsweeper.openclaw.ai' }}";
-const publicationEntryPoints = [
-  /repair:publish-main\b/,
-  /repair:publish-event-result\b/,
-  /repair:exact-review-batch commit\b/,
-  /scripts\/prepare-exact-review-batch\.mjs\b/,
-  /dist\/repair\/state-materializer\.js\b/,
-  /repair:conflict-self-heal\b(?![^\n]*--verify-job-head)/,
-  /\bpublish-action-event-paths\b/,
-  /\b(?:persist_reconciliation|publish_changes|publish_status)\b/,
-];
+const workerSecret = "${{ secrets.CLAWSWEEPER_WEBHOOK_SECRET }}";
 
-test("every generated-state checkout receives the explicit coordinator migration gate", () => {
-  const setups: Array<{ file: string; job: string; step: WorkflowStep }> = [];
-  for (const { file, workflow } of workflows()) {
-    for (const [job, definition] of Object.entries(workflow.jobs ?? {})) {
-      for (const step of definition.steps ?? []) {
-        if (isSetupState(step)) setups.push({ file, job, step });
-      }
+test("state hydration retains canonical defaults with explicit publisher modes", () => {
+  const setups = setupStateSites();
+  assert.ok(setups.length > 0, "no setup-state sites found");
+  for (const { site, step } of setups) {
+    if (step.with?.["hydrate-records"] === "false") {
+      assert.equal(step.with?.["records-url"], undefined, site);
+      assert.equal(step.with?.["records-secret"], undefined, site);
+      assert.equal(step.with?.["hydrate-state-blobs"], "false", site);
+      assert.equal(
+        step.with?.["hydrate-git-state"] === "false",
+        site === ".github/workflows/exact-review-batch-publish.yml:publish",
+        site,
+      );
+      assert.equal(step.with?.["coordinator-url"], workerUrl, site);
+    } else {
+      assert.equal(step.with?.["records-url"], workerUrl, site);
+      assert.equal(step.with?.["records-secret"], workerSecret, site);
     }
-  }
-
-  assert.equal(setups.length, 26, "new state checkouts must join the repo-wide boundary");
-  for (const { file, job, step } of setups) {
-    assert.equal(step.with?.["coordinator-enabled"], coordinatorGate, `${file}:${job}`);
-    assert.equal(step.with?.["coordinator-url"], coordinatorUrl, `${file}:${job}`);
+    assert.equal(step.with?.["records-source"], undefined, site);
+    assert.equal(step.with?.["ledger-source"], undefined, site);
+    assert.equal(step.with?.["coordinator-enabled"], undefined, site);
   }
 });
 
-test("the setup action exports no long-lived coordinator credential", () => {
-  const actionPath = ".github/actions/setup-state/action.yml";
-  const source = readFileSync(actionPath, "utf8");
-  const action = parse(source) as {
-    inputs?: Record<string, { default?: unknown }>;
+test("per-target state hydration is slug-scoped while fleet lanes retain discovery", () => {
+  // Hydrating records without a slug pulls every target's records; only the fleet fan-out
+  // needs that, so a new record-hydrating lane must scope itself to its target.
+  const fleetRecordLane = ".github/workflows/target-fanout.yml:target-fanout";
+  const setups = setupStateSites();
+  assert.ok(setups.length > 0, "no setup-state sites found");
+
+  for (const { site, step } of setups) {
+    const hydratesRecords = step.with?.["hydrate-records"] !== "false";
+    const slugScoped = step.with?.["records-repo-slugs"] !== undefined;
+    assert.equal(slugScoped, hydratesRecords && site !== fleetRecordLane, site);
+  }
+
+  for (const { site, step } of setups) {
+    assert.equal(step.with?.["hydrate-state-blobs"], "false", site);
+  }
+});
+
+test("setup-state checks out only the remaining operational git tree", () => {
+  const action = parse(readFileSync(".github/actions/setup-state/action.yml", "utf8")) as {
+    inputs?: Record<string, unknown>;
+    runs?: { steps?: WorkflowStep[] };
   };
-
-  assert.equal(action.inputs?.["coordinator-enabled"]?.default, "false");
-  assert.equal(action.inputs?.["coordinator-url"]?.default, "https://clawsweeper.openclaw.ai");
-  assert.equal(action.inputs?.["coordinator-class"]?.default, "ordinary");
-  assert.doesNotMatch(source, /coordinator-secret|CLAWSWEEPER_WEBHOOK_SECRET/);
-  assert.match(source, /CLAWSWEEPER_STATE_COORDINATOR_ENABLED=\$coordinator_enabled/);
-  assert.match(source, /CLAWSWEEPER_STATE_COORDINATOR_URL=\$STATE_COORDINATOR_URL/);
-  assert.match(source, /CLAWSWEEPER_STATE_COORDINATOR_CLASS=\$\{\{ inputs\.coordinator-class \}\}/);
-});
-
-test("state materializer and apply publishers enable model-guided recovery with the existing Codex key", () => {
-  const expectedKey = "${{ secrets.OPENAI_API_KEY }}";
-  const expectedModel = "${{ secrets.CLAWSWEEPER_MODEL }}";
-  const expectedJobs = [
-    [".github/workflows/state-materializer.yml", "materialize", ["Materialize queued state"]],
-    [".github/workflows/sweep.yml", "apply-proof", ["Generate bound close coverage proofs"]],
-    [
-      ".github/workflows/sweep.yml",
-      "apply-existing",
-      [
-        "Reconcile before apply preselect",
-        "Apply unchanged proposed decisions with checkpoints",
-        "Retry final apply status publication",
-      ],
-    ],
-  ] as const;
-  const byFile = new Map(workflows().map(({ file, workflow }) => [file, workflow]));
-
-  for (const [file, jobName, recoverySteps] of expectedJobs) {
-    const job = byFile.get(file)?.jobs?.[jobName];
-    assert.ok(job, `${file}:${jobName}`);
-    assert.equal(job.env?.CLAWSWEEPER_MODEL_RECOVERY_ENABLED, "1", `${file}:${jobName}`);
-    assert.equal(job.env?.OPENAI_API_KEY, undefined, `${file}:${jobName}: key must be step-scoped`);
-    const setupCodex = job.steps?.find((step) =>
-      step.uses?.endsWith("/.github/actions/setup-codex"),
-    );
-    assert.ok(setupCodex, `${file}:${jobName}: setup-codex`);
-    assert.equal(setupCodex.env?.OPENAI_API_KEY, expectedKey, `${file}:${jobName}`);
-    assert.equal(setupCodex.env?.CLAWSWEEPER_INTERNAL_MODEL, expectedModel, `${file}:${jobName}`);
-    if (jobName !== "apply-proof") {
-      assert.equal(setupCodex["continue-on-error"], true, `${file}:${jobName}: optional setup`);
-    }
-    for (const stepName of recoverySteps) {
-      const step = job.steps?.find((candidate) => candidate.name === stepName);
-      assert.ok(step, `${file}:${jobName}:${stepName}`);
-      assert.equal(step.env?.OPENAI_API_KEY, expectedKey, `${file}:${jobName}:${stepName}`);
-    }
-  }
-  const materializer = byFile.get(".github/workflows/state-materializer.yml")?.jobs?.materialize;
-  const recoveryPublisher = materializer?.steps?.find(
-    (step) => step.name === "Publish materializer recovery action events",
+  assert.equal(action.inputs?.["records-source"], undefined);
+  assert.equal(action.inputs?.["ledger-source"], undefined);
+  assert.equal(action.inputs?.["coordinator-enabled"], undefined);
+  assert.ok(action.inputs?.["hydrate-git-state"]);
+  assert.ok(action.inputs?.["hydrate-records"]);
+  assert.ok(action.inputs?.["records-item-number"]);
+  const snapshot = action.runs?.steps?.find(
+    (step) => step.name === "Resolve canonical record snapshot cache key",
   );
   assert.equal(
-    recoveryPublisher?.env?.CLAWSWEEPER_STATE_REPO_TOKEN,
-    "${{ steps.state-token.outputs.token }}",
+    (snapshot as WorkflowStep & { if?: string })?.if,
+    "${{ inputs.hydrate-records == 'true' && inputs.records-item-number == '' }}",
   );
-  assert.equal(recoveryPublisher?.env?.CLAWSWEEPER_MODEL_RECOVERY_ENABLED, "0");
-  assert.equal(recoveryPublisher?.env?.OPENAI_API_KEY, undefined);
-
-  const sweep = byFile.get(".github/workflows/sweep.yml");
-  const proofPublisher = sweep?.jobs?.["publish-apply-proof-action-ledger"];
-  assert.equal(proofPublisher?.env?.CLAWSWEEPER_MODEL_RECOVERY_ENABLED, "0");
-  const applyEventPublisher = sweep?.jobs?.["apply-existing"]?.steps?.find(
-    (step) => step.name === "Publish apply action events",
+  const exportConfiguration = action.runs?.steps?.find(
+    (step) => step.name === "Export state configuration",
   );
-  assert.equal(applyEventPublisher?.env?.CLAWSWEEPER_MODEL_RECOVERY_ENABLED, "0");
-  assert.equal(applyEventPublisher?.env?.OPENAI_API_KEY, undefined);
-});
-
-test("only the exact-review batch publisher requests priority admission", () => {
-  const prioritySetups: string[] = [];
-  for (const { file, workflow } of workflows()) {
-    for (const [job, definition] of Object.entries(workflow.jobs ?? {})) {
-      for (const step of definition.steps ?? []) {
-        if (isSetupState(step) && step.with?.["coordinator-class"] === "publication_batch") {
-          prioritySetups.push(`${file}:${job}`);
-        }
-      }
-    }
+  assert.match(String(exportConfiguration?.run), /CLAWSWEEPER_STATE_COORDINATOR_ENABLED=1/);
+  const checkout = action.runs?.steps?.find((step) => step.name === "Check out operational state");
+  const sparse = String(checkout?.with?.["sparse-checkout"] ?? "");
+  for (const retained of ["/jobs/", "/results/", "/notifications/", "/apply-report.json"]) {
+    assert.match(sparse, new RegExp(retained.replaceAll("/", "\\/")));
   }
-  assert.deepEqual(prioritySetups, [".github/workflows/exact-review-batch-publish.yml:publish"]);
+  for (const canonical of ["records", "ledger", "assets"]) {
+    assert.doesNotMatch(sparse, new RegExp(`/${canonical}/`));
+  }
 });
 
-test("trusted generated-state mutation steps receive a step-scoped coordinator credential", () => {
+test("all remaining git publishers join setup-state and receive a step-scoped coordinator secret", () => {
+  const patterns = [
+    /repair:publish-main\b/,
+    /\b(?:persist_reconciliation|publish_reconciled_records|publish_changes|publish_status)\b/,
+  ];
   let publishers = 0;
   for (const { file, workflow } of workflows()) {
     for (const [jobName, job] of Object.entries(workflow.jobs ?? {})) {
-      const steps = job.steps ?? [];
-      const setupIndex = steps.findIndex(isSetupState);
-      if (setupIndex >= 0) {
-        assert.equal(
-          job.env?.CLAWSWEEPER_WEBHOOK_SECRET,
-          undefined,
-          `${file}:${jobName}: coordinator credential must not be job-scoped`,
-        );
-      }
-      for (const [index, step] of steps.entries()) {
-        const command = String(step.run || "");
-        if (!publicationEntryPoints.some((pattern) => pattern.test(command))) continue;
+      const setupIndex = (job.steps ?? []).findIndex(isSetupState);
+      for (const [index, step] of (job.steps ?? []).entries()) {
+        if (!patterns.some((pattern) => pattern.test(String(step.run ?? "")))) continue;
         publishers += 1;
-        assert.ok(setupIndex >= 0 && setupIndex < index, `${file}:${jobName}:${step.name}`);
+        const site = `${file}:${jobName}:${step.name}`;
+        assert.ok(setupIndex >= 0 && setupIndex < index, site);
         assert.equal(
-          step.env?.CLAWSWEEPER_WEBHOOK_SECRET,
-          "${{ secrets.CLAWSWEEPER_WEBHOOK_SECRET }}",
-          `${file}:${jobName}:${step.name}`,
+          step.env?.CLAWSWEEPER_WEBHOOK_SECRET ?? step.env?.CLAWSWEEPER_STATE_COORDINATOR_SECRET,
+          workerSecret,
+          site,
         );
       }
     }
   }
-  assert.equal(
-    publishers,
-    36,
-    "new or removed generated-state publication surfaces require an explicit credential audit",
-  );
+  assert.ok(publishers > 0, "no git publishers found");
 });
 
-test("state compaction remains an explicitly separate main-branch writer", () => {
-  const source = readFileSync(join(workflowDirectory, "state-compaction.yml"), "utf8");
-  assert.match(source, /repository: openclaw\/clawsweeper-state/);
-  assert.match(source, /ref: main/);
-  assert.doesNotMatch(source, /\.github\/actions\/setup-state/);
+test("post-side-effect git bookkeeping is non-fatal while durability fences stay strict", () => {
+  const documents = new Map(workflows().map(({ file, workflow }) => [file, workflow]));
+  const step = (file: string, job: string, name: string) => {
+    const found = documents
+      .get(file)
+      ?.jobs?.[job]?.steps?.find((candidate) => candidate.name === name);
+    assert.ok(found, `${file}:${job}:${name}`);
+    return found;
+  };
+
+  for (const [file, job, name] of [
+    [
+      ".github/workflows/failed-review-retry.yml",
+      "retry-failed-reviews",
+      "Publish failed-review retry state",
+    ],
+    [".github/workflows/sweep.yml", "apply-existing", "Retry final apply status publication"],
+  ]) {
+    assert.equal(step(file, job, name)["continue-on-error"], true, `${file}:${job}:${name}`);
+  }
+
+  for (const [file, job, name] of [
+    [
+      ".github/workflows/repair-comment-router.yml",
+      "route-comments",
+      "Commit comment router ledger",
+    ],
+    [".github/workflows/audit.yml", "audit-dashboard", "Commit Audit Health"],
+  ]) {
+    assert.notEqual(step(file, job, name)["continue-on-error"], true, `${file}:${job}:${name}`);
+  }
 });
 
-test("the rollback scans 50 and grants 8 with bounded parallel preparation", () => {
-  const workflow = readFileSync(join(workflowDirectory, "exact-review-batch-publish.yml"), "utf8");
-  const worker = readFileSync("dashboard/wrangler.toml", "utf8");
-  assert.match(workflow, /EXACT_REVIEW_BATCH_MAX_ITEMS: "50"/);
-  assert.match(worker, /EXACT_REVIEW_PUBLICATION_BATCH_SIZE = "8"/);
-  assert.match(worker, /EXACT_REVIEW_PUBLICATION_BATCH_WAIT_MS = "60000"/);
+test("every immutable action-event publisher targets R2 without a state-repo token", () => {
+  const publishers: string[] = [];
+  for (const { file, workflow } of workflows()) {
+    for (const [jobName, job] of Object.entries(workflow.jobs ?? {})) {
+      for (const step of job.steps ?? []) {
+        if (!String(step.run ?? "").includes("publish-action-event-paths")) continue;
+        publishers.push(`${file}:${jobName}:${step.name}`);
+        assert.equal(step.env?.CLAWSWEEPER_WEBHOOK_SECRET, workerSecret);
+        assert.equal(step.env?.QUEUE_URL, workerUrl);
+        assert.doesNotMatch(
+          String(step.run),
+          /repair:publish-main|CLAWSWEEPER_STATE_DIR|--message/,
+        );
+      }
+    }
+  }
+  assert.ok(publishers.length > 0, "no action-event publishers found");
+});
+
+test("retired migration and Git recovery surfaces stay deleted", () => {
+  for (const retired of [
+    ".github/workflows/backfill-worker-records.yml",
+    ".github/workflows/migrate-state-blobs.yml",
+    ".github/workflows/review-record-backfill.yml",
+    ".github/workflows/commit-review.yml",
+    ".github/workflows/live-proof.yml",
+    ".github/workflows/deploy-crawl-remote.yml",
+    ".github/workflows/proof-nudges.yml",
+    ".github/workflows/repair-commit-finding-intake.yml",
+    ".github/workflows/repair-finalize-open-prs.yml",
+    ".github/workflows/state-compaction.yml",
+    ".github/workflows/state-materializer.yml",
+    ".github/workflows/repair-cluster-intake.yml",
+    ".github/workflows/repair-cluster-worker.yml",
+    ".github/workflows/repair-issue-implementation-intake.yml",
+    ".github/workflows/repair-issue-implementation-backfill.yml",
+    ".github/workflows/repair-self-heal.yml",
+    ".github/workflows/repair-conflict-self-heal.yml",
+    ".github/workflows/repair-publish-results.yml",
+    ".github/workflows/automerge-e2e.yml",
+    "src/repair/state-publication-batch.ts",
+    "src/repair/state-materializer.ts",
+    "src/repair/state-compaction.ts",
+    "src/repair/recovery-advisor.ts",
+    "src/repair/live-proof-dispatch-candidates.ts",
+    "src/live-proof/publication.ts",
+  ]) {
+    assert.equal(existsSync(retired), false, retired);
+  }
+});
+
+test("state writers keep the hydrated, installed and built source generation", () => {
+  const documents = new Map(workflows().map(({ file, workflow }) => [file, workflow]));
+  for (const [file, jobName] of [
+    [".github/workflows/audit.yml", "audit-dashboard"],
+    [".github/workflows/failed-review-retry.yml", "retry-failed-reviews"],
+  ] as const) {
+    const steps = documents.get(file)?.jobs?.[jobName]?.steps ?? [];
+    const hydration = steps.findIndex(isSetupState);
+    const build = steps.findIndex((step) => step.uses === "./.github/actions/setup-pnpm");
+    assert.ok(hydration >= 0 && build > hydration, `${file}:${jobName}`);
+    for (const step of steps.slice(build + 1)) {
+      assert.doesNotMatch(
+        String(step.run ?? ""),
+        /^\s*git\s+pull(?:\s|$)/m,
+        `${file}:${step.name}`,
+      );
+    }
+  }
 });
 
 function workflows(): Array<{ file: string; workflow: WorkflowDocument }> {
@@ -199,6 +232,18 @@ function workflows(): Array<{ file: string; workflow: WorkflowDocument }> {
       const file = join(workflowDirectory, name);
       return { file, workflow: parse(readFileSync(file, "utf8")) as WorkflowDocument };
     });
+}
+
+function setupStateSites(): Array<{ site: string; step: WorkflowStep }> {
+  const setups: Array<{ site: string; step: WorkflowStep }> = [];
+  for (const { file, workflow } of workflows()) {
+    for (const [jobName, job] of Object.entries(workflow.jobs ?? {})) {
+      for (const step of job.steps ?? []) {
+        if (isSetupState(step)) setups.push({ site: `${file}:${jobName}`, step });
+      }
+    }
+  }
+  return setups;
 }
 
 function isSetupState(step: WorkflowStep): boolean {

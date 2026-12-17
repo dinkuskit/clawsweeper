@@ -14,8 +14,26 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { resolveSpawnCommand } from "../../dist/command.js";
-import { runCommand, runContainedCommand } from "../../dist/repair/command-runner.js";
+import {
+  ContainedCommandTimeoutError,
+  runCommand,
+  runContainedCommand,
+} from "../../dist/repair/command-runner.js";
 import { mockCommandBinEnv } from "../helpers.ts";
+
+const WRITE_MARKER_AFTER_DELAY_SCRIPT = [
+  'const fs = require("node:fs");',
+  "const [marker, delay] = process.argv.slice(1);",
+  'setTimeout(() => fs.writeFileSync(marker, "escaped"), Number(delay));',
+].join(" ");
+
+const SPAWN_DETACHED_MARKER_SCRIPT = [
+  'const { spawn } = require("node:child_process");',
+  `const child = spawn(process.execPath, ["-e", ${JSON.stringify(WRITE_MARKER_AFTER_DELAY_SCRIPT)}, process.argv[1], "1000"], { detached: true, stdio: "ignore" });`,
+  "child.unref();",
+  'process.kill(process.ppid, "SIGKILL");',
+  "setInterval(() => {}, 1000);",
+].join(" ");
 
 test("runCommand handles validation output larger than Node's sync spawn default", () => {
   const output = runCommand(process.execPath, [
@@ -50,6 +68,64 @@ test("contained commands allow worst-case serialized output within each stream l
   assert.equal(Buffer.byteLength(output), bytesPerStream);
 });
 
+test("contained successful stderr is opt-in for diagnostic consumers", () => {
+  const args = ["-e", 'process.stdout.write("out"); process.stderr.write("err");'];
+  assert.equal(runContainedCommand(process.execPath, args), "out");
+  assert.equal(runContainedCommand(process.execPath, args, { includeStderr: true }), "out\nerr");
+});
+
+for (const namespace of [false, true])
+  test(
+    `contained timeout reaps TERM-resistant descendants before returning (namespace=${namespace})`,
+    { skip: process.platform === "win32" || (namespace && process.platform !== "linux") },
+    (context) => {
+      if (namespace && !linuxValidationNamespacesAvailable()) {
+        context.skip("runner does not provide delegated validation namespaces");
+        return;
+      }
+      const root = mkdtempSync(join(tmpdir(), "clawsweeper-timeout-tree-"));
+      const marker = join(root, "escaped");
+      try {
+        assert.throws(
+          () =>
+            runContainedCommand(
+              process.execPath,
+              [
+                "-e",
+                [
+                  'const { spawn } = require("node:child_process");',
+                  'process.on("SIGTERM", () => {});',
+                  `spawn(process.execPath, ["-e", 'process.on("SIGTERM", () => {}); console.log("descendant ready"); setTimeout(() => require("node:fs").writeFileSync(process.argv[1], "escaped"), 1800);', process.argv[1]], { detached: ${namespace}, stdio: "inherit" });`,
+                  'console.log("tree started");',
+                  "setInterval(() => {}, 1000);",
+                ].join("\n"),
+                marker,
+              ],
+              {
+                timeoutMs: 750,
+                cwd: root,
+                writableRoots: [root],
+                env: {
+                  ...process.env,
+                  ...(namespace ? { CLAWSWEEPER_TEST_FORCE_LINUX_CONTAINMENT: "1" } : {}),
+                },
+              },
+            ),
+          (error: Error) => {
+            assert.ok(error instanceof ContainedCommandTimeoutError);
+            assert.match(error.message, /tree started/);
+            assert.match(error.message, /descendant ready/);
+            return true;
+          },
+        );
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2_000);
+        assert.equal(existsSync(marker), false);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+
 test(
   "contained command overflow force-kills commands that ignore graceful termination",
   { skip: process.platform === "win32" },
@@ -67,9 +143,11 @@ test(
                 'const fs = require("node:fs");',
                 'process.on("SIGTERM", () => {});',
                 'process.stdout.write("x".repeat(128 * 1024));',
-                `setTimeout(() => fs.writeFileSync(${JSON.stringify(marker)}, "escaped"), 750);`,
+                "const marker = process.argv[1];",
+                'setTimeout(() => fs.writeFileSync(marker, "escaped"), 750);',
                 "setInterval(() => {}, 1000);",
               ].join(" "),
+              marker,
             ],
             { maxBuffer: 1024, timeoutMs: 3_000 },
           ),
@@ -186,6 +264,54 @@ test(
 );
 
 test(
+  "Linux containment gives private directories new writable storage and keeps /tmp read-only",
+  { skip: process.platform !== "linux" },
+  (context) => {
+    if (!linuxValidationNamespacesAvailable()) {
+      context.skip("runner does not provide delegated validation namespaces");
+      return;
+    }
+    const root = mkdtempSync(join(tmpdir(), "clawsweeper-private-directory-"));
+    const privateDirectory = `/tmp/clawsweeper-private-${process.pid}`;
+    try {
+      const output = runContainedCommand(
+        process.execPath,
+        [
+          "-e",
+          [
+            'const fs = require("node:fs");',
+            "const [privateDirectory] = process.argv.slice(1);",
+            "const metadata = fs.lstatSync(privateDirectory);",
+            "if (!metadata.isDirectory() || metadata.uid !== process.geteuid()) process.exit(70);",
+            "if ((metadata.mode & 0o777) !== 0o700) process.exit(71);",
+            'fs.writeFileSync(privateDirectory + "/lock", "held");',
+            "try { fs.mkdirSync('/tmp/clawsweeper-not-private'); process.exit(72); }",
+            "catch (error) { if (!['EACCES', 'EPERM', 'EROFS'].includes(error.code)) throw error; }",
+            'process.stdout.write("private");',
+          ].join("\n"),
+          privateDirectory,
+        ],
+        {
+          cwd: root,
+          env: {
+            ...process.env,
+            CLAWSWEEPER_TEST_FORCE_LINUX_CONTAINMENT: "1",
+          },
+          privateDirectories: [privateDirectory],
+          timeoutMs: 3_000,
+          writableRoots: [root],
+        },
+      );
+
+      assert.equal(output, "private");
+      assert.equal(existsSync(privateDirectory), false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
   "Linux containment protects namespace init from target termination",
   { skip: process.platform !== "linux" },
   (context) => {
@@ -198,28 +324,15 @@ test(
     try {
       assert.throws(
         () =>
-          runContainedCommand(
-            process.execPath,
-            [
-              "-e",
-              [
-                'const { spawn } = require("node:child_process");',
-                `const child = spawn(process.execPath, ["-e", ${JSON.stringify(`setTimeout(() => require("node:fs").writeFileSync(${JSON.stringify(marker)}, "escaped"), 1000);`)}], { detached: true, stdio: "ignore" });`,
-                "child.unref();",
-                'process.kill(process.ppid, "SIGKILL");',
-                "setInterval(() => {}, 1000);",
-              ].join(" "),
-            ],
-            {
-              cwd: root,
-              env: {
-                ...process.env,
-                CLAWSWEEPER_TEST_FORCE_LINUX_CONTAINMENT: "1",
-              },
-              timeoutMs: 250,
-              writableRoots: [root],
+          runContainedCommand(process.execPath, ["-e", SPAWN_DETACHED_MARKER_SCRIPT, marker], {
+            cwd: root,
+            env: {
+              ...process.env,
+              CLAWSWEEPER_TEST_FORCE_LINUX_CONTAINMENT: "1",
             },
-          ),
+            timeoutMs: 250,
+            writableRoots: [root],
+          }),
         /command timed out after 250ms/,
       );
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1_250);
@@ -298,7 +411,10 @@ test(
           "server = socket.socket()",
           "server.bind(('127.0.0.1', 0))",
           "server.listen(1)",
-          "pathlib.Path(sys.argv[1]).write_text(str(server.getsockname()[1]))",
+          "port_file = pathlib.Path(sys.argv[1])",
+          "pending = port_file.with_suffix('.pending')",
+          "pending.write_text(str(server.getsockname()[1]))",
+          "pending.replace(port_file)",
           "connection, _address = server.accept()",
           "pathlib.Path(sys.argv[2]).write_text('accepted')",
           "connection.close()",
@@ -314,6 +430,7 @@ test(
       }
       assert.equal(existsSync(portFile), true);
       const port = Number(readFileSync(portFile, "utf8"));
+      assert.ok(port > 0, "expected the host listener's assigned port");
       const output = runContainedCommand(
         process.execPath,
         [

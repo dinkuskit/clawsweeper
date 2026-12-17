@@ -1,0 +1,81 @@
+import { resolve } from "node:path";
+import { boolArg, itemNumbersArg, numberArg, stringArg, type Args } from "./clawsweeper-args.js";
+import { DEFAULT_BACKFILL_REVIEW_AGE_MINUTES, DEFAULT_CODEX_MODEL } from "./clawsweeper-policy.js";
+import { rejectRetiredCodexProfileArgs } from "./command.js";
+import type { createReviewPlanning } from "./clawsweeper-review-planning.js";
+import type { RepositoryProfile } from "./repository-profiles.js";
+import { coverageTrackedItemIdsFromManifest } from "./review-coverage-manifest.js";
+
+type PlanCandidates = ReturnType<typeof createReviewPlanning>["planCandidates"];
+type PlanCommandDependencies = {
+  defaultBatchSize: number;
+  defaultItemsDir: () => string;
+  defaultShardCount: number;
+  planCandidates: PlanCandidates;
+  repoFromArgs: (args: Args) => RepositoryProfile;
+  reviewPolicyHash: (options: { model?: string; sandboxMode?: string }) => string;
+  targetProfile: () => RepositoryProfile;
+};
+
+export function createPlanCommand(dependencies: PlanCommandDependencies): (args: Args) => void {
+  return (args) => {
+    dependencies.repoFromArgs(args);
+    const itemsDir = resolve(stringArg(args.items_dir, dependencies.defaultItemsDir()));
+    const batchSize = numberArg(args.batch_size, dependencies.defaultBatchSize);
+    const maxPages = numberArg(args.max_pages, 250);
+    const shardCount = numberArg(args.shard_count, dependencies.defaultShardCount);
+    const minimumActiveShards = numberArg(args.min_active_shards, 0);
+    const minimumBackfillReviewAgeMs =
+      numberArg(args.min_backfill_review_age_minutes, DEFAULT_BACKFILL_REVIEW_AGE_MINUTES) *
+      60 *
+      1000;
+    const itemNumbers = itemNumbersArg(args.item_numbers, args.item_number);
+    const hasItemNumbersInput = typeof args.item_numbers === "string" && args.item_numbers.trim();
+    const hotIntake = boolArg(args.hot_intake);
+    const model = stringArg(args.codex_model, DEFAULT_CODEX_MODEL);
+    rejectRetiredCodexProfileArgs(
+      args,
+      "item reviews; set the CLAWSWEEPER_REASONING_EFFORT and CLAWSWEEPER_SERVICE_TIER repository variables",
+    );
+    const sandboxMode = stringArg(args.codex_sandbox, "read-only");
+    const reviewPolicy = dependencies.reviewPolicyHash({
+      model,
+      sandboxMode,
+    });
+    const coverageManifest = stringArg(args.coverage_tracked_items_manifest, "").trim();
+    const coverageTrackedItemIds = coverageManifest
+      ? coverageTrackedItemIdsFromManifest(
+          resolve(coverageManifest),
+          dependencies.targetProfile().slug,
+        )
+      : undefined;
+    const planOptions: Parameters<PlanCandidates>[0] = {
+      batchSize,
+      maxPages,
+      shardCount,
+      itemsDir,
+      reviewPolicy,
+      minimumActiveShards,
+      minimumBackfillReviewAgeMs,
+      scheduledReadOnlyAdvisory: boolArg(args.scheduled_read_only_advisory),
+      ...(coverageTrackedItemIds ? { coverageTrackedItemIds } : {}),
+    };
+    if (hasItemNumbersInput || itemNumbers.length > 0) planOptions.itemNumbers = itemNumbers;
+    if (hotIntake) planOptions.hotIntake = true;
+    const plan = dependencies.planCandidates(planOptions);
+    console.log(
+      JSON.stringify(
+        {
+          ...plan,
+          reviewPolicy,
+          matrix: plan.shards.map((shard) => ({
+            shard: shard.shard,
+            item_numbers: shard.itemNumbers.join(",") || "none",
+          })),
+        },
+        null,
+        2,
+      ),
+    );
+  };
+}

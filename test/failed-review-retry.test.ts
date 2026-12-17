@@ -1,18 +1,41 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import test from "node:test";
+import childProcess, { execFileSync, spawnSync, type SpawnSyncReturns } from "node:child_process";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import test, { type TestContext } from "node:test";
+import { parse } from "yaml";
 
 import {
   enforceExpectedIssueSourceRevisionForTest,
-  failedReviewRetryEligibilityForTest,
-  itemSourceRevisionSha256ForTest,
-  isInfrastructureFailedReviewForTest,
+  main,
   preserveFailedReviewRetryMetadataForTest,
   reviewRetryActionNeedsItemEventForTest,
 } from "../dist/clawsweeper.js";
-import { tmpPrefix, withMockGh, workPlanCandidateReport } from "./helpers.ts";
+import { itemSourceRevisionSha256 } from "../dist/clawsweeper-source-revision.js";
+import {
+  failedReviewRetryEligibility,
+  isInfrastructureFailedReview,
+} from "../dist/clawsweeper-record-metadata.js";
+import {
+  tmpPrefix,
+  withMockGh,
+  withHangingGh,
+  withReviewRecord,
+  workPlanCandidateReport,
+} from "./helpers.ts";
+import { readAllSpooledActionEvents } from "../dist/action-ledger.js";
 
 function execClawsweeperSync(args: string[]): void {
   execFileSync(process.execPath, args, {
@@ -49,6 +72,30 @@ Codex review failed: timeout.
 `;
 }
 
+test("corrupt failed review records are skipped without blocking later eligible retries", () => {
+  const valid = withReviewRecord(failedReviewReport(), {
+    decision: "keep_open",
+    closeReason: "none",
+    summary: "Codex review failed: timeout.",
+  });
+  const corrupt = valid.replace(/^review_record: \{/m, "review_record: {broken");
+  assert.equal(isInfrastructureFailedReview(corrupt), false);
+  const results = [corrupt, valid].map((markdown) =>
+    failedReviewRetryEligibility({
+      markdown,
+      liveState: "open",
+      liveHeadSha: "abc123def456",
+      now: Date.parse("2026-07-10T16:00:00Z"),
+      maxAttempts: 3,
+      cooldownMs: 0,
+    }),
+  );
+  assert.deepEqual(
+    results.map((result) => result.action),
+    ["skipped_non_infrastructure_failure", "planned_failed_review_retry"],
+  );
+});
+
 function failedIssueRetryFixture(root: string, number: number) {
   const itemsDir = join(root, "items");
   const reportPath = join(root, "failed-review-retry-report.json");
@@ -71,7 +118,7 @@ function failedIssueRetryFixture(root: string, number: number) {
     comments: 0,
     pull_request: null,
   };
-  const sourceRevision = itemSourceRevisionSha256ForTest(issue, []);
+  const sourceRevision = itemSourceRevisionSha256(issue, []);
   mkdirSync(itemsDir, { recursive: true });
   writeFileSync(
     itemPath,
@@ -114,12 +161,11 @@ if (path.endsWith("/dispatches") && args.includes("POST")) {
 `;
 }
 
-function runFailedIssueRetry(
+function failedIssueRetryArgs(
   fixture: ReturnType<typeof failedIssueRetryFixture>,
   extraArgs: string[] = [],
-): void {
-  execClawsweeperSync([
-    "dist/clawsweeper.js",
+): string[] {
+  return [
     "retry-failed-reviews",
     "--target-repo",
     "openclaw/openclaw",
@@ -132,7 +178,156 @@ function runFailedIssueRetry(
     "--report-path",
     fixture.reportPath,
     ...extraArgs,
-  ]);
+  ];
+}
+
+function runFailedIssueRetry(
+  fixture: ReturnType<typeof failedIssueRetryFixture>,
+  extraArgs: string[] = [],
+): void {
+  execClawsweeperSync(["dist/clawsweeper.js", ...failedIssueRetryArgs(fixture, extraArgs)]);
+}
+
+test("failed review retry records the producer run URL before and after dispatch", () => {
+  const root = realpathSync(mkdtempSync(tmpPrefix));
+  const fixture = failedIssueRetryFixture(join(root, "records", "openclaw-openclaw"), 4350);
+  const dispatchPath = join(root, "dispatched");
+  const outputRoot = join(root, "ledger-output");
+  try {
+    for (const entry of ["dist", "config", "package.json"]) {
+      cpSync(entry, join(root, entry), { recursive: true });
+    }
+    symlinkSync(resolve("node_modules"), join(root, "node_modules"), "dir");
+    mkdirSync(outputRoot);
+    withMockGh(
+      root,
+      issueRetryGhMock(
+        fixture.issue,
+        `const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(dispatchPath)}, "dispatched"); process.exit(0);`,
+      ),
+      () => {
+        const result = spawnSync(
+          process.execPath,
+          [join(root, "dist", "clawsweeper.js"), ...failedIssueRetryArgs(fixture)],
+          {
+            encoding: "utf8",
+            env: {
+              ...process.env,
+              CLAWSWEEPER_ACTION_LEDGER_FORCE: "1",
+              CLAWSWEEPER_ACTION_LEDGER_DISABLED: "0",
+              CLAWSWEEPER_ACTION_LEDGER_OUTPUT_ROOT: outputRoot,
+              CLAWSWEEPER_ACTION_LEDGER_PARTITION_DATE: "2026-09-04",
+              CLAWSWEEPER_ACTION_LEDGER_INVOCATION: "retry-fixture",
+              CLAWSWEEPER_CRABFLEET_AGENT_TOKEN: "",
+              GITHUB_REPOSITORY: "openclaw/clawsweeper",
+              GITHUB_RUN_ID: "123456",
+              GITHUB_RUN_ATTEMPT: "1",
+              GITHUB_WORKFLOW: "fixture",
+              GITHUB_WORKFLOW_REF: "",
+              GITHUB_JOB: "retry",
+              GITHUB_SHA: "abc123",
+            },
+          },
+        );
+        assert.equal(result.status, 0, result.stderr);
+      },
+    );
+    assert.equal(readFileSync(dispatchPath, "utf8"), "dispatched");
+    assert.equal(
+      JSON.parse(readFileSync(fixture.reportPath, "utf8"))[0].action,
+      "dispatched_failed_review_retry",
+    );
+    const events = readAllSpooledActionEvents(root).filter(
+      (event) => event.subject.number === fixture.number,
+    );
+    assert.deepEqual(events.map((event) => event.action.status).sort(), ["dispatched", "started"]);
+    for (const event of events) {
+      assert.ok(event.evidence);
+      assert.deepEqual(
+        event.evidence.filter((entry) => entry.run_url).map((entry) => entry.run_url),
+        ["https://github.com/openclaw/clawsweeper/actions/runs/123456"],
+      );
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+async function runFailedIssueRetryAtDispatchDeadline(
+  t: TestContext,
+  fixture: ReturnType<typeof failedIssueRetryFixture>,
+  dispatchCountPath: string,
+  outcome: "timeout" | "accepted",
+  maxRuntimeMs: number,
+): Promise<void> {
+  const previousEnv = process.env;
+  let nowMs = Date.now();
+  const clock = t.mock.method(Date, "now", () => nowMs);
+  const reads = t.mock.method(childProcess, "execFileSync", (command: string, args: string[]) => {
+    assert.equal(command, "gh");
+    assert.equal(args[0], "api");
+    nowMs += 100;
+    const endpoint = args[1];
+    if (endpoint === `repos/openclaw/openclaw/issues/${fixture.number}`) {
+      return JSON.stringify(fixture.issue);
+    }
+    if (endpoint?.startsWith(`repos/openclaw/openclaw/issues/${fixture.number}/comments`)) {
+      return JSON.stringify(args.includes("--slurp") ? [[]] : []);
+    }
+    assert.equal(endpoint, "repos/openclaw/clawsweeper");
+    return "main";
+  });
+  const dispatch = t.mock.method(
+    childProcess,
+    "spawnSync",
+    (command: string, args: string[], options: { timeout?: number }): SpawnSyncReturns<string> => {
+      assert.equal(command, "gh");
+      assert.ok(args.includes("repos/openclaw/clawsweeper/dispatches"));
+      assert.ok(args.includes("POST"));
+      assert.ok(
+        args.includes(`client_payload[expected_source_revision]=${fixture.sourceRevision}`),
+      );
+      assert.ok(typeof options.timeout === "number" && options.timeout > 0);
+      const checkpoint = JSON.parse(readFileSync(fixture.statePath, "utf8"));
+      assert.equal(checkpoint.status, "dispatching");
+      assert.equal(checkpoint.attempts, 0);
+      assert.equal(checkpoint.revision, fixture.sourceRevision);
+      assert.match(
+        readFileSync(fixture.itemPath, "utf8"),
+        /^failed_review_retry_status: dispatching$/m,
+      );
+      const count = existsSync(dispatchCountPath)
+        ? Number(readFileSync(dispatchCountPath, "utf8"))
+        : 0;
+      writeFileSync(dispatchCountPath, String(count + 1));
+      nowMs += options.timeout;
+      return {
+        pid: 1,
+        output: [null, "", ""],
+        stdout: "",
+        stderr: "",
+        status: outcome === "accepted" ? 0 : null,
+        signal: outcome === "accepted" ? null : "SIGTERM",
+        ...(outcome === "timeout"
+          ? { error: Object.assign(new Error("dispatch timed out"), { code: "ETIMEDOUT" }) }
+          : {}),
+      };
+    },
+  );
+  // Charge only virtual command time: host scheduling must not choose whether
+  // this fixture reaches dispatch. The real owner still checkpoints and classifies it.
+  process.env = { ...previousEnv, GH_BIN: "gh", GH_BIN_ARGS: "[]" };
+  syncBuiltinESMExports();
+  try {
+    await main(failedIssueRetryArgs(fixture, ["--max-runtime-ms", String(maxRuntimeMs)]));
+    assert.equal(dispatch.mock.callCount(), 1);
+  } finally {
+    reads.mock.restore();
+    dispatch.mock.restore();
+    syncBuiltinESMExports();
+    clock.mock.restore();
+    process.env = previousEnv;
+  }
 }
 
 test("failed review retry aggregates large healthy scans without item receipts", () => {
@@ -146,9 +341,9 @@ test("failed review retry eligibility requires infrastructure failure and matchi
   const markdown = failedReviewReport();
   const now = Date.parse("2026-06-05T20:00:00Z");
 
-  assert.equal(isInfrastructureFailedReviewForTest(markdown), true);
+  assert.equal(isInfrastructureFailedReview(markdown), true);
   assert.deepEqual(
-    failedReviewRetryEligibilityForTest({
+    failedReviewRetryEligibility({
       markdown,
       liveState: "open",
       liveHeadSha: "abc123def456",
@@ -168,7 +363,7 @@ test("failed review retry eligibility requires infrastructure failure and matchi
     },
   );
   assert.equal(
-    failedReviewRetryEligibilityForTest({
+    failedReviewRetryEligibility({
       markdown,
       liveState: "open",
       liveHeadSha: "def456abc123",
@@ -179,7 +374,7 @@ test("failed review retry eligibility requires infrastructure failure and matchi
     "skipped_stale_head",
   );
   assert.equal(
-    failedReviewRetryEligibilityForTest({
+    failedReviewRetryEligibility({
       markdown: failedReviewReport({ review_status: "complete" }),
       liveState: "open",
       liveHeadSha: "abc123def456",
@@ -189,7 +384,7 @@ test("failed review retry eligibility requires infrastructure failure and matchi
     }).action,
     "skipped_not_failed_review",
   );
-  const uncertain = failedReviewRetryEligibilityForTest({
+  const uncertain = failedReviewRetryEligibility({
     markdown: failedReviewReport({
       failed_review_retry_status: "dispatching",
       failed_review_retry_count: 0,
@@ -209,7 +404,7 @@ test("failed review retry eligibility requires infrastructure failure and matchi
 
 test("failed review retry does not redispatch locked or closed no-action items", () => {
   const now = Date.parse("2026-07-10T16:00:00Z");
-  const locked = failedReviewRetryEligibilityForTest({
+  const locked = failedReviewRetryEligibility({
     markdown: failedReviewReport({
       number: 64319,
       type: "issue",
@@ -232,7 +427,7 @@ test("failed review retry does not redispatch locked or closed no-action items",
     },
   );
 
-  const closed = failedReviewRetryEligibilityForTest({
+  const closed = failedReviewRetryEligibility({
     markdown: failedReviewReport({ number: 3050 }),
     liveState: "closed",
     now,
@@ -260,7 +455,7 @@ test("failed issue reviews retry at a matching live source revision", () => {
     cooldownMs: 45 * 60 * 1000,
   };
 
-  assert.deepEqual(failedReviewRetryEligibilityForTest(options), {
+  assert.deepEqual(failedReviewRetryEligibility(options), {
     repo: "openclaw/openclaw",
     number: 4242,
     action: "planned_failed_review_retry",
@@ -270,14 +465,14 @@ test("failed issue reviews retry at a matching live source revision", () => {
     attempts: 0,
   });
   assert.equal(
-    failedReviewRetryEligibilityForTest({
+    failedReviewRetryEligibility({
       ...options,
       liveSourceRevision: "new-source-revision",
     }).action,
     "skipped_stale_revision",
   );
   assert.equal(
-    failedReviewRetryEligibilityForTest({
+    failedReviewRetryEligibility({
       ...options,
       markdown: failedReviewReport({
         type: "issue",
@@ -288,7 +483,7 @@ test("failed issue reviews retry at a matching live source revision", () => {
     "skipped_missing_report_revision",
   );
   assert.equal(
-    failedReviewRetryEligibilityForTest({
+    failedReviewRetryEligibility({
       ...options,
       markdown: failedReviewReport({
         type: "issue",
@@ -303,7 +498,7 @@ test("failed issue reviews retry at a matching live source revision", () => {
     "skipped_retry_cooldown",
   );
   assert.equal(
-    failedReviewRetryEligibilityForTest({
+    failedReviewRetryEligibility({
       ...options,
       markdown: failedReviewReport({
         type: "issue",
@@ -369,7 +564,66 @@ test("failed review retry eligibility treats Codex rate limits as infrastructure
     ].join("\n"),
   );
 
-  assert.equal(isInfrastructureFailedReviewForTest(markdown), true);
+  assert.equal(isInfrastructureFailedReview(markdown), true);
+});
+
+test("failed review retry matches only the provider model-capacity diagnostic", () => {
+  const retryOptions = {
+    liveState: "open",
+    liveHeadSha: "abc123def456",
+    now: Date.parse("2026-06-05T20:00:00Z"),
+    maxAttempts: 2,
+    cooldownMs: 45 * 60 * 1000,
+  };
+  const capacity = failedReviewReport().replace(
+    "Codex worker timed out after 600000ms with ETIMEDOUT.",
+    "Codex final output did not end with its newline frame. ERROR: Selected model is at capacity. Please try a different model.",
+  );
+  assert.equal(isInfrastructureFailedReview(capacity), true);
+  assert.equal(
+    failedReviewRetryEligibility({ markdown: capacity, ...retryOptions }).action,
+    "planned_failed_review_retry",
+  );
+
+  // Reports carry the item title in front matter and in the heading; even the full
+  // provider diagnostic as a title must not make a permanent failure retryable.
+  for (const title of ["Selected model is at capacity", "Service is at capacity"]) {
+    const titled = failedReviewReport({ title })
+      .replace("Render work plans", title)
+      .replace("Codex review failed: timeout.", "Codex review failed: codex execution failed.")
+      .replace("- **failure reason:** timeout", "- **failure reason:** codex execution failed")
+      .replace("Codex worker timed out after 600000ms with ETIMEDOUT.", "Codex execution failed.");
+    assert.match(titled, new RegExp(`^title: .*${title}`, "m"));
+    assert.match(titled, new RegExp(`^# .*${title}`, "m"));
+    assert.equal(isInfrastructureFailedReview(titled), false, title);
+    assert.equal(
+      failedReviewRetryEligibility({ markdown: titled, ...retryOptions }).action,
+      "skipped_non_infrastructure_failure",
+      title,
+    );
+  }
+});
+
+test("failed review retry eligibility treats checkout inspection failures as infrastructure", () => {
+  const markdown = failedReviewReport({ review_checkout_inspection_failed: true })
+    .replace("Codex review failed: timeout.", "Codex review failed: codex execution failed.")
+    .replace(
+      "Codex worker timed out after 600000ms with ETIMEDOUT.",
+      "Read-only checkout inspection failed before model review.",
+    );
+
+  assert.equal(isInfrastructureFailedReview(markdown), true);
+  assert.equal(
+    failedReviewRetryEligibility({
+      markdown,
+      liveState: "open",
+      liveHeadSha: "abc123def456",
+      now: Date.parse("2026-06-05T20:00:00Z"),
+      maxAttempts: 2,
+      cooldownMs: 45 * 60 * 1000,
+    }).action,
+    "planned_failed_review_retry",
+  );
 });
 
 test("failed review retry eligibility treats model access failures as terminal", () => {
@@ -386,9 +640,9 @@ test("failed review retry eligibility treats model access failures as terminal",
       ].join("\n"),
     );
 
-  assert.equal(isInfrastructureFailedReviewForTest(markdown), false);
+  assert.equal(isInfrastructureFailedReview(markdown), false);
   assert.equal(
-    failedReviewRetryEligibilityForTest({
+    failedReviewRetryEligibility({
       markdown,
       liveState: "open",
       liveHeadSha: "abc123def456",
@@ -398,6 +652,19 @@ test("failed review retry eligibility treats model access failures as terminal",
     }).action,
     "skipped_non_infrastructure_failure",
   );
+});
+
+test("failed review retry eligibility rejects ambiguous terminal-failure metadata", () => {
+  const markdown = failedReviewReport().replace(
+    "review_status: failed",
+    [
+      "review_status: failed",
+      "review_terminal_failure: false",
+      "review_terminal_failure: false",
+    ].join("\n"),
+  );
+
+  assert.equal(isInfrastructureFailedReview(markdown), false);
 });
 
 test("failed review retry ignores terminal-looking text outside dedicated evidence", () => {
@@ -410,7 +677,7 @@ test("failed review retry ignores terminal-looking text outside dedicated eviden
     ].join("\n"),
   );
 
-  assert.equal(isInfrastructureFailedReviewForTest(markdown), true);
+  assert.equal(isInfrastructureFailedReview(markdown), true);
 });
 
 test("failed review retry ignores terminal-looking text injected into rendered evidence", () => {
@@ -422,7 +689,7 @@ test("failed review retry ignores terminal-looking text injected into rendered e
     ].join("\n"),
   );
 
-  assert.equal(isInfrastructureFailedReviewForTest(markdown), true);
+  assert.equal(isInfrastructureFailedReview(markdown), true);
 });
 
 test("failed review retry eligibility enforces cooldown and max attempts per head", () => {
@@ -439,7 +706,7 @@ test("failed review retry eligibility enforces cooldown and max attempts per hea
   });
 
   assert.equal(
-    failedReviewRetryEligibilityForTest({
+    failedReviewRetryEligibility({
       markdown: recent,
       liveState: "open",
       liveHeadSha: "abc123def456",
@@ -450,7 +717,7 @@ test("failed review retry eligibility enforces cooldown and max attempts per hea
     "skipped_retry_cooldown",
   );
   assert.equal(
-    failedReviewRetryEligibilityForTest({
+    failedReviewRetryEligibility({
       markdown: exhausted,
       liveState: "open",
       liveHeadSha: "abc123def456",
@@ -485,7 +752,7 @@ test("failed issue retry dispatch binds the expected source revision", () => {
       comments: 0,
       pull_request: null,
     };
-    const sourceRevision = itemSourceRevisionSha256ForTest(issue, []);
+    const sourceRevision = itemSourceRevisionSha256(issue, []);
     mkdirSync(itemsDir, { recursive: true });
     writeFileSync(
       join(itemsDir, "4343.md"),
@@ -574,9 +841,10 @@ process.exit(1);
     assert.equal(report[0]?.revision, sourceRevision);
     const dispatch = JSON.parse(readFileSync(dispatchPath, "utf8")) as string[];
     assert.ok(dispatch.includes("repos/openclaw/clawsweeper/dispatches"));
-    assert.ok(dispatch.includes("event_type=clawsweeper_target_sweep"));
+    assert.ok(dispatch.includes("event_type=clawsweeper_item"));
     assert.ok(dispatch.includes(`client_payload[expected_source_revision]=${sourceRevision}`));
-    assert.ok(dispatch.includes("client_payload[source_revision_requeue_count]=0"));
+    assert.ok(dispatch.includes("client_payload[source_action]=failed_review_shard_recovery"));
+    assert.ok(dispatch.includes("client_payload[item_kind]=issue"));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -587,11 +855,31 @@ test("failed issue retry bounds a hung GitHub fetch and flushes its report", () 
   const fixture = failedIssueRetryFixture(root, 4344);
   const maxRuntimeMs = 2_200;
   try {
-    const startedAt = Date.now();
-    withMockGh(root, "setTimeout(() => {}, 10_000);", () => {
-      runFailedIssueRetry(fixture, ["--max-runtime-ms", String(maxRuntimeMs)]);
+    const attempted = join(root, "gh-started");
+    const timing = join(root, "elapsed.json");
+    // Keep the real CLI, command timeout and report flush. Measure the retry
+    // operation after module loading, before Node writes its coverage profile.
+    const preload = join(root, "measure-retry.mjs");
+    writeFileSync(
+      preload,
+      `import ${JSON.stringify(pathToFileURL(resolve("dist/clawsweeper-runtime.js")).href)};
+import {writeFileSync} from "node:fs";
+const start = performance.now();
+process.once("beforeExit", () => writeFileSync(${JSON.stringify(timing)}, JSON.stringify(performance.now() - start)));`,
+    );
+    withHangingGh(root, attempted, () => {
+      execFileSync(process.execPath, [
+        "--import",
+        pathToFileURL(preload).href,
+        "dist/clawsweeper.js",
+        ...failedIssueRetryArgs(fixture, ["--max-runtime-ms", String(maxRuntimeMs)]),
+      ]);
     });
-    assert.ok(Date.now() - startedAt < 4_000, "hung gh exceeded the retry runtime bound");
+    assert.equal(readFileSync(attempted, "utf8"), "attempted\n");
+    assert.ok(
+      JSON.parse(readFileSync(timing, "utf8")) < 4_000,
+      "hung gh exceeded the retry runtime bound",
+    );
     const report = JSON.parse(readFileSync(fixture.reportPath, "utf8")) as Array<{
       number: number;
       action: string;
@@ -610,7 +898,7 @@ test("failed issue retry bounds a hung GitHub fetch and flushes its report", () 
   }
 });
 
-test("failed issue retry leaves an ambiguous dispatch unconsumed and prevents a duplicate", () => {
+test("failed issue retry leaves an ambiguous dispatch unconsumed and prevents a duplicate", async (t) => {
   const root = mkdtempSync(tmpPrefix);
   const fixture = failedIssueRetryFixture(root, 4345);
   const originalMarkdown = readFileSync(fixture.itemPath, "utf8");
@@ -622,11 +910,7 @@ const count = fs.existsSync(counter) ? Number(fs.readFileSync(counter, "utf8")) 
 fs.writeFileSync(counter, String(count + 1));
 `;
   try {
-    withMockGh(
-      root,
-      issueRetryGhMock(fixture.issue, `${incrementDispatchCount}\nsetTimeout(() => {}, 10_000);`),
-      () => runFailedIssueRetry(fixture, ["--max-runtime-ms", "2200"]),
-    );
+    await runFailedIssueRetryAtDispatchDeadline(t, fixture, dispatchCountPath, "timeout", 2_200);
 
     const firstReport = JSON.parse(readFileSync(fixture.reportPath, "utf8")) as Array<{
       action: string;
@@ -677,7 +961,7 @@ fs.writeFileSync(counter, String(count + 1));
   }
 });
 
-test("failed issue retry records dispatch success before later eligibility checks", () => {
+test("failed issue retry records dispatch success before later eligibility checks", async (t) => {
   const root = mkdtempSync(tmpPrefix);
   const fixture = failedIssueRetryFixture(root, 4346);
   const originalMarkdown = readFileSync(fixture.itemPath, "utf8");
@@ -689,14 +973,7 @@ const count = fs.existsSync(counter) ? Number(fs.readFileSync(counter, "utf8")) 
 fs.writeFileSync(counter, String(count + 1));
 `;
   try {
-    withMockGh(
-      root,
-      issueRetryGhMock(
-        fixture.issue,
-        `${incrementDispatchCount}\nsetTimeout(() => process.exit(0), 1300);`,
-      ),
-      () => runFailedIssueRetry(fixture, ["--max-runtime-ms", "4000"]),
-    );
+    await runFailedIssueRetryAtDispatchDeadline(t, fixture, dispatchCountPath, "accepted", 4_000);
     const firstReport = JSON.parse(readFileSync(fixture.reportPath, "utf8")) as Array<{
       action: string;
       reason?: string;
@@ -828,7 +1105,7 @@ test("definite failed dispatch clears uncertainty without consuming the retry at
     assert.match(markdown, /^failed_review_retry_status: dispatch_failed$/m);
     assert.match(markdown, /^failed_review_retry_count: 0$/m);
     assert.equal(
-      failedReviewRetryEligibilityForTest({
+      failedReviewRetryEligibility({
         markdown,
         liveState: "open",
         liveSourceRevision: fixture.sourceRevision,
@@ -882,21 +1159,25 @@ test("expected issue source revision aborts drift and writes a requeue marker", 
   }
 });
 
-test("sweep workflow forwards source revision and bounds drift requeue", () => {
-  const workflow = readFileSync(".github/workflows/sweep.yml", "utf8");
-
-  assert.match(workflow, /EXPECTED_SOURCE_REVISION:.*client_payload\.expected_source_revision/);
-  assert.match(workflow, /--expected-source-revision "\$EXPECTED_SOURCE_REVISION"/);
-  assert.match(
-    workflow,
-    /requeue-source-revision-drift:\r?\n\s+name: Requeue source-revision drift/,
+test("automatic retries retain their issue pin in exact queue execution", () => {
+  const jobs = parse(readFileSync(".github/workflows/sweep.yml", "utf8")).jobs as Record<
+    string,
+    { steps?: Array<{ id?: string; run?: string; env?: Record<string, string> }> }
+  >;
+  const steps = Object.values(jobs).flatMap((job) => job.steps ?? []);
+  const review = steps.find((step) => step.id === "review-exact-event-item");
+  assert.equal(
+    review?.env?.EXPECTED_SOURCE_REVISION,
+    "${{ fromJSON(steps.claim-exact-review-queue.outputs.decision).expectedSourceRevision || '' }}",
   );
-  assert.match(workflow, /name: review-source-revision-mismatch-\$\{\{ matrix\.shard \}\}/);
-  assert.match(workflow, /requeue-source-revision-drift:[\s\S]*?contents: write/);
-  assert.match(workflow, /review:[\s\S]*?permissions:\r?\n\s+contents: read/);
-  assert.match(workflow, /\[ "\$REQUEUE_COUNT" -ge 1 \]/);
-  assert.match(workflow, /expected_source_revision: \$expected_source_revision/);
-  assert.match(workflow, /source_revision_requeue_count: "1"/);
+  assert.ok(review?.run?.includes('--expected-source-revision "$EXPECTED_SOURCE_REVISION"'));
+  assert.ok(review?.run?.includes('echo "source_revision_changed=true" >> "$GITHUB_OUTPUT"'));
+  const noop = steps.filter((step) =>
+    step.env?.SCHEDULED_SEMANTIC_NOOP?.includes(
+      "steps.review-exact-event-item.outputs.source_revision_changed == 'true'",
+    ),
+  );
+  assert.ok(noop.length > 0);
 });
 
 test("failed retry metadata survives a repeated failure at the same revision", () => {

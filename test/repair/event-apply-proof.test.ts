@@ -427,6 +427,7 @@ test("exact event proof requeues only the guarded legacy tuple-less artifact pat
 
   assert.equal(legacy.legacyTuplelessReviewLease, true);
   assert.equal(newerVerdict.legacyTuplelessReviewLease, false);
+  assert.equal(newerVerdict.disposition, "unproven");
   assert.equal(
     eventApplyRequeueLatestExpected({
       disposition: legacy.disposition,
@@ -443,6 +444,35 @@ test("exact event proof requeues only the guarded legacy tuple-less artifact pat
     }),
     false,
   );
+});
+
+test("exact event proof supersedes only one explicitly verified newer durable tuple", () => {
+  const verified = eventApplyAction({
+    number: 42,
+    action: "skipped_stale_review_comment_sync",
+    reason:
+      "live durable review tuple is newer than the local report: comment lease=9200, report lease=9100",
+    newerReviewTupleVerified: true,
+  });
+  assert.equal(exactEventApplyProof([verified], 42).disposition, "superseded");
+
+  for (const actions of [
+    [
+      eventApplyAction({
+        number: 42,
+        action: "skipped_stale_review_comment_sync",
+        newerReviewTupleVerified: false,
+      }),
+    ],
+    [verified, eventApplyAction({ number: 42, action: "skipped_runtime_budget" })],
+    [verified, eventApplyAction({ number: 43, action: "kept_open" })],
+    [
+      verified,
+      eventApplyAction({ number: 42, action: "review_comment_synced", durableReviewSynced: true }),
+    ],
+  ]) {
+    assert.equal(exactEventApplyProof(actions, 42).disposition, "unproven");
+  }
 });
 
 test("guarded-open proof rejects mismatches, extra results, and transient skips", () => {
@@ -541,4 +571,96 @@ test("verified source drift overrides an earlier durable sync", () => {
 
   assert.equal(verified.disposition, "source_drift");
   assert.equal(unverified.disposition, "unproven");
+});
+
+test("a verified blocked publication proves guarded open without claiming a complete review", () => {
+  const fallback = eventApplyAction({
+    number: 1059,
+    action: "kept_open",
+    commentMutationOccurred: true,
+    guardedOpenStateVerified: true,
+  });
+  const proof = exactEventApplyProof([fallback], 1059, "kept_open");
+  assert.equal(proof.guardedOpenAction, "kept_open");
+  assert.equal(proof.syncedCount, 0);
+  assert.equal(proof.terminalCount, 0);
+  assert.equal(proof.activeReviewLeaseRetryAt, null);
+  for (const unverified of [
+    { ...fallback, commentMutationOccurred: false },
+    { ...fallback, guardedOpenStateVerified: false },
+    { ...fallback, action: "review_comment_synced" },
+  ]) {
+    assert.equal(exactEventApplyProof([unverified], 1059, "kept_open").guardedOpenAction, null);
+  }
+  assert.equal(
+    exactEventApplyProof([fallback], 1059, "review_comment_synced").guardedOpenAction,
+    null,
+  );
+  assert.equal(exactEventApplyProof([fallback], 1060, "kept_open").guardedOpenAction, null);
+  assert.equal(
+    exactEventApplyProof([fallback, fallback], 1059, "kept_open").guardedOpenAction,
+    null,
+  );
+});
+
+test("oversized policy no-op requires one exact retained proposal and a typed refusal", () => {
+  for (const reason of ["comments_only", "close_gate_disabled", "close_reason_disabled"]) {
+    const action = eventApplyAction({
+      number: 42,
+      action: "kept_open",
+      oversizedClosePolicyDeferred: reason,
+    });
+    const proof = exactEventApplyProof([action], 42, "proposed_close");
+    assert.equal(proof.disposition, "terminal_policy_noop");
+    assert.equal(proof.guardedOpenAction, null);
+    assert.equal(proof.syncedCount, 0);
+    assert.equal(proof.terminalCount, 0);
+    for (const actions of [
+      [action, action],
+      [{ ...action, number: 43 }],
+      [{ ...action, action: "skipped_runtime_budget" }],
+    ])
+      assert.equal(exactEventApplyProof(actions, 42, "proposed_close").disposition, "unproven");
+    assert.equal(exactEventApplyProof([action], 42, "kept_open").disposition, "unproven");
+    assert.equal(
+      exactEventApplyProof([{ ...action, commentMutationOccurred: true }], 42, "proposed_close")
+        .disposition,
+      "unproven",
+    );
+  }
+  for (const reason of [undefined, "dry_run", "unknown", true, ["comments_only"]]) {
+    const action = eventApplyAction({
+      number: 42,
+      action: "kept_open",
+      oversizedClosePolicyDeferred: reason,
+    });
+    assert.equal(exactEventApplyProof([action], 42, "proposed_close").disposition, "unproven");
+  }
+});
+
+test("a policy hold requires its own proof, live open state and one matching stored action", () => {
+  const hold = eventApplyAction({
+    number: 42,
+    action: "kept_open",
+    guardedOpenStateVerified: true,
+    closePolicyHoldVerified: true,
+  });
+  const proof = exactEventApplyProof([hold], 42, "kept_open");
+  assert.equal(proof.guardedOpenAction, "kept_open");
+  assert.equal(proof.syncedCount, 0);
+  assert.equal(proof.terminalCount, 0);
+  for (const entry of [
+    { ...hold, closePolicyHoldVerified: false },
+    { ...hold, guardedOpenStateVerified: false },
+    { ...hold, action: "skipped_invalid_decision" },
+  ]) {
+    assert.equal(exactEventApplyProof([entry], 42, "kept_open").guardedOpenAction, null);
+  }
+  assert.equal(exactEventApplyProof([hold], 43, "kept_open").guardedOpenAction, null);
+  assert.equal(exactEventApplyProof([hold], 42, "proposed_close").guardedOpenAction, null);
+  assert.equal(exactEventApplyProof([hold, hold], 42, "kept_open").guardedOpenAction, null);
+  assert.equal(
+    eventApplyAction({ closePolicyHoldVerified: "true" }).closePolicyHoldVerified,
+    false,
+  );
 });

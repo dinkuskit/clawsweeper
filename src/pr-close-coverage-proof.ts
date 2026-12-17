@@ -1,9 +1,10 @@
-import { codexLoginConfig, codexModelArgs } from "./codex-env.js";
-import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { requireRecord, requireString } from "./value-coerce.js";
+import { runAgentProcess } from "./agent-runner.js";
+import { codexLoginConfig } from "./codex-env.js";
+import { sha256 } from "./content-hash.js";
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { codexEnv } from "./codex-env.js";
-import { runCodexProcess } from "./codex-process.js";
 import { safeOutputTail, truncateText } from "./clawsweeper-text.js";
 
 export type PrCloseCoverageProofModelDecision = "covered" | "keep_open";
@@ -32,6 +33,8 @@ export interface PrCloseCoverageProofPullRequestView {
   body: string;
   updatedAt: string | null;
   headSha?: string | null;
+  /** Obsolescence proof must cover this exact current default-branch revision. */
+  mainSha?: string;
   comments: unknown[];
   commentsTruncated: boolean;
 }
@@ -88,40 +91,6 @@ const PR_CLOSE_COVERAGE_PROOF_ENVELOPE_KEYS = new Set([
   "proof",
 ]);
 const PR_CLOSE_COVERAGE_PROOF_SNAPSHOT_KEYS = new Set(["number", "snapshotSha256"]);
-const PR_CLOSE_COVERAGE_PROOF_GENERIC_WORDS = new Set([
-  "a",
-  "an",
-  "and",
-  "b",
-  "behavior",
-  "candidate",
-  "carries",
-  "carry",
-  "close",
-  "cover",
-  "covered",
-  "covering",
-  "covers",
-  "fix",
-  "fixed",
-  "fixes",
-  "forward",
-  "from",
-  "includes",
-  "intent",
-  "it",
-  "pr",
-  "proposed",
-  "same",
-  "source",
-  "support",
-  "supported",
-  "supports",
-  "that",
-  "the",
-  "this",
-  "work",
-]);
 
 export function parsePrCloseCoverageProofModelResult(
   value: unknown,
@@ -157,12 +126,12 @@ export function normalizedPrCloseCoverageProofModelResult(
     reason: proof.reason.trim(),
   };
   if (normalizedProof.decision !== "covered") return normalizedProof;
-  if (prCloseCoverageProofHasConcreteCloseEvidence(normalizedProof)) return normalizedProof;
+  if (prCloseCoverageProofHasRequiredCloseFields(normalizedProof)) return normalizedProof;
   return {
     ...normalizedProof,
     decision: "keep_open",
     reason: `model PR close coverage proof was incomplete: ${
-      normalizedProof.reason || "missing concrete coverage proof"
+      normalizedProof.reason || "missing required coverage proof fields"
     }`,
   };
 }
@@ -198,33 +167,28 @@ export function formatPrCloseCoverageProofDetailList(values: readonly string[]):
   return values.map((value) => `  - ${value}`).join("\n");
 }
 
-export function prCloseCoverageProofStateText(
-  covering: Pick<PrCloseCoverageProofPullRequestView, "mergedAt">,
-): string {
-  return covering.mergedAt ? `merged at ${covering.mergedAt}` : "still open as the covering PR";
-}
-
 export function prCloseCoverageProofCandidateCanClose(
   covering: Pick<PrCloseCoverageProofPullRequestView, "state" | "mergedAt">,
 ): boolean {
   return covering.state === "open" || Boolean(covering.mergedAt);
 }
 
-export function summarizePrCloseCoverageProofPullRequest(
-  pull: PrCloseCoverageProofPullRequestView,
-): string {
-  const body = compactPrCloseCoverageProofText(pull.body);
-  const bodyText = body ? ` Body: ${body}` : "";
-  const commentText = pull.comments.length
-    ? ` Comments hydrated: ${pull.comments.length}${pull.commentsTruncated ? " (truncated)" : ""}.`
-    : "";
-  return `#${pull.number} ${pull.title}.${bodyText}${commentText}`;
-}
-
 function stringifyPrCloseCoverageProofPromptJson(value: unknown, space?: number): string {
   const serialized = JSON.stringify(value, null, space);
   // These JSON payloads live inside Markdown fences, so untrusted backticks must stay escaped.
   return (serialized ?? "null").replace(/`/g, "\\u0060");
+}
+
+function prCloseCoverageProofReportMarkdown(markdown: string): string {
+  const match = markdown.match(/^(---\r?\n)([\s\S]*?)(\r?\n---(?:\r?\n|$))/);
+  if (!match) return markdown.trim();
+  const frontMatter = (match[2] ?? "")
+    .split(/\r?\n/)
+    .filter((line) => !/^(?:automation_item_updated_at|labels_synced_at)\s*:/.test(line))
+    .join("\n");
+  return `${match[1] ?? "---\n"}${frontMatter}${match[3] ?? "\n---\n"}${markdown.slice(
+    match[0].length,
+  )}`.trim();
 }
 
 export function buildPrCloseCoverageProofPrompt(options: {
@@ -236,6 +200,13 @@ export function buildPrCloseCoverageProofPrompt(options: {
 }): string {
   return [
     options.promptTemplate.trimEnd(),
+    ...(options.covering.mainSha
+      ? [
+          "",
+          `This is an obsolete-fix proposal. Personally inspect PR A's complete diff and the current default-branch source and tests at ${options.covering.mainSha}. PR B must be merged and reachable from that revision.`,
+          "Path changes, deleted filenames, age, a workaround, and fixing a related issue only nominate this check. Return keep_open unless every useful behavior, requested scope, regression test and unresolved human hold is accounted for by current source or an explicit authorized human decision. A useful additional regression test is material even when runtime code converged. Cite the checked source revision, files and invariant coverage in coveredWork. Missing source or incomplete history means keep_open.",
+        ]
+      : []),
     "",
     "Candidate relationship signal snippets:",
     "```json",
@@ -244,7 +215,9 @@ export function buildPrCloseCoverageProofPrompt(options: {
     "",
     "PR A source report JSON string:",
     "```json",
-    stringifyPrCloseCoverageProofPromptJson(options.reportMarkdown.trim()),
+    stringifyPrCloseCoverageProofPromptJson(
+      prCloseCoverageProofReportMarkdown(options.reportMarkdown),
+    ),
     "```",
     "",
     "Current PR title, body, and comments:",
@@ -263,7 +236,7 @@ export function buildPrCloseCoverageProofPrompt(options: {
 export function prCloseCoverageProofPromptSha256(
   options: Parameters<typeof buildPrCloseCoverageProofPrompt>[0],
 ): string {
-  return createHash("sha256").update(buildPrCloseCoverageProofPrompt(options)).digest("hex");
+  return sha256(buildPrCloseCoverageProofPrompt(options));
 }
 
 export function runPrCloseCoverageProofModel(options: {
@@ -276,6 +249,7 @@ export function runPrCloseCoverageProofModel(options: {
   mkdirSync(options.runtime.workDir, { recursive: true });
   const prefix = `${options.source.number}-${options.covering.number}`;
   const outputPath = join(options.runtime.workDir, `${prefix}.model.json`);
+  rmSync(join(options.runtime.workDir, `${prefix}.prompt.md`), { force: true });
   const prompt = buildPrCloseCoverageProofPrompt({
     source: options.source,
     covering: options.covering,
@@ -283,20 +257,25 @@ export function runPrCloseCoverageProofModel(options: {
     relationshipSignalSnippets: options.relationshipSignalSnippets,
     promptTemplate: options.runtime.promptTemplate,
   });
-  writeFileSync(join(options.runtime.workDir, `${prefix}.prompt.md`), prompt, "utf8");
-  if (existsSync(outputPath)) unlinkSync(outputPath);
-  const codexConfig = [
-    `model_reasoning_effort="${options.runtime.reasoningEffort}"`,
-    codexLoginConfig(),
-    'approval_policy="never"',
-  ];
+  // workDir doubles as the uploaded proof-artifact tree, whose downstream
+  // validator only admits N-M.proof.json plus manifest.json — scratch files
+  // must never survive a successful proof run.
+  const readValidatedOutputAndCleanUp = (): PrCloseCoverageProofModelResult => {
+    const proof = readPrCloseCoverageProofModelOutput(outputPath);
+    rmSync(outputPath);
+    return proof;
+  };
+  const codexConfig = [codexLoginConfig(), 'approval_policy="never"'];
   if (options.runtime.serviceTier) {
-    codexConfig.splice(1, 0, `service_tier="${options.runtime.serviceTier}"`);
+    codexConfig.unshift(`service_tier="${options.runtime.serviceTier}"`);
   }
-  const result = runCodexProcess({
-    args: [
-      "exec",
-      ...codexModelArgs(options.runtime.model),
+  const result = runAgentProcess({
+    scanSource: { kind: "prompt" },
+    label: `pr-close-coverage-${options.source.number}-${options.covering.number}`,
+    prompt,
+    model: options.runtime.model,
+    reasoningEffort: options.runtime.reasoningEffort,
+    codexExtraArgs: [
       ...codexConfig.flatMap((config) => ["-c", config]),
       "-C",
       options.runtime.rootDir,
@@ -310,7 +289,6 @@ export function runPrCloseCoverageProofModel(options: {
     ],
     cwd: options.runtime.rootDir,
     env: codexEnv({ ghToken: options.runtime.ghToken }),
-    input: prompt,
     timeoutMs: options.runtime.timeoutMs,
   });
   if (result.error) {
@@ -323,7 +301,7 @@ export function runPrCloseCoverageProofModel(options: {
   if (result.status !== 0) {
     if (existsSync(outputPath)) {
       try {
-        return readPrCloseCoverageProofModelOutput(outputPath);
+        return readValidatedOutputAndCleanUp();
       } catch (error) {
         throw new Error(
           `Codex PR close coverage proof failed for #${options.source.number} with exit ${
@@ -331,6 +309,7 @@ export function runPrCloseCoverageProofModel(options: {
           } and wrote invalid JSON or schema-invalid output to ${outputPath}: ${
             error instanceof Error ? error.message : String(error)
           }.\n${safeOutputTail(result.stderr) || safeOutputTail(result.stdout) || "No output."}`,
+          { cause: error },
         );
       }
     }
@@ -343,7 +322,7 @@ export function runPrCloseCoverageProofModel(options: {
   if (!existsSync(outputPath)) {
     throw new Error(`Codex PR close coverage proof did not write ${outputPath}.`);
   }
-  return readPrCloseCoverageProofModelOutput(outputPath);
+  return readValidatedOutputAndCleanUp();
 }
 
 export function prCloseCoverageProofEnvelopePath(
@@ -363,7 +342,7 @@ export function prCloseCoverageProofEnvelopePath(
 export function prCloseCoverageProofSnapshotSha256(
   pullRequest: PrCloseCoverageProofPullRequestView,
 ): string {
-  return createHash("sha256").update(JSON.stringify(pullRequest)).digest("hex");
+  return sha256(JSON.stringify(pullRequest));
 }
 
 export function createPrCloseCoverageProofEnvelope(options: {
@@ -518,45 +497,18 @@ export function readPrCloseCoverageProofModelOutput(
   );
 }
 
-function prCloseCoverageProofHasConcreteCloseEvidence(
+// A `covered` decision must fill every field the close comment needs. The model
+// alone judges whether the covered work is concrete enough.
+function prCloseCoverageProofHasRequiredCloseFields(
   proof: PrCloseCoverageProofModelResult,
 ): boolean {
   return (
-    proof.sourceSummary.trim().length > 0 &&
-    proof.coveringSummary.trim().length > 0 &&
+    proof.sourceSummary.length > 0 &&
+    proof.coveringSummary.length > 0 &&
     proof.coveredWork.length > 0 &&
-    proof.coveredWork.some(prCloseCoverageProofCoveredWorkIsConcrete) &&
     proof.uniqueSourceWork.length === 0 &&
-    proof.reason.trim().length > 0
+    proof.reason.length > 0
   );
-}
-
-function prCloseCoverageProofCoveredWorkIsConcrete(value: string): boolean {
-  const normalized = value.trim().toLowerCase();
-  if (!normalized) return false;
-  const words = normalized.match(/\b[a-z0-9][a-z0-9'-]*\b/g) ?? [];
-  if (words.length < 4) return false;
-  const concreteWords = words
-    .map((word) => word.replace(/'s$/, ""))
-    .filter((word) => !PR_CLOSE_COVERAGE_PROOF_GENERIC_WORDS.has(word));
-  if (concreteWords.length < 2) return false;
-  if (
-    /\b(?:touch(?:es|ed)?|chang(?:es|ed|ing)|modif(?:ies|ied)|updates?|mentions?|references?)\b.*\b(?:same|nearby|related|shared)\b.*\b(?:file|files|package|module|area|code|path|component|discussion)\b/.test(
-      normalized,
-    )
-  ) {
-    return false;
-  }
-  return /\b(?:behavior|intent|review concern|fix(?:es|ed)?|handling|support|validation|proof|guard|route|transport|proxy|bypass|loopback|embeddings?|restart|drain|legacy|config)\b/.test(
-    normalized,
-  );
-}
-
-function requireRecord(value: unknown, path: string): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error(`${path} must be an object`);
-  }
-  return value as Record<string, unknown>;
 }
 
 function parseProofSnapshotBinding(
@@ -597,6 +549,7 @@ function requireSha256(value: unknown, path: string): string {
   return digest;
 }
 
+// Coverage-proof diagnostics retain their "had unexpected keys" wording.
 function rejectUnexpectedKeys(
   record: Record<string, unknown>,
   allowed: ReadonlySet<string>,
@@ -606,11 +559,6 @@ function rejectUnexpectedKeys(
   if (unexpected.length) {
     throw new Error(`${path} had unexpected keys: ${unexpected.join(", ")}`);
   }
-}
-
-function requireString(value: unknown, path: string): string {
-  if (typeof value !== "string") throw new Error(`${path} must be a string`);
-  return value;
 }
 
 function requireStringArray(value: unknown, path: string): string[] {

@@ -1,14 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import {
-  hasDeterministicSecuritySignal,
-  hasSecuritySignalText,
-  parseArgs,
-  parseSimpleYaml,
-  renderPrompt,
-  validateJob,
-} from "../../dist/repair/lib.js";
+import { parseArgs } from "../../dist/repair/lib.js";
+import { isSecurityLabel } from "../../dist/repair/security-signals.js";
 
 test("parseArgs ignores package-manager double dash separators", () => {
   assert.deepEqual(parseArgs(["--", "jobs/openclaw/inbox/example.md"]), {
@@ -21,68 +15,28 @@ test("parseArgs ignores package-manager double dash separators", () => {
   });
 });
 
-test("renderPrompt loads tracked repair prompt templates", () => {
-  const prompt = renderPrompt(
-    {
-      raw: "---\nrepo: openclaw/clawsweeper\ncluster_id: smoke\nmode: autonomous\nrefs:\n  - 1\n---\nRepair smoke.",
-      frontmatter: {
-        repo: "openclaw/clawsweeper",
-        cluster_id: "smoke",
-        mode: "autonomous",
-        refs: [1],
-      },
-    },
-    "autonomous",
-  );
-  assert.match(prompt, /## Job file/);
-  assert.match(prompt, /Repair smoke\./);
-});
-
-test("validateJob rejects unknown canonical job intents", () => {
-  const frontmatter = parseSimpleYaml(`repo: openclaw/openclaw
-cluster_id: smoke
-mode: autonomous
-job_intent: surprise
-allowed_actions:
-  - comment
-candidates:
-  - "#1"
-`);
-  assert.deepEqual(validateJob({ frontmatter }), ["unsupported job_intent: surprise"]);
-});
-
-test("security signal detection ignores non-security advisory wording", () => {
-  assert.equal(
-    hasSecuritySignalText(
-      "pnpm lint:tmp:dynamic-import-warts (advisory-only; no new run-loop.ts advisory)",
-    ),
-    false,
-  );
-});
-
-test("security signal detection keeps explicit security advisory wording", () => {
-  assert.equal(hasSecuritySignalText("security advisory triage for GHSA-1234-5678-abcd"), true);
-  assert.equal(hasSecuritySignalText("CVE-2026-12345 is routed to the security lane"), true);
-  assert.equal(hasSecuritySignalText({ name: "security:sensitive" }), true);
-});
-
-test("deterministic security signals ignore prose credential wording", () => {
-  assert.equal(
-    hasDeterministicSecuritySignal({
-      comments: [
-        "Current main's Codex credential reader types expose codexHome, platform, and execSync, but no allowKeychainPrompt.",
-      ],
-    }),
-    false,
-  );
-});
-
-test("deterministic security signals accept labels and structured ClawSweeper markers", () => {
-  assert.equal(hasDeterministicSecuritySignal({ labels: ["security:sensitive"] }), true);
-  assert.equal(
-    hasDeterministicSecuritySignal({
-      comments: ["<!-- clawsweeper-security:security-sensitive item=123 sha=abc -->"],
-    }),
-    true,
-  );
+test("security signals recognize only the seven exact owner labels", () => {
+  const labels = [
+    "security",
+    "security-sensitive",
+    "security sensitive",
+    "type: security",
+    "type:security",
+    "kind: security",
+    "kind:security",
+  ];
+  for (const label of labels) {
+    assert.equal(isSecurityLabel(label), true, label);
+    assert.equal(isSecurityLabel(` ${label.toUpperCase()} `), true, label);
+  }
+  for (const label of [
+    "security:sensitive",
+    "security/internal",
+    "type: security review",
+    "insecurity",
+    "security advisory triage for GHSA-1234-5678-abcd",
+    "CVE-2026-12345 is routed to the security lane",
+  ]) {
+    assert.equal(isSecurityLabel(label), false, label);
+  }
 });

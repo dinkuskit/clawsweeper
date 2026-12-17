@@ -1,0 +1,225 @@
+name: Automatically reconcile exact-review dead letters
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      max_targets:
+        description: "Maximum canonical targets to inspect (1-100)"
+        required: false
+        type: string
+        default: "100"
+      max_recoveries:
+        description: "Maximum fresh review recoveries (0-10)"
+        required: false
+        type: string
+        default: "10"
+      execute:
+        description: "Resolve terminal rows and enqueue safe fresh reviews"
+        required: false
+        type: boolean
+        default: false
+      force_unchanged:
+        description: "Explicitly reset unchanged parked-review retry budgets"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: exact-review-dead-letter-operator
+  cancel-in-progress: false
+
+permissions:
+  actions: write
+  contents: read
+  issues: read
+  pull-requests: read
+
+jobs:
+  reconcile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: exact-review-operator
+    env:
+      EXACT_REVIEW_QUEUE_URL: ${{ vars.CLAWSWEEPER_EXACT_REVIEW_QUEUE_URL || 'https://clawsweeper.openclaw.ai' }}
+      CLAWSWEEPER_APP_CLIENT_ID: Iv23liOECG0slfuhz093
+      EXACT_REVIEW_DLQ_ARTIFACT: exact-review-dlq-reconcile
+    steps:
+      - name: Establish reconciliation deadline
+        run: |
+          deadline_ms="$(( $(date +%s) * 1000 + 13 * 60 * 1000 ))"
+          echo "EXACT_REVIEW_RECONCILE_DEADLINE_MS=$deadline_ms" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          filter: blob:none
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "24.22.1"
+
+      - name: Restore permanent queued-run zombie state
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          artifact_dir=.artifacts/exact-review-dlq
+          mkdir -p "$artifact_dir"
+          # GitHub returns HTTP 500 with an empty body for this repository's unfiltered
+          # artifact listing, so look the reconcile artifact up by its exact name.
+          response="$RUNNER_TEMP/exact-review-dlq-artifacts.http"
+          listing="$RUNNER_TEMP/exact-review-dlq-artifacts.json"
+          gh_exit=0
+          gh api --include -X GET "repos/${GITHUB_REPOSITORY}/actions/artifacts" \
+            -f name="$EXACT_REVIEW_DLQ_ARTIFACT" -F per_page=100 \
+            > "$response" 2> "$response.stderr" || gh_exit=$?
+          status="$(awk 'NR == 1 && /^HTTP\// { print $2 }' "$response")"
+          if [[ -z "$status" ]]; then
+            echo "::error::Listing ${EXACT_REVIEW_DLQ_ARTIFACT} artifacts got no HTTP response (gh exit ${gh_exit}: $(tr -d '\r' < "$response.stderr" | paste -sd ' ' -))" >&2
+            exit 1
+          fi
+          awk 'body { print; next } { sub(/\r$/, "") } $0 == "" { body = 1 }' "$response" > "$listing"
+          if [[ ! "$status" =~ ^2[0-9][0-9]$ ]]; then
+            detail="empty body"
+            if [[ -s "$listing" ]]; then detail="$(head -c 300 "$listing" | tr -d '\r' | paste -sd ' ' -)"; fi
+            echo "::error::Listing ${EXACT_REVIEW_DLQ_ARTIFACT} artifacts returned HTTP ${status} (${detail})" >&2
+            exit 1
+          fi
+          if [[ ! -s "$listing" ]]; then
+            echo "::error::Listing ${EXACT_REVIEW_DLQ_ARTIFACT} artifacts returned HTTP ${status} with an empty body" >&2
+            exit 1
+          fi
+          if ! artifact_id="$(jq -r --arg name "$EXACT_REVIEW_DLQ_ARTIFACT" '
+            if (.artifacts | type) != "array" then error("no artifacts array") else
+              [.artifacts[] | select(.expired == false) | select(.name == $name)]
+              | sort_by(.created_at) | reverse | .[0].id // empty
+            end' "$listing")"; then
+            echo "::error::Listing ${EXACT_REVIEW_DLQ_ARTIFACT} artifacts returned HTTP ${status} with an unreadable artifact list" >&2
+            exit 1
+          fi
+          if [ -z "$artifact_id" ]; then
+            echo "no prior reconcile artifact; using checked-in zombie seed"
+            exit 0
+          fi
+          archive="$RUNNER_TEMP/exact-review-dlq-prior.zip"
+          gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}/zip" > "$archive"
+          entry="$(unzip -Z1 "$archive" | awk '/(^|\/)stuck-queued-zombies\.json$/ { print; exit }')"
+          if [ -z "$entry" ]; then
+            echo "prior reconcile artifact has no queued-run zombie state; using checked-in seed"
+            exit 0
+          fi
+          unzip -p "$archive" "$entry" > "$artifact_dir/prior-stuck-queued-zombies.json"
+          echo "restored queued-run zombie state from artifact ${artifact_id}"
+
+      - name: Remediate demonstrably stuck queued runs
+        id: remediate
+        continue-on-error: true
+        env:
+          EXECUTE: ${{ github.event_name == 'schedule' && 'true' || github.event.inputs.execute }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          args=(
+            --repository "$GITHUB_REPOSITORY"
+            --zombie-state .artifacts/exact-review-dlq/prior-stuck-queued-zombies.json
+            --zombie-output .artifacts/exact-review-dlq/stuck-queued-zombies.json
+            --output .artifacts/exact-review-dlq/stuck-queued-runs.json
+          )
+          if [[ "$EXECUTE" == "true" ]]; then
+            args+=(--execute)
+          fi
+          node scripts/stuck-queued-run-remediation.mjs "${args[@]}"
+
+      - name: Verify live recovery guards
+        run: |
+          set -euo pipefail
+          source scripts/control-plane-curl.sh
+          expected_deploy_sha="$(git rev-parse HEAD)"
+          live_deploy_sha="$(control_plane_curl --fail --silent --show-error "$EXACT_REVIEW_QUEUE_URL/api/health" | jq -er '.deployment_sha')"
+          if [[ "$live_deploy_sha" != "$expected_deploy_sha" ]]; then
+            if ! [[ "$live_deploy_sha" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "Live Worker returned an invalid deployment revision; refusing unguarded reconciliation" >&2
+              exit 1
+            fi
+            git fetch --no-tags --depth=1 origin "$live_deploy_sha"
+            expected_guard_blob="$(git rev-parse "${expected_deploy_sha}:dashboard/exact-review-queue.ts")"
+            live_guard_blob="$(git rev-parse "${live_deploy_sha}:dashboard/exact-review-queue.ts")"
+            if [[ "$live_guard_blob" != "$expected_guard_blob" ]]; then
+              echo "Live Worker deployment $live_deploy_sha has incompatible recovery guards; refusing unguarded reconciliation" >&2
+              exit 1
+            fi
+          fi
+
+      - name: Reconcile closed, duplicate, and recoverable dead letters
+        env:
+          CLAWSWEEPER_WEBHOOK_SECRET: ${{ secrets.EXACT_REVIEW_OPERATOR_SECRET }}
+          CLAWSWEEPER_APP_PRIVATE_KEY: ${{ secrets.CLAWSWEEPER_APP_PRIVATE_KEY }}
+          EXACT_REVIEW_TARGET_TOKEN_MODE: github-app
+          GITHUB_TOKEN: ${{ github.token }}
+          MAX_TARGETS: ${{ github.event.inputs.max_targets || '100' }}
+          MAX_RECOVERIES: ${{ github.event.inputs.max_recoveries || '10' }}
+          EXECUTE: ${{ github.event_name == 'schedule' && 'true' || github.event.inputs.execute }}
+        run: |
+          set -euo pipefail
+          args=(
+            --action reconcile
+            --max-targets "$MAX_TARGETS"
+            --max-recoveries "$MAX_RECOVERIES"
+            --output .artifacts/exact-review-dlq/inventory.json
+          )
+          if [[ "$EXECUTE" == "true" ]]; then
+            args+=(--execute)
+          fi
+          node scripts/exact-review-dead-letter-operator.mjs "${args[@]}"
+
+      - name: Reconcile terminal and open parked reviews
+        env:
+          CLAWSWEEPER_WEBHOOK_SECRET: ${{ secrets.EXACT_REVIEW_OPERATOR_SECRET }}
+          CLAWSWEEPER_APP_PRIVATE_KEY: ${{ secrets.CLAWSWEEPER_APP_PRIVATE_KEY }}
+          EXACT_REVIEW_TARGET_TOKEN_MODE: github-app
+          GITHUB_TOKEN: ${{ github.token }}
+          MAX_TARGETS: ${{ github.event.inputs.max_targets || '100' }}
+          EXECUTE: ${{ github.event_name == 'schedule' && 'true' || github.event.inputs.execute }}
+          FORCE_UNCHANGED: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.force_unchanged || 'false' }}
+        run: |
+          set -euo pipefail
+          args=(
+            --action reconcile-parked
+            --max-targets "$MAX_TARGETS"
+            --max-recoveries 5
+            --output .artifacts/exact-review-dlq/parked-reviews.json
+          )
+          if [[ "$EXECUTE" == "true" ]]; then
+            args+=(--execute)
+          fi
+          if [[ "$FORCE_UNCHANGED" == "true" ]]; then
+            args+=(--force-unchanged)
+          fi
+          node scripts/exact-review-dead-letter-operator.mjs "${args[@]}"
+
+      - name: Fail if queued-run remediation failed
+        if: ${{ always() && steps.remediate.outcome == 'failure' }}
+        run: |
+          echo "Queued-run remediation failed after dead-letter reconciliation completed" >&2
+          exit 1
+
+      - name: Upload sanitized inventory
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          # One fixed name keeps the next run's exact-name lookup possible; a re-run
+          # attempt replaces its own run's artifact instead of failing on the name.
+          name: ${{ env.EXACT_REVIEW_DLQ_ARTIFACT }}
+          overwrite: true
+          path: |
+            .artifacts/exact-review-dlq/inventory.json
+            .artifacts/exact-review-dlq/parked-reviews.json
+            .artifacts/exact-review-dlq/stuck-queued-runs.json
+            .artifacts/exact-review-dlq/stuck-queued-zombies.json
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 14

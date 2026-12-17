@@ -1,0 +1,581 @@
+import type { RequiredDocsSources } from "./issue-docs-close-evidence.js";
+import { type Args } from "./clawsweeper-args.js";
+import type { MergeRiskLabelName } from "./clawsweeper-policy.js";
+import type {
+  ApplyCloseGuardBlock,
+  AcquiredReviewStartLease,
+  ActionTaken,
+  ApplyActionLedger,
+  ApplyKind,
+  ApplyLedgerItem,
+  ApplyMutationAttempt,
+  ApplyResult,
+  AuthorPrBudgetApplyGate,
+  AuthorPrBudgetApplyState,
+  BulkFilerRepositoryPermissionCache,
+  CanonicalPullRequestCommentSyncBlock,
+  CloseReason,
+  Decision,
+  ExactReviewQueueAuthority,
+  FeatureShowcase,
+  ImpactLabelName,
+  IssueAdvisoryLabelState,
+  Item,
+  ItemContext,
+  ItemKind,
+  MaturityLabelName,
+  MutationRunner,
+  OverallCorrectness,
+  PrCloseCoverageProofGateBlock,
+  PrCloseCoverageProofGateResult,
+  PrCloseCoverageRuntimeBudget,
+  PrRating,
+  PrStatusLabelKind,
+  PullRequestClosePromotion,
+  RealBehaviorProof,
+  ReportEntry,
+  ReviewCommentRenderOptions,
+  ReviewStartStatusCommentResult,
+  SecurityReview,
+  StalePullRequestReviewHead,
+  TriagePriority,
+} from "./clawsweeper-types.js";
+import { type PrCloseCoverageProofRuntime } from "./pr-close-coverage-proof.js";
+import { type RepositoryProfile } from "./repository-profiles.js";
+import type { LiveReadGeneration, LiveReadOptions } from "./live-read-generation.js";
+import type { CloseAppliedCommentResult } from "./clawsweeper-review-comment-publication.js";
+
+export interface CreateApplyDecisionWorkflowDependencies {
+  abandonedPrApplyBlockReasonSafe: (
+    number: number,
+    item: Pick<Item, "createdAt" | "labels">,
+  ) => string | null;
+  actionLedgerItemKey: (item: Pick<Item, "repo" | "number">) => string;
+  activeApplyMutationRunner: MutationRunner | null;
+  addIssueLabel: (number: number, label: string, onMutation?: () => void) => void;
+  beginIssueLabelMutationBatch: (number: number) => void;
+  applyAuthorPrBudgetStateToReport: (markdown: string, state: AuthorPrBudgetApplyState) => string;
+  applyBlockingProtectedLabels: (
+    labels: readonly string[],
+    closeReason: unknown,
+    item?: Pick<Item, "repo" | "kind">,
+  ) => string[];
+  applyClosedUnmergedCanonicalBlockedReport: (
+    markdown: string,
+    block: PrCloseCoverageProofGateBlock,
+    canonicalNumber: number,
+  ) => string;
+  applyKindArg: (value: string | boolean | string[] | undefined) => ApplyKind;
+  ApplyMutationReviewGuardError: new (reason: string) => Error;
+  applyPrCloseCoverageProofBlockedReport: (
+    markdown: string,
+    block: PrCloseCoverageProofGateBlock,
+  ) => string;
+  applyPrCloseCoverageProofReportSection: (
+    markdown: string,
+    gateResult: PrCloseCoverageProofGateResult | undefined,
+  ) => string;
+  applyProtectedLabelReason: (
+    labels: readonly string[],
+    closeReason: unknown,
+    item?: Pick<Item, "repo" | "kind">,
+  ) => string;
+  applyRuntimeBudgetYieldResults: (number: number, reason: string) => ApplyResult[];
+  authorPrBudgetAgeSkipReason: (item: Pick<Item, "createdAt">, now?: number) => string | null;
+  authorPrBudgetApplyGateSafe: (
+    number: number,
+    item: Pick<Item, "author" | "authorAssociation" | "createdAt" | "kind" | "labels">,
+    markdown: string,
+  ) => AuthorPrBudgetApplyGate;
+  authorPrBudgetMaxClosesPerRun: (env?: Record<string, string | undefined>) => number;
+  authorPrBudgetPromotion: (
+    markdown: string,
+    state: AuthorPrBudgetApplyState,
+  ) => PullRequestClosePromotion;
+  bulkFilerRepositoryPermission: (
+    author: string,
+    cache: BulkFilerRepositoryPermissionCache,
+  ) => string | null;
+  canonicalPullRequestCommentSyncBlock: (
+    markdown: string,
+    item: Item,
+  ) => CanonicalPullRequestCommentSyncBlock | null;
+  CLAWSWEEPER_BOT_AUTHORS: ReadonlySet<string>;
+  closeItem: (options: { number: number; kind: ItemKind; reason: CloseReason }) => void;
+  closeReasonApplyAgeSkipReason: (
+    item: Pick<Item, "createdAt">,
+    closeReason: CloseReason,
+    options: { minAgeMs: number; minAgeDescription: string; staleMinAgeDays: number; now?: number },
+  ) => string | null;
+  closeReasonEnabled: (
+    closeReason: CloseReason,
+    filter: ReadonlySet<CloseReason> | null,
+  ) => boolean;
+  closeReasonFilterText: (filter: ReadonlySet<CloseReason> | null) => string;
+  closeReasonsArg: (value: string | boolean | string[] | undefined) => Set<CloseReason> | null;
+  closingPullRequestsForIssue: (number: number) => unknown[];
+  collectItemContext: (
+    item: Item,
+    options?: {
+      fullTimelineForRelations?: boolean;
+      reviewCacheDigest?: boolean;
+      reviewCacheGitDir?: string;
+      liveReadGeneration?: LiveReadGeneration;
+      bypassGenerationCache?: boolean;
+    },
+  ) => ItemContext;
+  prepareApplyItemContext: (
+    item: Item,
+    options: {
+      liveReadGeneration: LiveReadGeneration;
+      hasReport: (number: number) => boolean;
+      prepareCounterparts: boolean;
+      includeImplementationLinkedIssue: boolean;
+    },
+  ) => Promise<CreateApplyDecisionWorkflowDependencies["collectItemContext"] | null>;
+  commentBody: (comment: Record<string, unknown> | undefined) => string | undefined;
+  commentBodyMatches: (
+    comment: Record<string, unknown> | undefined,
+    body: string,
+    options?: { allowApplyCloseActionUpgrade?: boolean },
+  ) => boolean;
+  commentId: (comment: Record<string, unknown> | undefined) => number | null;
+  commentUpdatedAt: (comment: Record<string, unknown> | undefined) => string | undefined;
+  completeStaleCanonicalCommentSyncReport: (markdown: string) => string;
+  contextHasNonAutomationActivityAfter: (
+    context: ItemContext,
+    reviewedAtMs: number,
+    options?: {
+      truncationCountsAsActivity?: boolean;
+      useCompleteActivityContext?: boolean;
+      ignoreTimelineCommentsThroughMs?: number;
+      ignoreTrustedTimelineComment?: { authors: ReadonlySet<string>; createdAt: string };
+    },
+  ) => boolean;
+  coverageProofRetryExhaustedRuntimeBudget: (
+    startedAtMs: number,
+    maxRuntimeMs: number,
+    actionTaken: string,
+    nowMs: number,
+  ) => boolean;
+  coveringPrCloseCoveragePullRequestSnapshotSha256: (
+    number: number,
+    requireCurrentMain?: boolean,
+  ) => string;
+  decisionPacketsDirFromArgs: (args: Args, itemsDir: string, closedDir: string) => string;
+  discardIssueLabelMutationBatch: (number: number) => void;
+  defaultClosedDir: (profile?: RepositoryProfile) => string;
+  defaultItemsDir: (profile?: RepositoryProfile) => string;
+  defaultPlansDir: (profile?: RepositoryProfile) => string;
+  deleteOwnedDedicatedReviewStartLease: (
+    itemNumber: number,
+    lease: AcquiredReviewStartLease,
+    options?: { throwOnError?: boolean },
+  ) => boolean;
+  duplicateCanonicalPullRequestBlockReason: (
+    markdown: string,
+    item: Item,
+    options?: { reportDirs?: readonly string[] },
+  ) => string | null;
+  ensureCloseAppliedComment: (options: {
+    number: number;
+    closeReason: CloseReason;
+    markdown: string;
+    itemUrl: string;
+    dryRun: boolean;
+  }) => CloseAppliedCommentResult;
+  ensureDir: (path: string) => void;
+  ensureIdeaArchiveLabel: (onMutation?: () => void) => void;
+  ensureRuntimeDelayFits: (waitMs: number, phase: string) => void;
+  fetchIssueReviewComments: (number: number) => Record<string, unknown>[];
+  fetchItem: (
+    number: number,
+    options?: LiveReadOptions & { liveReadGeneration?: LiveReadGeneration },
+  ) => { item: Item; state: string };
+  fetchReviewedPrActivityCursor: (
+    number: number,
+    prefetchedInlineComments?: unknown[],
+  ) => string | null;
+  finishApplyMutationAttempt: (options: {
+    ledger: ApplyActionLedger;
+    entry: ReportEntry;
+    attempt: ApplyMutationAttempt;
+    outcome: "accepted" | "rejected" | "unknown";
+  }) => string | null;
+  flushIssueLabelMutationBatch: (
+    number: number,
+    beforeItemMutation?: () => void,
+    afterItemMutation?: (confirmed: boolean) => void,
+  ) => {
+    itemMutationPublished: boolean;
+    repositoryDefinitionMutated: boolean;
+    skippedAdditions: string[];
+  };
+  freshPullRequestReviewHead: (markdown: string, context: ItemContext) => boolean;
+  ghJson: <T>(args: string[]) => T;
+  GitHubRuntimeBudgetError: new (reason: string) => Error & { readonly reason: string };
+  guardedOpenApplyProofFields: (
+    actionTaken: string,
+    options: { emitEventApplyProof: boolean; liveGuardVerified: boolean },
+  ) => { guardedOpenStateVerified?: true };
+  implementedOnMainPullRequestProvenanceApplyBlock: (
+    markdown: string,
+    item: Item,
+    closeReason: Decision["closeReason"],
+    expectedLinkedIssueNumber?: number,
+  ) => string | null;
+  isBulkFilerExemptAuthorAssociation: (value: unknown) => boolean;
+  isExactEventSourceRevisionChange: (itemKind: Item["kind"], reason: string) => boolean;
+  isMaintainerAuthorAssociation: (value: unknown) => boolean;
+  issueRecentHumanCommentBlockSafe: (number: number, days: number) => ApplyCloseGuardBlock | null;
+  issueReviewComment: (
+    number: number,
+    fallbackBodies?: readonly string[],
+  ) => Record<string, unknown> | undefined;
+  issueReviewCommentState: (
+    number: number,
+    fallbackBodies?: readonly string[],
+    options?: LiveReadOptions & { liveReadGeneration?: LiveReadGeneration },
+  ) => {
+    comments: Record<string, unknown>[];
+    reviewComment: Record<string, unknown> | undefined;
+    leaseComment: Record<string, unknown> | undefined;
+    leaseComments: Record<string, unknown>[];
+    dedicatedLeaseComment: Record<string, unknown> | undefined;
+    dedicatedLeaseComments: Record<string, unknown>[];
+  };
+  isVerifiedFixedCloseReason: (reason: unknown) => boolean;
+  itemSnapshotHash: (item: Item, context: ItemContext) => string;
+  liveIssueSourceRevision: (
+    number: number,
+    options?: LiveReadOptions & { liveReadGeneration?: LiveReadGeneration },
+  ) => string;
+  livePullRequestHasNoDiff: (context: ItemContext) => boolean;
+  lowSignalUnmergeablePrApplyBlockReasonSafe: (
+    number: number,
+    staleMinAgeDays: number,
+  ) => string | null;
+  markedReviewCommentBody: (number: number, body: string) => string;
+  mutationErrorMessage: (error: unknown) => string;
+  normalizeAuthorAssociation: (value: unknown) => string;
+  normalizeLabelName: (label: string) => string;
+  obsoleteFixPrApplyBlockSafe: (
+    number: number,
+    item: Pick<Item, "createdAt">,
+  ) => ApplyCloseGuardBlock | null;
+  openClosingPullRequestApplyReason: (
+    pullRequests: readonly unknown[],
+    canPairClose?: (number: number, repo?: string) => boolean,
+  ) => string | null;
+  orderedApplyItemNumbers: (
+    itemNumbers: string | boolean | string[] | undefined,
+    itemNumber: string | boolean | string[] | undefined,
+  ) => number[];
+  pairCloseKey: (repo: string, number: number) => string;
+  PATCHABLE_REVIEW_COMMENT_AUTHORS: Set<string>;
+  postReviewStartStatusComment: (options: {
+    item: Item;
+    headSha?: string;
+    reviewTimeoutMs: number;
+    position: number;
+    total: number;
+    shardIndex: number;
+    shardCount: number;
+    purpose?: "review" | "apply";
+    queueAuthority?: ExactReviewQueueAuthority | null;
+    allowSupersededLeaseCleanup?: boolean;
+  }) => ReviewStartStatusCommentResult;
+  PR_CLOSE_COVERAGE_PROOF_SCHEMA_PATH: string;
+  prCloseCoverageProofGateResult: (options: {
+    markdown: string;
+    item: Item;
+    context: ItemContext;
+    runtime: PrCloseCoverageProofRuntime;
+    requirePrecomputedProof?: boolean;
+    runtimeBudget?: PrCloseCoverageRuntimeBudget;
+  }) => PrCloseCoverageProofGateResult;
+  prCloseCoverageProofPromptTemplate: () => string;
+  pullHeadShaFromContext: (context: ItemContext) => string | null;
+  pullRequestClosePromotion: (
+    markdown: string,
+    item: Item,
+    context: ItemContext,
+    staleMinAgeDays: number,
+    options?: { reportDirs?: readonly string[] },
+  ) => PullRequestClosePromotion | null;
+  recordApplyActionEvents: (options: {
+    ledger: ApplyActionLedger;
+    results: readonly ApplyResult[];
+    entries: ReadonlyMap<number, ReportEntry>;
+    mutationByItem: ReadonlyMap<string, boolean>;
+    dryRun: boolean;
+    reportPath: string;
+    failed?: boolean;
+    failure?: unknown;
+    inFlightItem?: { repo: string; number: number; mutationOccurred: boolean };
+  }) => void;
+  recordApplyActionLedgerItemResults: (options: {
+    ledger: ApplyActionLedger;
+    state: ApplyLedgerItem;
+    results: readonly ApplyResult[];
+    entry: ReportEntry;
+    mutationOccurred: boolean;
+    dryRun: boolean;
+  }) => void;
+  recordApplyMutationBoundary: (
+    ledger: ApplyActionLedger,
+    entry: ReportEntry,
+    parentEventId?: string | null,
+  ) => void;
+  recordedLabelSyncCoversUpdate: (options: {
+    itemUpdatedAt: string;
+    labelsSyncedAt: string | undefined;
+    liveLabels: readonly string[];
+    recordedLabels: readonly string[];
+    hasNonAutomationActivity: boolean;
+  }) => boolean;
+  removeCurrentCursorTraceItem: (examinedItemNumbers: number[], currentNumber: number) => void;
+  removeIssueLabel: (number: number, label: string, onMutation?: () => void) => void;
+  syncIntakeLabels: import("./clawsweeper-label-mutations.js").LabelMutations["syncIntakeLabels"];
+  renderReviewCommentFromReport: (
+    markdown: string,
+    reason: CloseReason,
+    options?: ReviewCommentRenderOptions,
+  ) => string;
+  repoFromArgs: (args: Args) => RepositoryProfile;
+  reportEntriesForDir: (dir: string, itemNumbers?: ReadonlySet<number>) => ReportEntry[];
+  resetGuardReadCache: () => void;
+  setGuardReadGeneration: (generation: LiveReadGeneration | null) => void;
+  withGuardReadOptions: <T>(options: LiveReadOptions, read: () => T) => T;
+  reviewCommentBodyDigest: (body: string) => string;
+  reviewCommentHasCloseVerdictForCanonical: (
+    comment: Record<string, unknown> | undefined,
+    number: number,
+    reason: CloseReason,
+    canonicalNumber: number,
+  ) => boolean;
+  reviewCommentHashMatches: (
+    comment: Record<string, unknown> | undefined,
+    body: string,
+    storedHash: string | undefined,
+    expectedHash: string,
+    options?: { allowApplyCloseActionUpgrade?: boolean },
+  ) => boolean;
+  reviewStartLeaseOwner: (comment: Record<string, unknown> | undefined) => string | null;
+  ROOT: string;
+  runtimeBudgetExceeded: (startedAtMs: number, maxRuntimeMs: number, nowMs: number) => boolean;
+  sameAuthorCounterpartApplyReason: (
+    item: Pick<Item, "number" | "kind" | "author">,
+    relatedItems: readonly unknown[],
+    canPairClose?: (number: number, kind: ItemKind) => boolean,
+    refreshCounterpart?: (number: number) => {
+      item: Pick<Item, "number" | "kind" | "author" | "title">;
+      state: string;
+    },
+  ) => string | null;
+  shouldPreserveReviewStartLease: (options: {
+    currentHeadSha: string;
+    reportHeadSha: string | undefined;
+    reportLeaseOwner: string | undefined;
+    reportLeaseCommentId: string | undefined;
+    leaseOwner: string | null;
+    leaseCommentId: number | null;
+  }) => boolean;
+  sleepMs: (milliseconds: number) => void;
+  staleCanonicalCommentSyncPendingReason: (markdown: string) => string | null;
+  staleCanonicalPullRequestNumber: (markdown: string) => number | null;
+  stalePullRequestReviewComment: (options: {
+    number: number;
+    stale: StalePullRequestReviewHead;
+    previousReviewCommentBody?: string;
+  }) => string;
+  stalePullRequestReviewHead: (
+    markdown: string,
+    context: ItemContext,
+  ) => StalePullRequestReviewHead | null;
+  staleReviewCommentSyncReason: (
+    markdown: string,
+    existingReviewComment: Record<string, unknown> | undefined,
+    number: number,
+    context?: ItemContext,
+    liveLease?: AcquiredReviewStartLease | null,
+  ) => string | null;
+  newerDurableReviewTupleVerified: (
+    markdown: string,
+    existingReviewComment: Record<string, unknown> | undefined,
+    number: number,
+  ) => boolean;
+  staleVersionBugApplyBlockSafe: (
+    number: number,
+    item: Pick<Item, "createdAt">,
+  ) => ApplyCloseGuardBlock | null;
+  stalledUnprovenPrApplyBlockReasonSafe: (
+    number: number,
+    item: Pick<Item, "createdAt" | "labels">,
+  ) => string | null;
+  startApplyActionLedger: (options: {
+    applyKind: ApplyKind;
+    closeReasons: ReadonlySet<CloseReason> | null;
+    dryRun: boolean;
+    syncCommentsOnly: boolean;
+    requestedItemNumbers: readonly number[];
+    reportPath: string;
+    candidates: readonly ReportEntry[];
+  }) => ApplyActionLedger;
+  startApplyActionLedgerItem: (
+    ledger: ApplyActionLedger,
+    entry: ReportEntry,
+  ) => ApplyLedgerItem | null;
+  startApplyMutationAttempt: (
+    ledger: ApplyActionLedger,
+    entry: ReportEntry,
+    receiptIdentity: string,
+    idempotencyIdentity: string,
+  ) => ApplyMutationAttempt | null;
+  syncBulkFilerLabel: (options: {
+    number: number;
+    labels: readonly string[];
+    bulkFilerDetected: boolean;
+    bulkFilerBelowThreshold?: boolean;
+    authorAssociation: string;
+    repositoryPermission?: string | null;
+    dryRun: boolean;
+    onMutation?: () => void;
+  }) => { labels: string[]; changed: boolean };
+  syncFeatureShowcaseLabel: (options: {
+    number: number;
+    labels: readonly string[];
+    isPullRequest: boolean;
+    itemCategory: string | undefined;
+    requiresNewFeature: boolean;
+    showcase: FeatureShowcase;
+    securityReview: Pick<SecurityReview, "status">;
+    overallCorrectness: OverallCorrectness;
+    dryRun: boolean;
+    onMutation?: () => void;
+  }) => { labels: string[]; changed: boolean };
+  syncImpactLabels: (options: {
+    number: number;
+    labels: readonly string[];
+    impactLabels: readonly ImpactLabelName[];
+    dryRun: boolean;
+    onMutation?: () => void;
+  }) => { labels: string[]; changed: boolean };
+  syncIssueAdvisoryLabels: (options: {
+    number: number;
+    labels: readonly string[];
+    state: IssueAdvisoryLabelState;
+    dryRun: boolean;
+    onMutation?: () => void;
+  }) => { labels: string[]; changed: boolean };
+  syncMaturityLabels: (options: {
+    number: number;
+    labels: readonly string[];
+    maturityLabels: readonly MaturityLabelName[];
+    dryRun: boolean;
+    onMutation?: () => void;
+  }) => { labels: string[]; changed: boolean };
+  syncMergeRiskLabels: (options: {
+    number: number;
+    labels: readonly string[];
+    mergeRiskLabels: readonly MergeRiskLabelName[];
+    dryRun: boolean;
+    onMutation?: () => void;
+  }) => { labels: string[]; changed: boolean };
+  syncPriorityLabel: (options: {
+    number: number;
+    labels: readonly string[];
+    triagePriority: TriagePriority;
+    dryRun: boolean;
+    onMutation?: () => void;
+  }) => { labels: string[]; changed: boolean };
+  syncPrRatingLabel: (options: {
+    number: number;
+    labels: readonly string[];
+    rating: Pick<PrRating, "overallTier">;
+    reviewFailed?: boolean;
+    dryRun: boolean;
+    onMutation?: () => void;
+  }) => { labels: string[]; changed: boolean };
+  syncPrStatusLabel: (options: {
+    number: number;
+    labels: readonly string[];
+    statusKind: PrStatusLabelKind | null;
+    dryRun: boolean;
+    onMutation?: () => void;
+  }) => { labels: string[]; changed: boolean };
+  syncRealBehaviorProofMediaLabels: (options: {
+    number: number;
+    labels: readonly string[];
+    proof: Pick<RealBehaviorProof, "evidenceKind">;
+    dryRun: boolean;
+    onMutation?: () => void;
+  }) => { labels: string[]; changed: boolean };
+  syncRealBehaviorProofSufficientLabel: (options: {
+    number: number;
+    labels: readonly string[];
+    proof: Pick<RealBehaviorProof, "status">;
+    dryRun: boolean;
+    onMutation?: () => void;
+  }) => { labels: string[]; changed: boolean };
+  syncStalePullRequestReviewLabels: (options: {
+    number: number;
+    labels: readonly string[];
+    dryRun: boolean;
+    onMutation?: () => void;
+  }) => { labels: string[]; changed: boolean };
+  syncWorkPlanFromReport: (options: {
+    markdown: string;
+    reportPath: string;
+    plansDir: string;
+    dryRun?: boolean;
+  }) => boolean;
+  targetRepo: () => string;
+  timeoutWithinRuntimeBudget: (
+    startedAtMs: number,
+    maxRuntimeMs: number,
+    requestedTimeoutMs: number,
+    nowMs: number,
+  ) => number | null;
+  unconfirmedProductDirectionApplyBlockSafe: (
+    number: number,
+    item: Pick<Item, "createdAt" | "labels">,
+    reviewedUpdatedAt: string | undefined,
+    reviewedAt: string | undefined,
+  ) => ApplyCloseGuardBlock | null;
+  unsponsoredFeatureApplyBlockSafe: (
+    number: number,
+    item: Pick<Item, "createdAt">,
+  ) => ApplyCloseGuardBlock | null;
+  updateReviewCommentMetadata: (
+    markdown: string,
+    comment: Record<string, unknown> | undefined,
+    body: string,
+  ) => string;
+  upgradeNoDiffPullRequestReport: (markdown: string, item: Item) => string;
+  upgradePullRequestClosePromotionReport: (
+    markdown: string,
+    item: Item,
+    context: ItemContext,
+    promotion: PullRequestClosePromotion,
+  ) => string;
+  upsertReviewComment: (
+    number: number,
+    body: string,
+    existing?: Record<string, unknown>,
+    mutationIdentity?: string,
+    options?: {
+      suppressAutomationMarkers?: boolean;
+      preserveReviewStartLease?: AcquiredReviewStartLease | null;
+    },
+  ) => Record<string, unknown>;
+  validateCloseDecision: (
+    item: Pick<Item, "kind" | "labels" | "repo"> & Partial<Pick<Item, "authorAssociation">>,
+    decision: Decision,
+    options?: {
+      requireCloseComment?: boolean;
+      requiredDocsSources?: RequiredDocsSources;
+      reviewedMainSha?: string;
+    },
+  ) => { ok: true } | { ok: false; actionTaken: ActionTaken; reason: string };
+}

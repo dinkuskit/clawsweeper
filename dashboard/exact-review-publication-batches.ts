@@ -1,3 +1,5 @@
+import { sqlColumnNames, type DurableStorage } from "./durable-storage.ts";
+
 export const EXACT_REVIEW_PUBLICATION_BATCH_TABLE = "exact_review_publication_batches";
 export const EXACT_REVIEW_PUBLICATION_BATCH_ITEM_TABLE = "exact_review_publication_batch_items";
 const EXACT_REVIEW_PUBLICATION_BATCH_GENERATION_TABLE =
@@ -6,18 +8,12 @@ const EXACT_REVIEW_PUBLICATION_BATCH_GENERATION_TABLE =
 const DEFAULT_COMPLETED_BATCH_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const DEFAULT_CLEANUP_LIMIT = 100;
 
-type SqlStorage = {
-  exec: (query: string, ...bindings: unknown[]) => Iterable<Record<string, unknown>>;
-};
-
-type DurableStorage = {
-  sql: SqlStorage;
-  transactionSync: <T>(callback: () => T) => T;
-};
-
 export type PublicationBatchCandidate = {
   itemKey: string;
   revision: number;
+  producerRunId?: string;
+  producerRunAttempt?: number;
+  enqueuedAt?: number;
 };
 
 export type PublicationBatchTerminalOutcome = "published" | "superseded" | "lease_expired";
@@ -26,6 +22,14 @@ export type PublicationBatchItem = PublicationBatchCandidate & {
   claimGeneration: number;
   terminalOutcome: PublicationBatchTerminalOutcome | null;
 };
+
+export type PublicationBatchObservationStage =
+  | "preparation_started"
+  | "preparation_finished"
+  | "state_writer_wait"
+  | "state_writer_committed"
+  | "final_github_apply"
+  | "github_throttle";
 
 export type PublicationBatch = {
   batchId: string;
@@ -38,6 +42,17 @@ export type PublicationBatch = {
   completedAt: number | null;
   stateCommitSha: string | null;
   failureFingerprint: string | null;
+  dispatchId: string | null;
+  dispatchedAt: number | null;
+  runnerRunId: string | null;
+  runnerRunAttempt: number | null;
+  runnerStartedAt: number | null;
+  preparationStartedAt: number | null;
+  preparationFinishedAt: number | null;
+  stateWriterWaitAt: number | null;
+  stateWriterCommittedAt: number | null;
+  finalGithubApplyAt: number | null;
+  githubThrottleAt: number | null;
   items: PublicationBatchItem[];
 };
 
@@ -56,6 +71,10 @@ export type PublicationBatchStats = {
   expired: number;
   activeItems: number;
   activeItemKeys: string[];
+  // This contains only unfinished, currently leased membership. It lets the
+  // read-only Bay projection identify the bounded batch that owns an item
+  // without retaining a separate event history or looking it up through GitHub.
+  activeItemBatches: Array<{ itemKey: string; batchId: string }>;
   nextLeaseExpiresAt: number | null;
   oldestActiveAt: number | null;
   reclaimedItemsRetained: number;
@@ -64,6 +83,10 @@ export type PublicationBatchStats = {
     eligibleRemaining: number;
     limit: number;
   };
+};
+
+export type PublicationBatchObservability = {
+  batches: PublicationBatch[];
 };
 
 export class ExactReviewPublicationBatchStore {
@@ -88,18 +111,31 @@ export class ExactReviewPublicationBatchStore {
          failure_fingerprint TEXT
        ) STRICT`,
     );
-    const batchColumns = new Set(
-      Array.from(
-        this.storage.sql.exec(
-          `SELECT name FROM pragma_table_info('${EXACT_REVIEW_PUBLICATION_BATCH_TABLE}')`,
-        ),
-      ).map((row) => String(row.name || "")),
-    );
+    const batchColumns = sqlColumnNames(this.storage, EXACT_REVIEW_PUBLICATION_BATCH_TABLE);
     if (!batchColumns.has("configured_batch_size")) {
       this.storage.sql.exec(
         `ALTER TABLE ${EXACT_REVIEW_PUBLICATION_BATCH_TABLE}
            ADD COLUMN configured_batch_size INTEGER NOT NULL DEFAULT 1
              CHECK (configured_batch_size >= 1)`,
+      );
+    }
+    const telemetryBatchColumns = [
+      ["dispatch_id", "TEXT"],
+      ["dispatched_at", "INTEGER"],
+      ["runner_run_id", "TEXT"],
+      ["runner_run_attempt", "INTEGER"],
+      ["runner_started_at", "INTEGER"],
+      ["preparation_started_at", "INTEGER"],
+      ["preparation_finished_at", "INTEGER"],
+      ["state_writer_wait_at", "INTEGER"],
+      ["state_writer_committed_at", "INTEGER"],
+      ["final_github_apply_at", "INTEGER"],
+      ["github_throttle_at", "INTEGER"],
+    ] as const;
+    for (const [name, definition] of telemetryBatchColumns) {
+      if (batchColumns.has(name)) continue;
+      this.storage.sql.exec(
+        `ALTER TABLE ${EXACT_REVIEW_PUBLICATION_BATCH_TABLE} ADD COLUMN ${name} ${definition}`,
       );
     }
     this.storage.sql.exec(
@@ -118,6 +154,21 @@ export class ExactReviewPublicationBatchStore {
            ON DELETE CASCADE
        ) STRICT`,
     );
+    const batchItemColumns = sqlColumnNames(
+      this.storage,
+      EXACT_REVIEW_PUBLICATION_BATCH_ITEM_TABLE,
+    );
+    const telemetryItemColumns = [
+      ["producer_run_id", "TEXT"],
+      ["producer_run_attempt", "INTEGER"],
+      ["enqueued_at", "INTEGER"],
+    ] as const;
+    for (const [name, definition] of telemetryItemColumns) {
+      if (batchItemColumns.has(name)) continue;
+      this.storage.sql.exec(
+        `ALTER TABLE ${EXACT_REVIEW_PUBLICATION_BATCH_ITEM_TABLE} ADD COLUMN ${name} ${definition}`,
+      );
+    }
     // Only unfinished membership owns an item. Expiry terminalizes that membership,
     // preserving its fencing generation while allowing a later batch to reclaim the item.
     this.storage.sql.exec(
@@ -129,6 +180,13 @@ export class ExactReviewPublicationBatchStore {
       `CREATE INDEX IF NOT EXISTS exact_review_publication_batches_cleanup
          ON ${EXACT_REVIEW_PUBLICATION_BATCH_TABLE} (state, completed_at, batch_id)`,
     );
+    // Publication stats count reclaimed memberships; a partial index keeps that count
+    // proportional to the reclaimed rows instead of scanning every membership.
+    this.storage.sql.exec(
+      `CREATE INDEX IF NOT EXISTS exact_review_publication_batch_items_lease_expired
+         ON ${EXACT_REVIEW_PUBLICATION_BATCH_ITEM_TABLE} (batch_id)
+       WHERE terminal_outcome = 'lease_expired'`,
+    );
     // Cleanup may delete batch receipts, but fencing must outlive those receipts so
     // delayed completions can never match a later lease after an ID is reused.
     this.storage.sql.exec(
@@ -139,13 +197,18 @@ export class ExactReviewPublicationBatchStore {
     );
     // Pre-column leases cannot recover their original configured cap. Use their
     // durable membership count as the smallest safe telemetry denominator.
+    // These run on every Durable Object start, so they only write rows that change:
+    // rewriting every row each start made cold restarts stall the queue.
     this.storage.sql.exec(
       `UPDATE ${EXACT_REVIEW_PUBLICATION_BATCH_TABLE}
-          SET configured_batch_size = MAX(
-            configured_batch_size,
-            (SELECT COUNT(*) FROM ${EXACT_REVIEW_PUBLICATION_BATCH_ITEM_TABLE}
-              WHERE batch_id = ${EXACT_REVIEW_PUBLICATION_BATCH_TABLE}.batch_id)
-          )`,
+          SET configured_batch_size = (
+            SELECT COUNT(*) FROM ${EXACT_REVIEW_PUBLICATION_BATCH_ITEM_TABLE}
+             WHERE batch_id = ${EXACT_REVIEW_PUBLICATION_BATCH_TABLE}.batch_id
+          )
+        WHERE configured_batch_size < (
+          SELECT COUNT(*) FROM ${EXACT_REVIEW_PUBLICATION_BATCH_ITEM_TABLE}
+           WHERE batch_id = ${EXACT_REVIEW_PUBLICATION_BATCH_TABLE}.batch_id
+        )`,
     );
     this.storage.sql.exec(
       `INSERT INTO ${EXACT_REVIEW_PUBLICATION_BATCH_GENERATION_TABLE}
@@ -153,10 +216,8 @@ export class ExactReviewPublicationBatchStore {
        SELECT item_key, MAX(claim_generation)
          FROM ${EXACT_REVIEW_PUBLICATION_BATCH_ITEM_TABLE}
         GROUP BY item_key
-       ON CONFLICT (item_key) DO UPDATE SET claim_generation = MAX(
-         claim_generation,
-         excluded.claim_generation
-       )`,
+       ON CONFLICT (item_key) DO UPDATE SET claim_generation = excluded.claim_generation
+        WHERE excluded.claim_generation > claim_generation`,
     );
   }
 
@@ -166,6 +227,9 @@ export class ExactReviewPublicationBatchStore {
     leaseExpiresAt: number;
     now: number;
     maxItems: number;
+    maxConcurrentBatches?: number;
+    dispatch?: { id: string; at: number };
+    runner?: { runId: string; runAttempt: number; startedAt: number };
     candidates: PublicationBatchCandidate[];
   }): PublicationBatch | null {
     return this.storage.transactionSync(() => {
@@ -176,37 +240,50 @@ export class ExactReviewPublicationBatchStore {
           ? existing
           : null;
       }
-      const activeBatch = Array.from(
-        this.storage.sql.exec(
-          `SELECT batch_id FROM ${EXACT_REVIEW_PUBLICATION_BATCH_TABLE}
-            WHERE state = 'leased' LIMIT 1`,
-        ),
-      )[0];
-      // The rollout has one serial publisher. Same-id retries return above; a distinct
-      // claim must wait so racing dispatch requests cannot create parallel publishers.
-      if (activeBatch) return null;
+      const activeBatches = Number(
+        Array.from(
+          this.storage.sql.exec(
+            `SELECT COUNT(*) AS count FROM ${EXACT_REVIEW_PUBLICATION_BATCH_TABLE}
+              WHERE state = 'leased'`,
+          ),
+        )[0]?.count ?? 0,
+      );
+      const maxConcurrentBatches = Math.max(1, input.maxConcurrentBatches ?? 1);
+      // Batch preparation is isolated per workflow. Bound concurrent owners here
+      // while the state-writer coordinator remains the sole mutation boundary.
+      if (activeBatches >= maxConcurrentBatches) return null;
       this.storage.sql.exec(
         `INSERT INTO ${EXACT_REVIEW_PUBLICATION_BATCH_TABLE}
            (batch_id, state, lease_owner, lease_expires_at, configured_batch_size,
-            attempt, created_at)
-         VALUES (?, 'leased', ?, ?, ?, 1, ?)`,
+            attempt, created_at, dispatch_id, dispatched_at, runner_run_id,
+            runner_run_attempt, runner_started_at)
+         VALUES (?, 'leased', ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)`,
         input.batchId,
         input.leaseOwner,
         input.leaseExpiresAt,
         input.maxItems,
         input.now,
+        input.dispatch?.id ?? null,
+        input.dispatch?.at ?? null,
+        input.runner?.runId ?? null,
+        input.runner?.runAttempt ?? null,
+        input.runner?.startedAt ?? null,
       );
       for (const candidate of input.candidates) {
         if (this.countUnfinishedItemsSync(input.batchId) >= input.maxItems) break;
         const generation = this.nextClaimGenerationSync(candidate.itemKey);
         this.storage.sql.exec(
           `INSERT OR IGNORE INTO ${EXACT_REVIEW_PUBLICATION_BATCH_ITEM_TABLE}
-             (batch_id, item_key, revision, claim_generation)
-           VALUES (?, ?, ?, ?)`,
+             (batch_id, item_key, revision, claim_generation, producer_run_id,
+              producer_run_attempt, enqueued_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
           input.batchId,
           candidate.itemKey,
           candidate.revision,
           generation,
+          candidate.producerRunId ?? null,
+          candidate.producerRunAttempt ?? null,
+          candidate.enqueuedAt ?? null,
         );
       }
       const batch = this.readBatchSync(input.batchId);
@@ -274,10 +351,120 @@ export class ExactReviewPublicationBatchStore {
     });
   }
 
-  activeLeaseSnapshot(now: number) {
+  activeLeaseSnapshot(now: number, options: { reclaimExpired?: boolean } = {}) {
+    return this.storage.transactionSync(() => {
+      if (options.reclaimExpired !== false) this.reclaimExpiredSync(now);
+      return this.activeLeaseSnapshotSync(now);
+    });
+  }
+
+  ownsActiveFence(
+    fence: { itemKey: string; revision: number; claimGeneration: number },
+    now: number,
+  ): boolean {
     return this.storage.transactionSync(() => {
       this.reclaimExpiredSync(now);
-      return this.activeLeaseSnapshotSync();
+      return Boolean(
+        Array.from(
+          this.storage.sql.exec(
+            `SELECT 1
+               FROM ${EXACT_REVIEW_PUBLICATION_BATCH_ITEM_TABLE} AS membership
+               JOIN ${EXACT_REVIEW_PUBLICATION_BATCH_TABLE} AS batch
+                 ON batch.batch_id = membership.batch_id
+              WHERE batch.state = 'leased'
+                AND membership.terminal_outcome IS NULL
+                AND membership.item_key = ?
+                AND membership.revision = ?
+                AND membership.claim_generation = ?
+              LIMIT 1`,
+            fence.itemKey,
+            fence.revision,
+            fence.claimGeneration,
+          ),
+        )[0],
+      );
+    });
+  }
+
+  recordObservation(
+    batchId: string,
+    leaseOwner: string,
+    stage: PublicationBatchObservationStage,
+    observedAt: number,
+  ): PublicationBatch | null {
+    const column = {
+      preparation_started: "preparation_started_at",
+      preparation_finished: "preparation_finished_at",
+      state_writer_wait: "state_writer_wait_at",
+      state_writer_committed: "state_writer_committed_at",
+      final_github_apply: "final_github_apply_at",
+      github_throttle: "github_throttle_at",
+    }[stage];
+    return this.storage.transactionSync(() => {
+      const batch = this.readBatchSync(batchId);
+      if (!batch || batch.leaseOwner !== leaseOwner) return null;
+      this.storage.sql.exec(
+        `UPDATE ${EXACT_REVIEW_PUBLICATION_BATCH_TABLE}
+            SET ${column} = COALESCE(${column}, ?)
+          WHERE batch_id = ? AND lease_owner = ?`,
+        observedAt,
+        batchId,
+        leaseOwner,
+      );
+      return this.readBatchSync(batchId);
+    });
+  }
+
+  recordGithubThrottle(
+    batchId: string,
+    leaseOwner: string,
+    observedAt: number,
+  ): PublicationBatch | null {
+    return this.storage.transactionSync(() => {
+      const batch = this.readBatchSync(batchId);
+      if (!batch || batch.leaseOwner !== leaseOwner) return null;
+      this.storage.sql.exec(
+        `UPDATE ${EXACT_REVIEW_PUBLICATION_BATCH_TABLE}
+            SET github_throttle_at = COALESCE(github_throttle_at, ?)
+          WHERE batch_id = ? AND lease_owner = ?`,
+        observedAt,
+        batchId,
+        leaseOwner,
+      );
+      return this.readBatchSync(batchId);
+    });
+  }
+
+  observability(now: number, limit = 50): PublicationBatchObservability {
+    return this.storage.transactionSync(() => {
+      this.reclaimExpiredSync(now);
+      // A bounded terminal history must never hide a currently leased batch:
+      // active leases drive capacity and stall alerts, whereas completed and
+      // expired rows are only diagnostic history.
+      const activeBatchIds = Array.from(
+        this.storage.sql.exec(
+          `SELECT batch_id FROM ${EXACT_REVIEW_PUBLICATION_BATCH_TABLE}
+            WHERE state = 'leased' ORDER BY created_at DESC, batch_id DESC`,
+        ),
+        (row) => String(row.batch_id),
+      );
+      const historicalBatchIds = Array.from(
+        this.storage.sql.exec(
+          `SELECT batch_id, completed_at FROM ${EXACT_REVIEW_PUBLICATION_BATCH_TABLE}
+            WHERE state = 'completed'
+           UNION ALL
+           SELECT batch_id, completed_at FROM ${EXACT_REVIEW_PUBLICATION_BATCH_TABLE}
+            WHERE state = 'expired'
+           ORDER BY completed_at DESC, batch_id DESC LIMIT ?`,
+          Math.max(1, Math.min(100, limit)),
+        ),
+        (row) => String(row.batch_id),
+      );
+      return {
+        batches: [...activeBatchIds, ...historicalBatchIds]
+          .map((batchId) => this.readBatchSync(batchId))
+          .filter((batch): batch is PublicationBatch => Boolean(batch)),
+      };
     });
   }
 
@@ -367,11 +554,17 @@ export class ExactReviewPublicationBatchStore {
       const completedTtlMs = options.completedTtlMs ?? DEFAULT_COMPLETED_BATCH_TTL_MS;
       const cleanupLimit = options.cleanupLimit ?? DEFAULT_CLEANUP_LIMIT;
       const cutoff = now - completedTtlMs;
+      // Merge the two ordered index ranges, rather than sorting terminal history
+      // across both states before applying the cleanup limit.
       const cleanupIds = Array.from(
         this.storage.sql.exec(
-          `SELECT batch_id FROM ${EXACT_REVIEW_PUBLICATION_BATCH_TABLE}
-            WHERE state IN ('completed', 'expired') AND completed_at <= ?
-            ORDER BY completed_at, batch_id LIMIT ?`,
+          `SELECT batch_id, completed_at FROM ${EXACT_REVIEW_PUBLICATION_BATCH_TABLE}
+            WHERE state = 'completed' AND completed_at <= ?
+           UNION ALL
+           SELECT batch_id, completed_at FROM ${EXACT_REVIEW_PUBLICATION_BATCH_TABLE}
+            WHERE state = 'expired' AND completed_at <= ?
+           ORDER BY completed_at, batch_id LIMIT ?`,
+          cutoff,
           cutoff,
           cleanupLimit,
         ),
@@ -396,7 +589,7 @@ export class ExactReviewPublicationBatchStore {
       );
       const counts = new Map(rows.map((row) => [String(row.state), Number(row.count)]));
       const leased = rows.find((row) => row.state === "leased");
-      const activeLease = this.activeLeaseSnapshotSync();
+      const activeLease = this.activeLeaseSnapshotSync(now);
       const reclaimedItemsRetained = Number(
         Array.from(
           this.storage.sql.exec(
@@ -420,6 +613,7 @@ export class ExactReviewPublicationBatchStore {
         expired: counts.get("expired") ?? 0,
         activeItems: activeLease.itemKeys.length,
         activeItemKeys: activeLease.itemKeys,
+        activeItemBatches: activeLease.items,
         nextLeaseExpiresAt: activeLease.nextLeaseExpiresAt,
         oldestActiveAt: leased ? Number(leased.oldest_at) : null,
         reclaimedItemsRetained,
@@ -454,19 +648,26 @@ export class ExactReviewPublicationBatchStore {
     }
   }
 
-  private activeLeaseSnapshotSync() {
+  private activeLeaseSnapshotSync(now: number) {
     const rows = Array.from(
       this.storage.sql.exec(
-        `SELECT membership.item_key, batch.lease_expires_at
+        `SELECT membership.item_key, membership.batch_id, batch.lease_expires_at
            FROM ${EXACT_REVIEW_PUBLICATION_BATCH_ITEM_TABLE} AS membership
            JOIN ${EXACT_REVIEW_PUBLICATION_BATCH_TABLE} AS batch
              ON batch.batch_id = membership.batch_id
-          WHERE batch.state = 'leased' AND membership.terminal_outcome IS NULL
+          WHERE batch.state = 'leased' AND batch.lease_expires_at > ?
+            AND membership.terminal_outcome IS NULL
           ORDER BY membership.item_key`,
+        now,
       ),
     );
     return {
+      items: rows.map((row) => ({
+        itemKey: String(row.item_key),
+        batchId: String(row.batch_id),
+      })),
       itemKeys: rows.map((row) => String(row.item_key)),
+      activeBatches: new Set(rows.map((row) => String(row.batch_id))).size,
       nextLeaseExpiresAt: rows.length
         ? Math.min(...rows.map((row) => Number(row.lease_expires_at)))
         : null,
@@ -503,7 +704,10 @@ export class ExactReviewPublicationBatchStore {
     const row = Array.from(
       this.storage.sql.exec(
         `SELECT batch_id, state, lease_owner, lease_expires_at, attempt, created_at,
-                configured_batch_size, completed_at, state_commit_sha, failure_fingerprint
+                configured_batch_size, completed_at, state_commit_sha, failure_fingerprint,
+                dispatch_id, dispatched_at, runner_run_id, runner_run_attempt, runner_started_at,
+                preparation_started_at, preparation_finished_at, state_writer_wait_at,
+                state_writer_committed_at, final_github_apply_at, github_throttle_at
            FROM ${EXACT_REVIEW_PUBLICATION_BATCH_TABLE} WHERE batch_id = ?`,
         batchId,
       ),
@@ -511,7 +715,8 @@ export class ExactReviewPublicationBatchStore {
     if (!row) return null;
     const items = Array.from(
       this.storage.sql.exec(
-        `SELECT item_key, revision, claim_generation, terminal_outcome
+        `SELECT item_key, revision, claim_generation, terminal_outcome, producer_run_id,
+                producer_run_attempt, enqueued_at
            FROM ${EXACT_REVIEW_PUBLICATION_BATCH_ITEM_TABLE}
           WHERE batch_id = ? ORDER BY item_key`,
         batchId,
@@ -524,6 +729,11 @@ export class ExactReviewPublicationBatchStore {
           item.terminal_outcome === null
             ? null
             : (String(item.terminal_outcome) as PublicationBatchTerminalOutcome),
+        ...(item.producer_run_id === null ? {} : { producerRunId: String(item.producer_run_id) }),
+        ...(item.producer_run_attempt === null
+          ? {}
+          : { producerRunAttempt: Number(item.producer_run_attempt) }),
+        ...(item.enqueued_at === null ? {} : { enqueuedAt: Number(item.enqueued_at) }),
       }),
     );
     return {
@@ -537,6 +747,22 @@ export class ExactReviewPublicationBatchStore {
       completedAt: row.completed_at === null ? null : Number(row.completed_at),
       stateCommitSha: row.state_commit_sha === null ? null : String(row.state_commit_sha),
       failureFingerprint: row.failure_fingerprint === null ? null : String(row.failure_fingerprint),
+      dispatchId: row.dispatch_id === null ? null : String(row.dispatch_id),
+      dispatchedAt: row.dispatched_at === null ? null : Number(row.dispatched_at),
+      runnerRunId: row.runner_run_id === null ? null : String(row.runner_run_id),
+      runnerRunAttempt: row.runner_run_attempt === null ? null : Number(row.runner_run_attempt),
+      runnerStartedAt: row.runner_started_at === null ? null : Number(row.runner_started_at),
+      preparationStartedAt:
+        row.preparation_started_at === null ? null : Number(row.preparation_started_at),
+      preparationFinishedAt:
+        row.preparation_finished_at === null ? null : Number(row.preparation_finished_at),
+      stateWriterWaitAt:
+        row.state_writer_wait_at === null ? null : Number(row.state_writer_wait_at),
+      stateWriterCommittedAt:
+        row.state_writer_committed_at === null ? null : Number(row.state_writer_committed_at),
+      finalGithubApplyAt:
+        row.final_github_apply_at === null ? null : Number(row.final_github_apply_at),
+      githubThrottleAt: row.github_throttle_at === null ? null : Number(row.github_throttle_at),
       items,
     };
   }

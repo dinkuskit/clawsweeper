@@ -12,22 +12,42 @@ import {
 } from "./helpers.ts";
 
 function stalledUnprovenCloseReport(overrides = {}) {
-  return `${workPlanCandidateReport({
-    repository: "openclaw/openclaw",
-    type: "pull_request",
-    decision: "close",
-    action_taken: "proposed_close",
-    close_reason: "stalled_unproven_pr",
-    confidence: "high",
-    work_candidate: "none",
-    work_status: "none",
-    item_snapshot_hash: "reviewed-snapshot",
-    item_created_at: "2026-05-01T00:00:00Z",
-    item_updated_at: "2026-05-01T00:00:00Z",
-    author_association: "CONTRIBUTOR",
-    item_category: "bug",
-    ...overrides,
-  })}
+  return `${workPlanCandidateReport(
+    {
+      repository: "openclaw/openclaw",
+      type: "pull_request",
+      decision: "close",
+      action_taken: "proposed_close",
+      close_reason: "stalled_unproven_pr",
+      confidence: "high",
+      work_candidate: "none",
+      work_status: "none",
+      item_snapshot_hash: "reviewed-snapshot",
+      item_created_at: "2026-05-01T00:00:00Z",
+      item_updated_at: "2026-05-01T00:00:00Z",
+      author_association: "CONTRIBUTOR",
+      item_category: "bug",
+      ...overrides,
+    },
+    {
+      itemCategory: "bug",
+      realBehaviorProof: {
+        status: "missing",
+        evidenceKind: "not_applicable",
+        needsContributorAction: true,
+        summary: "The review asked for real behavior proof and none was supplied.",
+      },
+      prRating: {
+        overallTier: "F",
+        proofTier: "F",
+        patchTier: "D",
+        summary: "The patch is low quality and carries no real behavior proof.",
+        nextSteps: ["Provide a live run, logs, or a reproducible validation transcript."],
+      },
+      closeComment:
+        "ClawSweeper proposes closing this PR because the requested real-behavior proof never arrived.",
+    },
+  )}
 
 ## Evidence
 
@@ -56,22 +76,42 @@ ClawSweeper proposes closing this PR because the requested real-behavior proof n
 }
 
 function abandonedCloseReport(overrides = {}) {
-  return `${workPlanCandidateReport({
-    repository: "openclaw/openclaw",
-    type: "pull_request",
-    decision: "close",
-    action_taken: "proposed_close",
-    close_reason: "abandoned_pr",
-    confidence: "high",
-    work_candidate: "none",
-    work_status: "none",
-    item_snapshot_hash: "reviewed-snapshot",
-    item_created_at: "2026-05-01T00:00:00Z",
-    item_updated_at: "2026-05-01T00:00:00Z",
-    author_association: "CONTRIBUTOR",
-    item_category: "bug",
-    ...overrides,
-  })}
+  return `${workPlanCandidateReport(
+    {
+      repository: "openclaw/openclaw",
+      type: "pull_request",
+      decision: "close",
+      action_taken: "proposed_close",
+      close_reason: "abandoned_pr",
+      confidence: "high",
+      work_candidate: "none",
+      work_status: "none",
+      item_snapshot_hash: "reviewed-snapshot",
+      item_created_at: "2026-05-01T00:00:00Z",
+      item_updated_at: "2026-05-01T00:00:00Z",
+      author_association: "CONTRIBUTOR",
+      item_category: "bug",
+      ...overrides,
+    },
+    {
+      itemCategory: "bug",
+      realBehaviorProof: {
+        status: "missing",
+        evidenceKind: "not_applicable",
+        needsContributorAction: true,
+        summary: "The branch stalled before proof or fixes arrived.",
+      },
+      prRating: {
+        overallTier: "D",
+        proofTier: "F",
+        patchTier: "D",
+        summary: "The patch is stalled with failing checks and no author activity.",
+        nextSteps: ["Rebase the branch and get checks green."],
+      },
+      closeComment:
+        "ClawSweeper proposes closing this PR as abandoned after a long inactivity window.",
+    },
+  )}
 
 ## Evidence
 
@@ -102,6 +142,11 @@ ClawSweeper proposes closing this PR as abandoned after a long inactivity window
 function stalledPrApplyGhMock(
   reviewComment: string,
   options: {
+    labels?: string[];
+    securityMarker?: boolean;
+    mutationState?: string;
+    labelAfterCloseout?: string;
+    securityMarkerAfterCloseout?: boolean;
     draft?: boolean;
     headCommittedAt?: string;
     sourceRunCreatedAts?: string[];
@@ -114,7 +159,11 @@ function stalledPrApplyGhMock(
     forcePushAt?: string;
     forcePushCommitId?: string;
     maintainerComment?: boolean;
+    viewerDependentMaintainerComment?: boolean;
+    tokenLogPath?: string;
     proofRequestedAt?: string;
+    proofRequestedAgainAt?: string;
+    humanCommentAt?: string;
     mergeable?: boolean | null;
     mergeableState?: string | null;
   } = {},
@@ -144,13 +193,31 @@ function stalledPrApplyGhMock(
       created_at: ${JSON.stringify(options.forcePushAt)}
     }`
     : "";
+  const humanComment = options.humanCommentAt
+    ? `,{
+    id: 9902, node_id: "IC_9902", created_at: "2026-05-01T00:00:00Z",
+    updated_at: ${JSON.stringify(options.humanCommentAt)},
+    author_association: "CONTRIBUTOR", user: { login: "reporter", type: "User" },
+    body: "I am working on the requested proof."
+  }`
+    : "";
+  const newProofRequest = options.proofRequestedAgainAt
+    ? `,{
+    event: "labeled", label: { name: "triage: needs-real-behavior-proof" },
+    created_at: ${JSON.stringify(options.proofRequestedAgainAt)}
+  }`
+    : "";
   const maintainerComment = options.maintainerComment
     ? `,{
       id: 9901,
       html_url: "https://github.com/openclaw/openclaw/pull/321#issuecomment-9901",
       created_at: "2026-05-11T00:00:00Z",
       updated_at: "2026-05-11T00:00:00Z",
-      author_association: "MEMBER",
+      author_association: ${
+        options.viewerDependentMaintainerComment
+          ? 'process.env.GH_TOKEN === "target-app-token" ? "MEMBER" : "CONTRIBUTOR"'
+          : '"MEMBER"'
+      },
       user: { login: "maintainer" },
       body: "Taking a look at this branch."
     }`
@@ -159,24 +226,65 @@ function stalledPrApplyGhMock(
 const rawArgs = process.argv.slice(2);
 const args = rawArgs[0] === "--repo" ? rawArgs.slice(2) : rawArgs;
 const path = args[1] || "";
-if (args[0] === "api" && args[1] === "-i" && /\\/issues\\/321\\/timeline(?:\\?|$)/.test(args[2] || "")) {
+const stateFile = ${JSON.stringify(options.mutationState ?? "")};
+const fs = process.getBuiltinModule("node:fs");
+const state = stateFile && fs.existsSync(stateFile) ? JSON.parse(fs.readFileSync(stateFile,"utf8")) : { closed: false, comments: [], writes: [] };
+if (stateFile && args.join(" ") === "pr close 321") {
+  if (state.closed || state.comments.length !== 1) throw Error("unexpected close order");
+  state.closed = true; state.writes.push("close PR 321"); fs.writeFileSync(stateFile, JSON.stringify(state)); process.exit(0);
+}
+if (stateFile && args.includes("--method") && args[args.indexOf("--method")+1] !== "GET") {
+  if (args[0] !== "api" || path !== "repos/openclaw/openclaw/issues/321/comments" || args[args.indexOf("--method")+1] !== "POST") throw Error("unexpected fixture write: " + args.join(" "));
+  const {body} = JSON.parse(fs.readFileSync(args[args.indexOf("--input")+1],"utf8"));
+  if (!body.includes("clawsweeper-close-applied")) throw Error("unexpected comment");
+  const at = new Date().toISOString();
+  const receipt = {id: 9911, node_id: "IC_9911", user:{login:"clawsweeper[bot]",type:"Bot"},author_association:"NONE",body,created_at:at,updated_at:at,html_url:"https://github.com/openclaw/openclaw/pull/321#issuecomment-9911"};
+  state.comments.push(receipt);
+  if (${JSON.stringify(options.securityMarkerAfterCloseout === true)}) state.comments.push({id:9399,node_id:"IC_9399",user:{login:"clawsweeper[bot]",type:"Bot"},created_at:at,updated_at:at,body:"<!-- clawsweeper-security:security-sensitive item=unknown sha=head-sha -->"});
+  state.writes.push("closeout comment"); fs.writeFileSync(stateFile,JSON.stringify(state)); console.log(JSON.stringify(receipt)); process.exit(0);
+}
+
+${
+  options.tokenLogPath
+    ? `process.getBuiltinModule("node:fs").appendFileSync(${JSON.stringify(options.tokenLogPath)}, JSON.stringify({ path, token: process.env.GH_TOKEN, method: args.includes("--method") ? args[args.indexOf("--method") + 1] : null }) + "\\n");`
+    : ""
+}
+if (args[0] === "api" && args[1] === "graphql") {
+  const query = args.find(arg => arg.startsWith("query=")) || "";
+  if (query.includes("HEAD_REF_FORCE_PUSHED_EVENT")) {
+    const nodes = [{ event: "none" }${forcePushEvent}]
+      .filter(event => event.event === "head_ref_force_pushed")
+      .map(event => ({ createdAt: event.created_at, afterCommit: { oid: event.commit_id } }));
+    console.log(JSON.stringify({ data: { repository: { pullRequest: { timelineItems: {
+      nodes, pageInfo: { hasPreviousPage: false, startCursor: null }
+    } } } } }));
+  } else if (query.includes("nodes(ids:")) {
+    const ids = JSON.parse(query.split("nodes(ids:")[1].split(")")[0]);
+    console.log(JSON.stringify({ data: { nodes: ids.map(id => {
+      const at = id === "IC_9902" ? ${JSON.stringify(options.humanCommentAt ?? null)} : null;
+      return { id, lastEditedAt: at, userContentEdits: { totalCount: at ? 1 : 0,
+        nodes: at ? [{ id: "edit-human", editedAt: at, editor: { __typename: "User", id: 123 } }] : [],
+        pageInfo: { hasNextPage: false, endCursor: null } } };
+    }) } }));
+  } else console.log(JSON.stringify({ data: { repository: { pullRequest: { id: "PR_321", lastEditedAt: null } } } }));
+} else if (args[0] === "api" && args[1] === "-i" && /\\/issues\\/321\\/timeline(?:\\?|$)/.test(args[2] || "")) {
   console.log("HTTP/2 200\\n\\n[]");
 } else if (args[0] === "api" && /\\/issues\\/321\\/comments(?:\\?|$)/.test(path)) {
   console.log(JSON.stringify([[{
-    id: 9321,
+    id: 9321, node_id: "IC_9321",
     html_url: "https://github.com/openclaw/openclaw/pull/321#issuecomment-9321",
     created_at: "2026-05-10T00:00:00Z",
     updated_at: "2026-05-10T00:00:00Z",
     author_association: "NONE",
-    user: { login: "clawsweeper[bot]" },
+    user: { login: "clawsweeper[bot]", type: "Bot" },
     body: ${JSON.stringify(reviewComment)}
-  }${maintainerComment}]]));
+  },...state.comments${maintainerComment}${humanComment}${options.securityMarker ? `,{ id: 9399, user: { login: "clawsweeper[bot]", type: "Bot" }, body: "<!-- clawsweeper-security:security-sensitive item=321 sha=head-sha -->" }` : ""}]]));
 } else if (args[0] === "api" && /\\/issues\\/321\\/timeline(?:\\?|$)/.test(path)) {
   console.log(JSON.stringify([[{
     event: "labeled",
     label: { name: "triage: needs-real-behavior-proof" },
     created_at: ${JSON.stringify(proofRequestedAt)}
-  }${forcePushEvent}]]));
+  }${forcePushEvent}${newProofRequest}]]));
 } else if (args[0] === "api" && /\\/issues\\/321$/.test(path)) {
   console.log(JSON.stringify({
     number: 321,
@@ -186,12 +294,12 @@ if (args[0] === "api" && args[1] === "-i" && /\\/issues\\/321\\/timeline(?:\\?|$
     created_at: "2026-05-01T00:00:00Z",
     updated_at: "2026-05-01T00:00:00Z",
     closed_at: null,
-    state: "open",
+    state: state.closed ? "closed" : "open",
     locked: false,
     active_lock_reason: null,
     author_association: "CONTRIBUTOR",
     user: { login: "reporter" },
-    labels: [],
+    labels: [...${JSON.stringify((options.labels ?? []).map((name) => ({ name })))}, ...(state.comments.length && ${JSON.stringify(options.labelAfterCloseout ?? "")} ? [{name:${JSON.stringify(options.labelAfterCloseout ?? "")}}] : [])],
     assignees: [],
     comments: ${options.maintainerComment ? 2 : 1},
     pull_request: { url: "https://api.github.com/repos/openclaw/openclaw/pulls/321" }
@@ -203,7 +311,7 @@ if (args[0] === "api" && args[1] === "-i" && /\\/issues\\/321\\/timeline(?:\\?|$
     number: 321,
     title: "External stalled PR",
     html_url: "https://github.com/openclaw/openclaw/pull/321",
-    state: "open",
+    state: state.closed ? "closed" : "open",
     draft: ${draft},
     mergeable: ${JSON.stringify(mergeable)},
     mergeable_state: ${JSON.stringify(mergeableState)},
@@ -223,7 +331,7 @@ if (args[0] === "api" && args[1] === "-i" && /\\/issues\\/321\\/timeline(?:\\?|$
 } else if (args[0] === "api" && /\\/actions\\/runs\\?/.test(path)) {
   console.log(JSON.stringify({ workflow_runs: ${JSON.stringify(sourceRuns)} }));
 } else if (args[0] === "api" && /\\/commits\\/head-sha\\/status(?:\\?|$)/.test(path)) {
-  console.log(JSON.stringify({ state: ${JSON.stringify(combinedStatusState)}, statuses: [] }));
+  console.log(JSON.stringify({ state: ${JSON.stringify(combinedStatusState)}, total_count: 0, statuses: [] }));
 } else if (args[0] === "api" && /\\/commits\\/head-sha\\/check-runs(?:\\?|$)/.test(path)) {
   console.log(JSON.stringify({
     total_count: ${checkRunConclusion === null ? 0 : 1},
@@ -262,7 +370,7 @@ function runStalledPrApply(options: {
   closeReason: string;
   ghOptions?: Parameters<typeof stalledPrApplyGhMock>[1];
   dryRun?: boolean;
-}): { entries: ApplyReportEntry[]; itemMarkdown: string; closedExists: boolean } {
+}): { entries: ApplyReportEntry[]; itemMarkdown: string; closedExists: boolean; writes: string[] } {
   const root = mkdtempSync(tmpPrefix);
   try {
     const itemsDir = join(root, "items");
@@ -275,31 +383,42 @@ function runStalledPrApply(options: {
     const synced = reportWithSyncedReviewComment(options.report, 321, options.closeReason);
     writeFileSync(itemPath, synced.report, "utf8");
 
-    withMockGh(root, stalledPrApplyGhMock(synced.comment, options.ghOptions), () => {
-      runApplyDecisionsForTest({
-        itemsDir,
-        closedDir,
-        plansDir,
-        reportPath,
-        extraArgs: [
-          "--target-repo",
-          "openclaw/openclaw",
-          "--apply-kind",
-          "pull_request",
-          "--item-number",
-          "321",
-          "--processed-limit",
-          "1",
-          "--skip-dashboard",
-          ...(options.dryRun === false ? [] : ["--dry-run"]),
-        ],
-      });
-    });
+    const mutationState = join(root, "mutation-state.json");
+    withMockGh(
+      root,
+      stalledPrApplyGhMock(synced.comment, {
+        ...options.ghOptions,
+        ...(options.dryRun === false ? { mutationState } : {}),
+      }),
+      () => {
+        runApplyDecisionsForTest({
+          itemsDir,
+          closedDir,
+          plansDir,
+          reportPath,
+          extraArgs: [
+            "--target-repo",
+            "openclaw/openclaw",
+            "--apply-kind",
+            "pull_request",
+            "--item-number",
+            "321",
+            "--processed-limit",
+            "1",
+            "--skip-dashboard",
+            ...(options.dryRun === false ? [] : ["--dry-run"]),
+          ],
+        });
+      },
+    );
 
     return {
       entries: JSON.parse(readFileSync(reportPath, "utf8")) as ApplyReportEntry[],
       itemMarkdown: existsSync(itemPath) ? readFileSync(itemPath, "utf8") : "",
       closedExists: existsSync(join(closedDir, "321.md")),
+      writes: existsSync(mutationState)
+        ? JSON.parse(readFileSync(mutationState, "utf8")).writes
+        : [],
     };
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -461,6 +580,30 @@ test("stalled-unproven apply keeps a PR open when the proof request is too fresh
   assert.equal(result.closedExists, false);
 });
 
+test("a renewed proof request starts a fresh response window", () => {
+  const result = runStalledPrApply({
+    report: stalledUnprovenCloseReport(),
+    closeReason: "stalled_unproven_pr",
+    ghOptions: { proofRequestedAgainAt: new Date().toISOString() },
+  });
+  assert.equal(result.entries[0]?.action, "kept_open");
+  assert.match(result.entries[0]?.reason ?? "", /proof request to be visible for 14 days/);
+});
+
+for (const closeReason of ["stalled_unproven_pr", "abandoned_pr"] as const) {
+  test(`${closeReason} preserves an ordinary author's recent edited reply`, () => {
+    const result = runStalledPrApply({
+      report:
+        closeReason === "abandoned_pr" ? abandonedCloseReport() : stalledUnprovenCloseReport(),
+      closeReason,
+      ghOptions: { humanCommentAt: new Date().toISOString() },
+    });
+    assert.equal(result.entries[0]?.action, "kept_open");
+    assert.match(result.entries[0]?.reason ?? "", /human edit activity/);
+    assert.equal(result.closedExists, false);
+  });
+}
+
 test("stalled-unproven apply keeps a PR open when a maintainer commented", () => {
   const result = runStalledPrApply({
     report: stalledUnprovenCloseReport(),
@@ -475,6 +618,74 @@ test("stalled-unproven apply keeps a PR open when a maintainer commented", () =>
     },
   ]);
   assert.equal(result.closedExists, false);
+});
+
+test("public publication reads cannot hide maintainer identity from destructive close guards", () => {
+  const fixtureEnv = {
+    EXACT_EVENT_PUBLICATION: "true",
+    GH_TOKEN: "target-app-token",
+    REPO_TOKEN: "workflow-public-token",
+  };
+  const previous = Object.fromEntries(
+    [...Object.keys(fixtureEnv), "GH_HOST"].map((key) => [key, process.env[key]]),
+  );
+  const logRoot = mkdtempSync(tmpPrefix);
+  const tokenLogPath = join(logRoot, "github-token-calls.jsonl");
+  Object.assign(process.env, fixtureEnv);
+  delete process.env.GH_HOST;
+
+  try {
+    const result = runStalledPrApply({
+      report: stalledUnprovenCloseReport(),
+      closeReason: "stalled_unproven_pr",
+      ghOptions: {
+        maintainerComment: true,
+        viewerDependentMaintainerComment: true,
+        tokenLogPath,
+      },
+    });
+    assert.deepEqual(result.entries, [
+      {
+        number: 321,
+        action: "kept_open",
+        reason: "maintainer issue comment blocks inactivity auto-close",
+      },
+    ]);
+    assert.equal(result.closedExists, false);
+
+    const calls = readFileSync(tokenLogPath, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { path: string; token: string; method: string | null });
+    assert.ok(
+      calls.some((call) => call.token === "workflow-public-token" && call.method === null),
+      "ordinary publication reads did not use the workflow token",
+    );
+    assert.ok(
+      calls.some(
+        (call) =>
+          /\/issues\/321\/comments(?:\?|$)/.test(call.path) &&
+          call.token === "target-app-token" &&
+          call.method === "GET",
+      ),
+      "destructive engagement guards did not preserve the App-authoritative maintainer identity",
+    );
+    assert.ok(
+      calls.some(
+        (call) =>
+          call.path.endsWith("/issues/321") &&
+          call.token === "target-app-token" &&
+          call.method === "GET",
+      ),
+      "destructive engagement guards did not preserve App-authoritative issue metadata",
+    );
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(logRoot, { recursive: true, force: true });
+  }
 });
 
 test("apply dry-run closes an abandoned PR with failing checks", () => {
@@ -549,3 +760,88 @@ test("abandoned apply keeps unknown mergeability open when no other stalled stat
   assert.match(result.entries[0]?.reason ?? "", /not draft.*merge-conflicted/);
   assert.equal(result.closedExists, false);
 });
+
+const boundary = "merge-risk: 🚨 security-boundary";
+for (const [reason, makeReport] of [
+  ["abandoned_pr", abandonedCloseReport],
+  ["stalled_unproven_pr", stalledUnprovenCloseReport],
+] as const) {
+  test(`${reason}: the boundary label alone does not veto the ordinary apply decision`, () => {
+    for (const { policy, labels } of [
+      { policy: undefined, labels: [] },
+      { policy: undefined, labels: [boundary] },
+      { policy: "scheduled_stale_pr_only", labels: [boundary] },
+    ]) {
+      const result = runStalledPrApply({
+        report: makeReport(policy ? { publication_policy: policy } : {}),
+        closeReason: reason,
+        ghOptions: { labels },
+      });
+      assert.equal(result.entries[0]?.action, "closed", JSON.stringify(result.entries));
+    }
+  });
+  test(`${reason}: a current security hold, a second protected label, or a recent reply keeps the PR open`, () => {
+    for (const ghOptions of [
+      { labels: [boundary], securityMarker: true },
+      { labels: [boundary, "security-sensitive-changed"] },
+      { labels: [boundary], humanCommentAt: new Date().toISOString() },
+    ]) {
+      const result = runStalledPrApply({
+        report: makeReport({
+          publication_policy: "scheduled_stale_pr_only",
+          pull_head_sha: "head-sha",
+        }),
+        closeReason: reason,
+        ghOptions,
+        dryRun: false,
+      });
+      assert.deepEqual(result.writes, []);
+      assert.notEqual(result.entries[0]?.action, "closed", JSON.stringify(result));
+      assert.equal(result.closedExists, false);
+    }
+  });
+  test(`${reason}: background apply records the closeout, closes the fixture PR, and archives its record`, () => {
+    const result = runStalledPrApply({
+      report: makeReport({
+        publication_policy: "scheduled_stale_pr_only",
+        pull_head_sha: "head-sha",
+      }),
+      closeReason: reason,
+      ghOptions: { labels: [boundary] },
+      dryRun: false,
+    });
+    assert.equal(result.entries[0]?.action, "closed", JSON.stringify(result.entries));
+    assert.deepEqual(result.writes, ["closeout comment", "close PR 321"]);
+    assert.equal(result.closedExists, true);
+  });
+  test(`${reason}: a hold added after the closeout comment prevents the close write`, () => {
+    for (const lateHold of [
+      { labelAfterCloseout: "security" },
+      { labelAfterCloseout: "no-stale" },
+      { securityMarkerAfterCloseout: true },
+    ]) {
+      const result = runStalledPrApply({
+        report: makeReport({
+          publication_policy: "scheduled_stale_pr_only",
+          pull_head_sha: "head-sha",
+        }),
+        closeReason: reason,
+        ghOptions: { labels: [boundary], ...lateHold },
+        dryRun: false,
+      });
+      assert.notEqual(result.entries[0]?.action, "closed", JSON.stringify(result.entries));
+      assert.deepEqual(result.writes, ["closeout comment"]);
+      assert.equal(result.closedExists, false);
+    }
+  });
+  test(`${reason}: comment-only records never grant stale close authority`, () => {
+    assert.equal(
+      runStalledPrApply({
+        report: makeReport({ publication_policy: "record_comment_only" }),
+        closeReason: reason,
+        ghOptions: { labels: [boundary] },
+      }).entries.length,
+      0,
+    );
+  });
+}
