@@ -11,14 +11,19 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import { frontMatterValue } from "../dist/report-front-matter.js";
 
 import {
+  canonicalPullRequestClusterForTest,
   lowSignalCloseReport,
   markedReviewCommentForTest,
   promotionGhMock,
   reportWithSyncedReviewComment,
   runApplyDecisionsForTest,
+  runOpenClawApplyDecisionsForTest,
+  stalePullRequestReport,
   tmpPrefix,
+  withApplyTestWorkspace,
   withMockCodexProof,
   withMockGh,
 } from "./helpers.ts";
@@ -128,15 +133,8 @@ test("apply-decisions skips stale close reports before duplicate PR coverage pro
 });
 
 test("apply-decisions checks duplicate PR coverage proof before syncing corrected review comments", () => {
-  const root = mkdtempSync(tmpPrefix);
-  try {
-    const itemsDir = join(root, "items");
-    const closedDir = join(root, "closed");
-    const plansDir = join(root, "plans");
-    const reportPath = join(root, "apply-report.json");
+  withApplyTestWorkspace(tmpPrefix, ({ root, itemsDir, closedDir, plansDir, reportPath }) => {
     const commentWriteLogPath = join(root, "comment-writes.log");
-    mkdirSync(itemsDir, { recursive: true });
-    mkdirSync(plansDir, { recursive: true });
     const reportMarkdown = lowSignalCloseReport({
       number: 354,
       title: "Unsynced duplicate close",
@@ -144,6 +142,9 @@ test("apply-decisions checks duplicate PR coverage proof before syncing correcte
       work_cluster_refs: JSON.stringify([
         "Superseded by https://github.com/openclaw/openclaw/pull/400",
       ]),
+      root_cause_cluster: canonicalPullRequestClusterForTest(
+        "https://github.com/openclaw/openclaw/pull/400",
+      ),
     }).replace(
       "Closing this PR because the branch is not a useful landing base.",
       "Closing this PR as superseded by https://github.com/openclaw/openclaw/pull/400.",
@@ -181,19 +182,11 @@ test("apply-decisions checks duplicate PR coverage proof before syncing correcte
             reason: "PR A still has unique fallback route behavior that PR B does not cover.",
           },
           () => {
-            runApplyDecisionsForTest({
+            runOpenClawApplyDecisionsForTest({
               itemsDir,
               closedDir,
               plansDir,
               reportPath,
-              extraArgs: [
-                "--target-repo",
-                "openclaw/openclaw",
-                "--apply-kind",
-                "all",
-                "--processed-limit",
-                "3",
-              ],
             });
           },
         );
@@ -221,32 +214,25 @@ test("apply-decisions checks duplicate PR coverage proof before syncing correcte
     const blockedReport = readFileSync(join(itemsDir, "354.md"), "utf8");
     assert.match(blockedReport, /^decision: keep_open$/m);
     assert.match(blockedReport, /^review_comment_synced_at:/m);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+  });
 });
 
 test("apply-decisions closes existing duplicate PR close proposals when coverage proof says covered", () => {
-  const root = mkdtempSync(tmpPrefix);
-  try {
-    const itemsDir = join(root, "items");
-    const closedDir = join(root, "closed");
-    const plansDir = join(root, "plans");
-    const reportPath = join(root, "apply-report.json");
-    mkdirSync(itemsDir, { recursive: true });
-    mkdirSync(plansDir, { recursive: true });
+  withApplyTestWorkspace(tmpPrefix, ({ root, itemsDir, closedDir, plansDir, reportPath }) => {
+    const canonical = "https://github.com/openclaw/openclaw/pull/400";
+    const mutationLog = join(root, "mutations.log");
     const synced = reportWithSyncedReviewComment(
-      lowSignalCloseReport({
+      stalePullRequestReport({
         number: 349,
         title: "Provider route fallback",
+        decision: "close",
+        action_taken: "proposed_close",
+        pull_head_sha: "head-sha",
+        reviewed_at: new Date().toISOString(),
         close_reason: "duplicate_or_superseded",
-        work_cluster_refs: JSON.stringify([
-          "Superseded by https://github.com/openclaw/openclaw/pull/400",
-        ]),
-      }).replace(
-        "Closing this PR because the branch is not a useful landing base.",
-        "Closing this PR as superseded by https://github.com/openclaw/openclaw/pull/400.",
-      ),
+        work_cluster_refs: JSON.stringify([`Superseded by ${canonical}`]),
+        root_cause_cluster: canonicalPullRequestClusterForTest(canonical),
+      }) + `\n## Close Comment\n\nClosing this PR as superseded by ${canonical}.\n`,
       349,
       "duplicate_or_superseded",
     );
@@ -258,11 +244,14 @@ test("apply-decisions closes existing duplicate PR close proposals when coverage
         number: 349,
         title: "Provider route fallback",
         comment: synced.comment,
+        closeCommandLogPath: mutationLog,
+        itemUpdatedAtAfterLabelSyncLogPath: mutationLog,
+        trackCommentActivity: true,
         linkedPulls: {
           400: {
             number: 400,
             title: "Provider cleanup",
-            html_url: "https://github.com/openclaw/openclaw/pull/400",
+            html_url: canonical,
             state: "closed",
             merged_at: "2026-05-02T00:00:00Z",
             body: "Includes the fallback route behavior from PR 349.",
@@ -280,26 +269,25 @@ test("apply-decisions closes existing duplicate PR close proposals when coverage
             reason: "PR B carries forward PR A's fallback route behavior.",
           },
           () => {
-            runApplyDecisionsForTest({
+            runOpenClawApplyDecisionsForTest({
               itemsDir,
               closedDir,
               plansDir,
               reportPath,
-              extraArgs: [
-                "--target-repo",
-                "openclaw/openclaw",
-                "--dry-run",
-                "--apply-kind",
-                "all",
-                "--processed-limit",
-                "3",
-              ],
+              extraArgs: ["--skip-dashboard", "--item-number", "349"],
             });
           },
         );
       },
     );
 
+    assert.match(
+      readFileSync(mutationLog, "utf8"),
+      /^issue edit 349 --remove-label status: 📣 needs proof$/m,
+    );
+    const labels = frontMatterValue(readFileSync(join(closedDir, "349.md"), "utf8"), "labels");
+    assert.ok(labels);
+    assert.ok(!JSON.parse(labels).includes("status: 📣 needs proof"));
     const report = JSON.parse(readFileSync(reportPath, "utf8")) as Array<{
       action: string;
       reason: string;
@@ -312,30 +300,25 @@ test("apply-decisions closes existing duplicate PR close proposals when coverage
       report.find((entry) => entry.action === "closed")?.reason ?? "",
       /duplicate or superseded/,
     );
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+  });
 });
 
 test("apply-decisions permits a trusted deferred close-proof command status through post-proof freshness", () => {
-  const root = mkdtempSync(tmpPrefix);
-  try {
-    const itemsDir = join(root, "items");
-    const closedDir = join(root, "closed");
-    const plansDir = join(root, "plans");
-    const reportPath = join(root, "apply-report.json");
-    mkdirSync(itemsDir, { recursive: true });
-    mkdirSync(plansDir, { recursive: true });
+  withApplyTestWorkspace(tmpPrefix, ({ root, itemsDir, closedDir, plansDir, reportPath }) => {
     const synced = reportWithSyncedReviewComment(
       lowSignalCloseReport({
         number: 363,
         title: "Provider route fallback",
         action_taken: "retry_pr_close_coverage_proof",
         item_source_revision: sourceRevisionForTest("Provider route fallback"),
+        pull_head_sha: "head-sha",
         close_reason: "duplicate_or_superseded",
         work_cluster_refs: JSON.stringify([
           "Superseded by https://github.com/openclaw/openclaw/pull/400",
         ]),
+        root_cause_cluster: canonicalPullRequestClusterForTest(
+          "https://github.com/openclaw/openclaw/pull/400",
+        ),
       }).replace(
         "Closing this PR because the branch is not a useful landing base.",
         "Closing this PR as superseded by https://github.com/openclaw/openclaw/pull/400.",
@@ -358,7 +341,7 @@ test("apply-decisions permits a trusted deferred close-proof command status thro
             html_url: "https://github.com/openclaw/openclaw/pull/363#issuecomment-9363",
             created_at: "2026-05-01T01:00:00Z",
             updated_at: "2026-05-01T01:00:00Z",
-            user: { login: "clawsweeper" },
+            user: { login: "clawsweeper[bot]" },
             body: synced.comment,
           },
           {
@@ -366,7 +349,7 @@ test("apply-decisions permits a trusted deferred close-proof command status thro
             html_url: "https://github.com/openclaw/openclaw/pull/363#issuecomment-9364",
             created_at: "2026-05-01T01:30:00Z",
             updated_at: "2026-05-01T02:00:00Z",
-            user: { login: "clawsweeper" },
+            user: { login: "clawsweeper[bot]" },
             body: "<!-- clawsweeper-command-status: close-coverage-proof-pending -->",
           },
         ],
@@ -374,7 +357,7 @@ test("apply-decisions permits a trusted deferred close-proof command status thro
           {
             event: "commented",
             created_at: "2026-05-01T01:30:00Z",
-            actor: { login: "clawsweeper" },
+            actor: { login: "clawsweeper[bot]" },
           },
         ],
         linkedPulls: {
@@ -399,20 +382,12 @@ test("apply-decisions permits a trusted deferred close-proof command status thro
             reason: "PR B carries forward PR A's fallback route behavior.",
           },
           () => {
-            runApplyDecisionsForTest({
+            runOpenClawApplyDecisionsForTest({
               itemsDir,
               closedDir,
               plansDir,
               reportPath,
-              extraArgs: [
-                "--target-repo",
-                "openclaw/openclaw",
-                "--dry-run",
-                "--apply-kind",
-                "all",
-                "--processed-limit",
-                "3",
-              ],
+              dryRun: true,
             });
           },
         );
@@ -426,26 +401,18 @@ test("apply-decisions permits a trusted deferred close-proof command status thro
     assert.equal(
       report.some((entry) => entry.action === "closed"),
       true,
+      JSON.stringify(report, null, 2),
     );
     assert.match(
       report.find((entry) => entry.action === "closed")?.reason ?? "",
       /duplicate or superseded/,
     );
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+  });
 });
 
 test("apply-decisions rejects a source edit masked by a deferred close-proof status", () => {
-  const root = mkdtempSync(tmpPrefix);
-  try {
-    const itemsDir = join(root, "items");
-    const closedDir = join(root, "closed");
-    const plansDir = join(root, "plans");
-    const reportPath = join(root, "apply-report.json");
+  withApplyTestWorkspace(tmpPrefix, ({ root, itemsDir, closedDir, plansDir, reportPath }) => {
     const proofLogPath = join(root, "proof.log");
-    mkdirSync(itemsDir, { recursive: true });
-    mkdirSync(plansDir, { recursive: true });
     const reviewedTitle = "Provider route fallback";
     const synced = reportWithSyncedReviewComment(
       lowSignalCloseReport({
@@ -514,20 +481,12 @@ test("apply-decisions rejects a source edit masked by a deferred close-proof sta
             invocationLogPath: proofLogPath,
           },
           () => {
-            runApplyDecisionsForTest({
+            runOpenClawApplyDecisionsForTest({
               itemsDir,
               closedDir,
               plansDir,
               reportPath,
-              extraArgs: [
-                "--target-repo",
-                "openclaw/openclaw",
-                "--dry-run",
-                "--apply-kind",
-                "all",
-                "--processed-limit",
-                "3",
-              ],
+              dryRun: true,
             });
           },
         );
@@ -541,29 +500,24 @@ test("apply-decisions rejects a source edit masked by a deferred close-proof sta
     assert.equal(report[0]?.action, "skipped_changed_since_review");
     assert.match(report[0]?.reason ?? "", /updated_at changed/);
     assert.equal(existsSync(proofLogPath), false);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+  });
 });
 
 test("apply-decisions records successful duplicate PR coverage proof for closed PRs", () => {
-  const root = mkdtempSync(tmpPrefix);
-  try {
-    const itemsDir = join(root, "items");
-    const closedDir = join(root, "closed");
-    const plansDir = join(root, "plans");
-    const reportPath = join(root, "apply-report.json");
+  withApplyTestWorkspace(tmpPrefix, ({ root, itemsDir, closedDir, plansDir, reportPath }) => {
     const closeAppliedBodyLogPath = join(root, "close-applied-body.log");
-    mkdirSync(itemsDir, { recursive: true });
-    mkdirSync(plansDir, { recursive: true });
     const synced = reportWithSyncedReviewComment(
       lowSignalCloseReport({
         number: 360,
         title: "Provider route fallback",
+        pull_head_sha: "head-sha",
         close_reason: "duplicate_or_superseded",
         work_cluster_refs: JSON.stringify([
           "Superseded by https://github.com/openclaw/openclaw/pull/400",
         ]),
+        root_cause_cluster: canonicalPullRequestClusterForTest(
+          "https://github.com/openclaw/openclaw/pull/400",
+        ),
       }).replace(
         "Closing this PR because the branch is not a useful landing base.",
         "Closing this PR as superseded by https://github.com/openclaw/openclaw/pull/400.",
@@ -602,19 +556,11 @@ test("apply-decisions records successful duplicate PR coverage proof for closed 
             reason: "PR B carries forward PR A's fallback route behavior.",
           },
           () => {
-            runApplyDecisionsForTest({
+            runOpenClawApplyDecisionsForTest({
               itemsDir,
               closedDir,
               plansDir,
               reportPath,
-              extraArgs: [
-                "--target-repo",
-                "openclaw/openclaw",
-                "--apply-kind",
-                "all",
-                "--processed-limit",
-                "3",
-              ],
             });
           },
         );
@@ -633,9 +579,7 @@ test("apply-decisions records successful duplicate PR coverage proof for closed 
       closeAppliedBody,
       /Covering PR: https:\/\/github\.com\/openclaw\/openclaw\/pull\/400\./,
     );
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+  });
 });
 
 test("apply-decisions consumes a bound precomputed proof without invoking Codex", () => {
@@ -654,10 +598,14 @@ test("apply-decisions consumes a bound precomputed proof without invoking Codex"
       lowSignalCloseReport({
         number: 361,
         title: "Provider route fallback",
+        pull_head_sha: "head-sha",
         close_reason: "duplicate_or_superseded",
         work_cluster_refs: JSON.stringify([
           "Superseded by https://github.com/openclaw/openclaw/pull/400",
         ]),
+        root_cause_cluster: canonicalPullRequestClusterForTest(
+          "https://github.com/openclaw/openclaw/pull/400",
+        ),
       }).replace(
         "Closing this PR because the branch is not a useful landing base.",
         "Closing this PR as superseded by https://github.com/openclaw/openclaw/pull/400.",
@@ -793,7 +741,7 @@ test("apply-decisions consumes a bound precomputed proof without invoking Codex"
   }
 });
 
-test("apply-decisions bounds proof envelopes for reports with many canonical PR refs", () => {
+test("apply-decisions runs coverage proof only for the typed canonical PR and the verified fixed PR", () => {
   const root = mkdtempSync(tmpPrefix);
   try {
     const itemsDir = join(root, "items");
@@ -810,11 +758,20 @@ test("apply-decisions bounds proof envelopes for reports with many canonical PR 
         number: 365,
         title: "Provider route fallback",
         close_reason: "duplicate_or_superseded",
+        // PRs 402-404 appear only in prose, so they are never proof candidates.
         work_cluster_refs: JSON.stringify(
           coveringNumbers.map(
             (number) => `Superseded by https://github.com/openclaw/openclaw/pull/${number}`,
           ),
         ),
+        root_cause_cluster: canonicalPullRequestClusterForTest(
+          "https://github.com/openclaw/openclaw/pull/400",
+        ),
+        fixed_pr_url: "https://github.com/openclaw/openclaw/pull/401",
+        fixed_pr_number: "401",
+        fixed_pr_merged_at: "2026-05-02T00:00:00Z",
+        fixed_pr_confidence: "high",
+        fixed_pr_source: "GitHub commit PR lookup",
       }).replace(
         "Closing this PR because the branch is not a useful landing base.",
         "Closing this PR as superseded by the linked canonical pull requests.",
@@ -880,11 +837,11 @@ test("apply-decisions bounds proof envelopes for reports with many canonical PR 
       },
     );
 
-    assert.equal(readFileSync(proofLogPath, "utf8").trim().split("\n").length, 4);
+    assert.equal(readFileSync(proofLogPath, "utf8").trim().split("\n").length, 2);
     const proofFiles = readdirSync(join(artifactDir, "pr-close-coverage-proof")).filter((name) =>
       name.endsWith(".proof.json"),
     );
-    assert.equal(proofFiles.length, 4);
+    assert.deepEqual(proofFiles.sort(), ["365-400.proof.json", "365-401.proof.json"]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -908,6 +865,9 @@ test("apply-decisions fails closed when a required precomputed proof is missing"
         work_cluster_refs: JSON.stringify([
           "Superseded by https://github.com/openclaw/openclaw/pull/400",
         ]),
+        root_cause_cluster: canonicalPullRequestClusterForTest(
+          "https://github.com/openclaw/openclaw/pull/400",
+        ),
       }).replace(
         "Closing this PR because the branch is not a useful landing base.",
         "Closing this PR as superseded by https://github.com/openclaw/openclaw/pull/400.",
@@ -991,14 +951,7 @@ test("apply-decisions fails closed when a required precomputed proof is missing"
 });
 
 test("apply-decisions filters covering PR bot comments from coverage proof", () => {
-  const root = mkdtempSync(tmpPrefix);
-  try {
-    const itemsDir = join(root, "items");
-    const closedDir = join(root, "closed");
-    const plansDir = join(root, "plans");
-    const reportPath = join(root, "apply-report.json");
-    mkdirSync(itemsDir, { recursive: true });
-    mkdirSync(plansDir, { recursive: true });
+  withApplyTestWorkspace(tmpPrefix, ({ root, itemsDir, closedDir, plansDir, reportPath }) => {
     const synced = reportWithSyncedReviewComment(
       lowSignalCloseReport({
         number: 363,
@@ -1007,6 +960,9 @@ test("apply-decisions filters covering PR bot comments from coverage proof", () 
         work_cluster_refs: JSON.stringify([
           "Superseded by https://github.com/openclaw/openclaw/pull/400",
         ]),
+        root_cause_cluster: canonicalPullRequestClusterForTest(
+          "https://github.com/openclaw/openclaw/pull/400",
+        ),
       }).replace(
         "Closing this PR because the branch is not a useful landing base.",
         "Closing this PR as superseded by https://github.com/openclaw/openclaw/pull/400.",
@@ -1067,20 +1023,12 @@ test("apply-decisions filters covering PR bot comments from coverage proof", () 
             unexpectedPromptIncludes: "AUTOMATION_SHOULD_NOT_REACH_SWEEP_PROOF",
           },
           () => {
-            runApplyDecisionsForTest({
+            runOpenClawApplyDecisionsForTest({
               itemsDir,
               closedDir,
               plansDir,
               reportPath,
-              extraArgs: [
-                "--target-repo",
-                "openclaw/openclaw",
-                "--dry-run",
-                "--apply-kind",
-                "all",
-                "--processed-limit",
-                "3",
-              ],
+              dryRun: true,
             });
           },
         );
@@ -1094,21 +1042,12 @@ test("apply-decisions filters covering PR bot comments from coverage proof", () 
       report.some((entry) => entry.action === "closed"),
       true,
     );
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+  });
 });
 
 test("apply-decisions rechecks duplicate PR freshness after coverage proof passes", () => {
-  const root = mkdtempSync(tmpPrefix);
-  try {
-    const itemsDir = join(root, "items");
-    const closedDir = join(root, "closed");
-    const plansDir = join(root, "plans");
-    const reportPath = join(root, "apply-report.json");
+  withApplyTestWorkspace(tmpPrefix, ({ root, itemsDir, closedDir, plansDir, reportPath }) => {
     const proofLogPath = join(root, "proof.log");
-    mkdirSync(itemsDir, { recursive: true });
-    mkdirSync(plansDir, { recursive: true });
     const synced = reportWithSyncedReviewComment(
       lowSignalCloseReport({
         number: 357,
@@ -1117,6 +1056,9 @@ test("apply-decisions rechecks duplicate PR freshness after coverage proof passe
         work_cluster_refs: JSON.stringify([
           "Superseded by https://github.com/openclaw/openclaw/pull/400",
         ]),
+        root_cause_cluster: canonicalPullRequestClusterForTest(
+          "https://github.com/openclaw/openclaw/pull/400",
+        ),
       }).replace(
         "Closing this PR because the branch is not a useful landing base.",
         "Closing this PR as superseded by https://github.com/openclaw/openclaw/pull/400.",
@@ -1157,19 +1099,11 @@ test("apply-decisions rechecks duplicate PR freshness after coverage proof passe
             invocationLogPath: proofLogPath,
           },
           () => {
-            runApplyDecisionsForTest({
+            runOpenClawApplyDecisionsForTest({
               itemsDir,
               closedDir,
               plansDir,
               reportPath,
-              extraArgs: [
-                "--target-repo",
-                "openclaw/openclaw",
-                "--apply-kind",
-                "all",
-                "--processed-limit",
-                "3",
-              ],
             });
           },
         );
@@ -1187,29 +1121,25 @@ test("apply-decisions rechecks duplicate PR freshness after coverage proof passe
     assert.equal(report[0]?.action, "skipped_changed_since_review");
     assert.match(report[0]?.reason ?? "", /updated_at changed/);
     assert.equal(existsSync(join(closedDir, "357.md")), false);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+  });
 });
 
-test("apply-decisions rechecks covering PR freshness after coverage proof passes", () => {
-  const root = mkdtempSync(tmpPrefix);
-  try {
-    const itemsDir = join(root, "items");
-    const closedDir = join(root, "closed");
-    const plansDir = join(root, "plans");
-    const reportPath = join(root, "apply-report.json");
+test("apply-decisions rejects a same-timestamp covering PR snapshot change after proof", () => {
+  withApplyTestWorkspace(tmpPrefix, ({ root, itemsDir, closedDir, plansDir, reportPath }) => {
     const proofLogPath = join(root, "proof.log");
-    mkdirSync(itemsDir, { recursive: true });
-    mkdirSync(plansDir, { recursive: true });
     const synced = reportWithSyncedReviewComment(
       lowSignalCloseReport({
         number: 360,
         title: "Provider route fallback",
+        item_source_revision: sourceRevisionForTest("Provider route fallback"),
+        pull_head_sha: "head-sha",
         close_reason: "duplicate_or_superseded",
         work_cluster_refs: JSON.stringify([
           "Superseded by https://github.com/openclaw/openclaw/pull/400",
         ]),
+        root_cause_cluster: canonicalPullRequestClusterForTest(
+          "https://github.com/openclaw/openclaw/pull/400",
+        ),
       }).replace(
         "Closing this PR because the branch is not a useful landing base.",
         "Closing this PR as superseded by https://github.com/openclaw/openclaw/pull/400.",
@@ -1246,7 +1176,7 @@ test("apply-decisions rechecks covering PR freshness after coverage proof passes
             html_url: "https://github.com/openclaw/openclaw/pull/400",
             state: "closed",
             merged_at: "2026-05-02T00:00:00Z",
-            updated_at: "2026-05-01T00:05:00Z",
+            updated_at: "2026-05-01T00:00:00Z",
             body: "Changed after proof ran.",
             comments: [],
             labels: [],
@@ -1263,19 +1193,11 @@ test("apply-decisions rechecks covering PR freshness after coverage proof passes
             invocationLogPath: proofLogPath,
           },
           () => {
-            runApplyDecisionsForTest({
+            runOpenClawApplyDecisionsForTest({
               itemsDir,
               closedDir,
               plansDir,
               reportPath,
-              extraArgs: [
-                "--target-repo",
-                "openclaw/openclaw",
-                "--apply-kind",
-                "all",
-                "--processed-limit",
-                "3",
-              ],
             });
           },
         );
@@ -1293,9 +1215,8 @@ test("apply-decisions rechecks covering PR freshness after coverage proof passes
     assert.match(
       report.find((entry) => entry.action === "retry_pr_close_coverage_proof")?.reason ?? "",
       /linked canonical PR #400 changed after coverage proof/,
+      JSON.stringify(report, null, 2),
     );
     assert.equal(existsSync(join(closedDir, "360.md")), false);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+  });
 });

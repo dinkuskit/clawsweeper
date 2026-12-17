@@ -1,13 +1,31 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
+import { requiredRawEnv as envValue } from "../required-env.js";
+import {
+  assertReportPublicationPolicy,
+  decisionPublicationPolicy,
+  reportPublicationPolicy,
+} from "../manual-publication-policy.js";
+import {
+  assertManualPublicationAuthority,
+  manualPublicationOwnerFromEnv,
+  ManualPublicationAuthorityTransportError,
+  manualPublicationAuthorityTransportErrorFromStderr,
+} from "../manual-publication-authority.js";
+import { ghErrorText } from "./github-cli.js";
+import { errorFingerprint } from "./error-fingerprint.js";
+import { closeReasonItemKindError } from "../clawsweeper-close-reasons.js";
+import { validReviewLeaseIdentity } from "../review-comment-markers.js";
+import { readReviewRecord } from "../review-record.js";
+import { frontMatterValue } from "../report-front-matter.js";
 import {
   applyEventSnapshot,
   applyEventSnapshotIfCurrent,
   captureEventBaseSnapshot,
   captureEventSnapshot,
+  eventRecordDirectories,
   eventSnapshotMatchesCurrent,
   type EventRecordPaths,
   resetEventSnapshot,
@@ -21,32 +39,18 @@ import {
   exactEventRoutingDeferred,
   type EventApplyAction,
 } from "./event-apply-proof.js";
-import {
-  captureStatePublishBaseline,
-  commitMessageForPublishedPaths,
-  configureGitUser,
-  GitCommandTimeoutError,
-  hardResetToRemoteMain,
-  hasStagedChanges,
-  publishRoot,
-  pushSingleRecordTupleCommit,
-  refreshSourceAfterStatePublish,
-  runGit,
-  setTokenOrigin,
-  setStatePublishTelemetryObserver,
-  stagePaths,
-  StatePublishContentionError,
-  syncPublishPaths,
-  withStatePublishLease,
-} from "./git-publish.js";
 import { isJsonObject } from "./json-types.js";
 import { RecordTupleError } from "./record-tuple.js";
 import {
-  StateWriterTelemetryRecorder,
-  type StateWriterTelemetryObserver,
-} from "./state-writer-telemetry-recorder.js";
-import { stateWriterProgressReporter } from "./state-writer-progress-reporter.js";
-import type { StateWriterOperation } from "../state-writer-telemetry.js";
+  GitHubRateLimitError,
+  ghRetryKind,
+  isGitHubNotFoundError,
+  isLockedConversationCommentError,
+} from "../github-retry.js";
+import {
+  postDirectPublicationResult,
+  prepareDirectPublicationPayload,
+} from "./exact-review-direct-publication.js";
 import {
   staleEventDisposition,
   staleEventDispositionOutputLines,
@@ -54,10 +58,14 @@ import {
 } from "./stale-event-disposition.js";
 import {
   prepareStateMutationPlan,
+  type PreparedStateMutationPlan,
+  type StateMutationIdentity,
   type StateMutationSourceOperation,
 } from "./state-publication-mutation.js";
 
 type EventOptions = {
+  codeRoot: string;
+  workRoot: string;
   targetRepo: string;
   itemNumber: string;
   closeReasons: string;
@@ -85,7 +93,6 @@ type PublishedEventSnapshot = {
   routingDeferred: boolean;
   terminalClosed: boolean;
   terminalMissing: boolean;
-  stateWriter?: StateWriterOperation;
 };
 
 class GuardedOpenPublishRaceError extends Error {}
@@ -99,6 +106,7 @@ class PublicationResultError extends Error {
       | "missing_record_tuple"
       | "tuple_protocol_invalid"
       | "policy_invariant"
+      | "state_contention"
       | "unknown_failure",
     message: string,
   ) {
@@ -110,22 +118,45 @@ const options = eventOptionsFromEnv();
 try {
   await publishEventResult(options);
 } catch (error) {
-  const retryableFailure =
-    error instanceof GitCommandTimeoutError || error instanceof StatePublishContentionError;
   const reasonCode =
-    error instanceof GitCommandTimeoutError
-      ? "github_transient"
-      : error instanceof StatePublishContentionError
-        ? "state_contention"
-        : error instanceof PublicationResultError
-          ? error.reasonCode
-          : error instanceof RecordTupleError
-            ? "tuple_protocol_invalid"
-            : "unknown_failure";
-  writePublicationCompletionOutputs(
-    retryableFailure ? "retryable_failure" : "permanent_failure",
+    error instanceof ManualPublicationAuthorityTransportError
+      ? "state_contention"
+      : error instanceof GitHubRateLimitError
+        ? "github_rate_limit"
+        : ghRetryKind(error) === "transient"
+          ? "github_transient"
+          : error instanceof PublicationResultError
+            ? error.reasonCode
+            : error instanceof RecordTupleError
+              ? "tuple_protocol_invalid"
+              : "unknown_failure";
+  const completionKind = ["state_contention", "github_rate_limit", "github_transient"].includes(
     reasonCode,
-    errorFingerprint(error),
+  )
+    ? "retryable_failure"
+    : "permanent_failure";
+  const fingerprint = errorFingerprint(error);
+  if (options.batchMutationOutput) {
+    writeBatchMutationResult(options.batchMutationOutput, {
+      kind: completionKind,
+      reasonCode,
+      errorFingerprint: fingerprint,
+      ...(error instanceof GitHubRateLimitError
+        ? {
+            retryAt: error.retryAt,
+            rateLimitScope: error.scope,
+            rateLimitProvenance: error.provenance,
+            rateLimitAuthoritative: error.authoritative,
+            attempted: true,
+          }
+        : {}),
+    });
+  }
+  writePublicationCompletionOutputs(
+    completionKind,
+    reasonCode,
+    fingerprint,
+    error instanceof GitHubRateLimitError ? error.retryAt : undefined,
   );
   throw error;
 }
@@ -133,25 +164,72 @@ try {
 async function publishEventResult(options: EventOptions): Promise<void> {
   validateTargetRepo(options.targetRepo);
   validateItemNumber(options.itemNumber);
-  const repository = process.env.GITHUB_REPOSITORY;
-  const repoToken = process.env.REPO_TOKEN;
-  if (!publishRoot() && repository && repoToken) setTokenOrigin(repoToken, repository);
-  configureGitUser();
-
+  const artifact = join(options.artifactDir, `${options.itemNumber}.md`);
+  const claimedPolicy = process.env.EXACT_REVIEW_DECISION
+    ? decisionPublicationPolicy(JSON.parse(process.env.EXACT_REVIEW_DECISION))
+    : undefined;
+  if (!fs.existsSync(artifact)) {
+    // Hydrated canonical state is a base, never a newly produced review.
+    if (claimedPolicy)
+      throw new PublicationResultError(
+        "missing_record_tuple",
+        "Manual publication report is absent",
+      );
+    fs.rmSync(options.reportPath, { force: true });
+    writeSummary({
+      targetRepo: options.targetRepo,
+      itemNumber: options.itemNumber,
+      syncedCount: 0,
+      closedCount: 0,
+      missingCount: 0,
+      closeReasons: options.closeReasons,
+    });
+    writeStaleEventDispositionOutputs(staleEventDisposition("missing"));
+    if (options.batchMutationOutput)
+      writeBatchMutationResult(options.batchMutationOutput, {
+        kind: "superseded",
+        disposition: { requeueLatestExpected: false },
+      });
+    return;
+  }
+  const markdown = fs.readFileSync(artifact, "utf8");
+  const reviewedDecision = readReviewRecord(markdown)?.decision;
+  const itemKind = frontMatterValue(markdown, "type");
+  if (
+    reviewedDecision?.decision === "close" &&
+    (itemKind === "issue" || itemKind === "pull_request")
+  ) {
+    const kindError = closeReasonItemKindError(reviewedDecision.closeReason, itemKind);
+    if (kindError) throw new PublicationResultError("policy_invariant", kindError);
+  }
+  const policy = reportPublicationPolicy(markdown);
+  if (process.env.EXACT_REVIEW_DECISION) assertReportPublicationPolicy(markdown, claimedPolicy);
+  if (policy) {
+    const allowedArtifacts = new Set([`${options.itemNumber}.md`, "review-cache-metrics.json"]);
+    if (
+      fs
+        .readdirSync(options.artifactDir, { withFileTypes: true })
+        .some((entry) => !entry.isFile() || !allowedArtifacts.has(entry.name))
+    )
+      throw new Error(
+        "manual publication artifact directory must contain only the selected report and review cache metadata",
+      );
+    assertManualPublicationAuthority(markdown, options.targetRepo, Number(options.itemNumber));
+    options.reviewOnly = true;
+  }
+  // Snapshot helpers use relative record paths, not the caller's code directory.
+  process.chdir(options.workRoot);
   const recordStore = {
     targetRepo: options.targetRepo,
     itemNumber: options.itemNumber,
     snapshotDir: options.snapshotDir,
   };
-
   resetEventSnapshot(recordStore);
-  captureEventBaseSnapshot(recordStore);
+  const recordPaths = captureEventBaseSnapshot(recordStore, { sourceRoot: options.workRoot });
   fs.rmSync(options.reportPath, { force: true });
 
-  runStreaming("pnpm", [
-    "run",
+  runClawsweeper(options, [
     "apply-artifacts",
-    "--",
     "--target-repo",
     options.targetRepo,
     "--artifact-dir",
@@ -159,37 +237,29 @@ async function publishEventResult(options: EventOptions): Promise<void> {
     "--skip-reconcile",
     "--skip-dashboard",
     "--replay-closed-artifacts",
+    ...eventRecordDirectoryArgs(options, recordPaths),
   ]);
 
   // Preserve the exact artifact candidate before refreshing the state checkout.
   // A stale event must be rejected before apply-decisions can comment, label,
   // or close anything on GitHub.
-  const recordPaths = captureEventSnapshot(recordStore);
-  hardResetToRemoteMain();
-  const stateBaseCommit = captureStatePublishBaseline();
-  const stateRoot = publishRoot();
+  captureEventSnapshot(recordStore);
   const preflightResult = applyEventSnapshotIfCurrent(
     recordPaths,
-    stateRoot ? { remoteRoot: stateRoot } : {},
-    () => runApplyDecisions(options),
+    { remoteRoot: options.workRoot },
+    () => runApplyDecisions(options, recordPaths),
   );
   if (
     preflightResult === "remote-closed" ||
     preflightResult === "remote-newer" ||
     preflightResult === "missing"
   ) {
-    const disposition = staleEventDisposition(preflightResult);
+    const disposition = {
+      ...staleEventDisposition(preflightResult),
+      ...(policy ? { requeueLatest: false } : {}),
+    };
     console.log(
       `Skipping stale event apply for ${options.targetRepo}#${options.itemNumber}: ${disposition.detail}`,
-    );
-    refreshSourceAfterStatePublish(
-      [
-        recordPaths.itemRecord,
-        recordPaths.closedRecord,
-        recordPaths.planRecord,
-        recordPaths.decisionPacket,
-      ],
-      stateBaseCommit,
     );
     writeSummary({
       targetRepo: options.targetRepo,
@@ -205,7 +275,7 @@ async function publishEventResult(options: EventOptions): Promise<void> {
     // `requeue_latest` hands remote-newer to the source-drift requeue step,
     // which reviews the LATEST revision.
     writeStaleEventDispositionOutputs(disposition);
-    if (options.batchMutationOutput && preflightResult !== "missing")
+    if (options.batchMutationOutput)
       writeBatchMutationResult(options.batchMutationOutput, {
         kind: "superseded",
         disposition: { requeueLatestExpected: disposition.requeueLatest },
@@ -241,13 +311,60 @@ async function publishEventResult(options: EventOptions): Promise<void> {
     exactEventPublication: options.exactEventPublication,
     legacyTuplelessReviewLease,
   });
+  if (policy && requeueLatestExpected) {
+    if (options.batchMutationOutput)
+      writeBatchMutationResult(options.batchMutationOutput, {
+        kind: "superseded",
+        disposition: { requeueLatestExpected: false },
+      });
+    writePublicationCompletionOutputs("superseded", "remote_newer_tuple");
+    return;
+  }
+  const rateLimitYield = exactActions.find(
+    (action) =>
+      action.action === "skipped_runtime_budget" &&
+      /GitHub(?: API)? rate limited until/i.test(action.reason),
+  );
+  if (rateLimitYield) {
+    throw new GitHubRateLimitError(new Error(rateLimitYield.reason));
+  }
   if (options.exactEventPublication && legacyTuplelessReviewLease) {
     console.log(
       `Requeueing ${options.targetRepo}#${options.itemNumber}: legacy exact artifact lacks its durable review lease tuple`,
     );
   }
+  const policyNoopExpected = applyDisposition === "terminal_policy_noop";
   const deferredCloseCoverageExpected = applyDisposition === "close_coverage_deferred";
+  if (applyDisposition === "superseded") {
+    console.log(
+      `Skipping ${options.targetRepo}#${options.itemNumber}: a verified newer durable review tuple is already live`,
+    );
+    writeSummary({
+      targetRepo: options.targetRepo,
+      itemNumber: options.itemNumber,
+      syncedCount: 0,
+      closedCount: 0,
+      missingCount: 0,
+      closeReasons: options.closeReasons,
+    });
+    if (options.batchMutationOutput) {
+      writeBatchMutationResult(options.batchMutationOutput, {
+        kind: "superseded",
+        disposition: { requeueLatestExpected: false },
+      });
+    }
+    writePublicationCompletionOutputs("superseded", "remote_newer_tuple");
+    return;
+  }
   if (activeReviewLeaseRetryAt !== null) {
+    // Batch completion reads its member receipt, not the child step outputs.
+    // Preserve the verified lease deadline so it cannot become an unknown retry.
+    if (options.batchMutationOutput)
+      writeBatchMutationResult(options.batchMutationOutput, {
+        kind: "retryable_failure",
+        reasonCode: "review_lease_active",
+        retryAt: activeReviewLeaseRetryAt,
+      });
     console.log(
       `Deferring ${options.targetRepo}#${options.itemNumber}: active review lease remains active until ${activeReviewLeaseRetryAt}`,
     );
@@ -270,10 +387,12 @@ async function publishEventResult(options: EventOptions): Promise<void> {
     }
   }
   if (
-    syncedCount + closedCount + missingCount === 0 &&
-    guardedOpenAction === null &&
-    !requeueLatestExpected &&
-    !deferredCloseCoverageExpected
+    (applyDisposition === "unproven" && guardedOpenAction === null && !requeueLatestExpected) ||
+    (syncedCount + closedCount + missingCount === 0 &&
+      guardedOpenAction === null &&
+      !requeueLatestExpected &&
+      !deferredCloseCoverageExpected &&
+      !policyNoopExpected)
   ) {
     const observed =
       exactActions
@@ -284,6 +403,42 @@ async function publishEventResult(options: EventOptions): Promise<void> {
       `Event review for ${options.targetRepo}#${options.itemNumber} was not applied; actions: ${observed}`,
     );
   }
+  if (
+    options.exactEventPublication &&
+    syncedCount === 0 &&
+    guardedOpenAction !== "skipped_locked_conversation" &&
+    (guardedOpenAction || policyNoopExpected || closedCount > 0)
+  ) {
+    const owner = frontMatterValue(markdown, "review_lease_owner");
+    const commentId = frontMatterValue(markdown, "review_lease_comment_id");
+    if (owner && commentId && validReviewLeaseIdentity(owner, commentId)) {
+      try {
+        runClawsweeper(options, [
+          "expire-review-lease",
+          "--repo",
+          options.targetRepo,
+          "--item-number",
+          options.itemNumber,
+          "--comment-id",
+          commentId,
+          "--release-owner",
+          owner,
+        ]);
+      } catch (error) {
+        // The lossless comment GET reports only its HTTP status.
+        if (
+          !ghErrorText(error).includes("GitHub API HTTP 404;") &&
+          !isGitHubNotFoundError(error) &&
+          !isLockedConversationCommentError(error)
+        )
+          throw error;
+      }
+    }
+  }
+  if (policyNoopExpected)
+    console.log(
+      `Retaining ${options.targetRepo}#${options.itemNumber} proposal: intentional policy no-op; no GitHub delivery claimed`,
+    );
   const summary = () =>
     writeSummary({
       targetRepo: options.targetRepo,
@@ -303,11 +458,12 @@ async function publishEventResult(options: EventOptions): Promise<void> {
     const prepared = prepareBatchMutation({
       paths: recordPaths,
       options,
-      stateBaseCommit,
+      stateBaseCommit: null,
       guardedOpenAction,
       requeueLatestExpected,
       routableSyncExpected,
       deferredCloseCoverageExpected,
+      policyNoopExpected,
       terminalClosedExpected: closedCount > 0,
       terminalMissingExpected: missingCount > 0,
     });
@@ -315,47 +471,23 @@ async function publishEventResult(options: EventOptions): Promise<void> {
     summary();
     return;
   }
-  for (let attempt = 1; attempt <= 20; attempt += 1) {
-    const published = publishSnapshot({
-      paths: recordPaths,
-      options,
-      summary,
-      stateBaseCommit,
-      guardedOpenAction,
-      requeueLatestExpected,
-      routableSyncExpected,
-      deferredCloseCoverageExpected,
-      terminalClosedExpected: closedCount > 0,
-      terminalMissingExpected: missingCount > 0,
-    });
-    if (published) {
-      writeEventDispositionOutputs(published);
-      return;
-    }
-    const delaySeconds = attempt * 3 + Math.floor(Math.random() * 11);
-    console.log(
-      `Event publish attempt ${attempt} failed; retrying from origin/main in ${delaySeconds}s`,
-    );
-    await sleep(delaySeconds * 1000);
-  }
-  const published = publishSnapshot({
+  const published = await publishSnapshot({
     paths: recordPaths,
     options,
     summary,
-    stateBaseCommit,
     guardedOpenAction,
     requeueLatestExpected,
     routableSyncExpected,
     deferredCloseCoverageExpected,
+    policyNoopExpected,
     terminalClosedExpected: closedCount > 0,
     terminalMissingExpected: missingCount > 0,
   });
-  if (!published) {
-    throw new Error(
-      `Failed to publish event result for ${options.targetRepo}#${options.itemNumber}`,
-    );
-  }
-  writeEventDispositionOutputs(published);
+  const reviewHeadSha =
+    published.remoteTupleVerified && itemKind === "pull_request"
+      ? frontMatterValue(markdown, "pull_head_sha")
+      : undefined;
+  writeEventDispositionOutputs(published, reviewHeadSha);
 }
 
 function prepareBatchMutation({
@@ -366,6 +498,7 @@ function prepareBatchMutation({
   requeueLatestExpected,
   routableSyncExpected,
   deferredCloseCoverageExpected,
+  policyNoopExpected,
   terminalClosedExpected,
   terminalMissingExpected,
 }: {
@@ -376,13 +509,11 @@ function prepareBatchMutation({
   requeueLatestExpected: boolean;
   routableSyncExpected: boolean;
   deferredCloseCoverageExpected: boolean;
+  policyNoopExpected: boolean;
   terminalClosedExpected: boolean;
   terminalMissingExpected: boolean;
 }) {
-  const stateRoot = publishRoot();
-  if (!stateRoot) throw new Error("Batch mutation preparation requires an isolated state root");
-  hardResetToRemoteMain();
-  const snapshotResult = applyEventSnapshot(paths, { remoteRoot: stateRoot });
+  const snapshotResult = applyEventSnapshot(paths, { remoteRoot: options.workRoot });
   if (snapshotResult === "remote-closed" || snapshotResult === "remote-newer") {
     return { kind: "superseded" as const };
   }
@@ -392,41 +523,19 @@ function prepareBatchMutation({
       `No event record snapshot for ${paths.targetSlug}#${options.itemNumber}`,
     );
   }
-  const commitPaths = [
-    paths.itemRecord,
-    paths.closedRecord,
-    paths.planRecord,
-    paths.decisionPacket,
-  ];
-  syncPublishPaths(commitPaths);
-  const operations: StateMutationSourceOperation[] = [];
-  for (const path of commitPaths) {
-    const expectedOid = runGit(["rev-parse", "--verify", `HEAD:${path}`], {
-      allowFailure: true,
-      quiet: true,
-    }).trim();
-    const statePath = `${stateRoot}/${path}`;
-    if (!fs.existsSync(statePath)) {
-      if (expectedOid) operations.push({ path, expectedOid, delete: true });
-      continue;
-    }
-    operations.push({
-      path,
-      expectedOid: expectedOid || null,
-      content: fs.readFileSync(statePath),
-    });
-  }
-  if (!operations.length) {
-    throw new Error(`Batch mutation for ${paths.targetSlug}#${options.itemNumber} is empty`);
-  }
-  const plan = prepareStateMutationPlan({
-    identity: {
+  const plan = prepareTupleMutationPlan(
+    paths,
+    options.workRoot,
+    {
       itemKey: envValue("EXACT_REVIEW_BATCH_ITEM_KEY"),
       revision: positiveEnvInteger("EXACT_REVIEW_BATCH_REVISION"),
       claimGeneration: positiveEnvInteger("EXACT_REVIEW_BATCH_CLAIM_GENERATION"),
     },
-    operations,
-  });
+    {
+      canonicalTargetKey: `${options.targetRepo}#${options.itemNumber}`,
+      fenceKey: envValue("EXACT_REVIEW_BATCH_ITEM_KEY"),
+    },
+  );
   // These expectations are emitted with the plan so the batch workflow can run
   // post-commit routing without re-running GitHub mutations.
   return {
@@ -438,17 +547,57 @@ function prepareBatchMutation({
       requeueLatestExpected,
       routableSyncExpected,
       deferredCloseCoverageExpected,
+      policyNoopExpected,
       terminalClosedExpected,
       terminalMissingExpected,
     },
   };
 }
 
-function runApplyDecisions(options: EventOptions): void {
+function prepareTupleMutationPlan(
+  paths: EventRecordPaths,
+  contentRoot: string,
+  identity: StateMutationIdentity,
+  publication: PreparedStateMutationPlan["publication"] | undefined,
+): PreparedStateMutationPlan {
+  const commitPaths = [
+    paths.itemRecord,
+    paths.closedRecord,
+    paths.planRecord,
+    paths.decisionPacket,
+  ];
+  const operations: StateMutationSourceOperation[] = [];
+  for (const path of commitPaths) {
+    const contentPath = join(contentRoot, path);
+    if (!fs.existsSync(contentPath)) {
+      operations.push({ path, delete: true });
+      continue;
+    }
+    operations.push({
+      path,
+      content: fs.readFileSync(contentPath),
+    });
+  }
+  const plan = prepareStateMutationPlan({
+    identity,
+    ...(publication ? { publication } : {}),
+    operations,
+  });
+  if (
+    operations.some(
+      (operation) =>
+        "content" in operation &&
+        operation.path === paths.itemRecord &&
+        reportPublicationPolicy(String(operation.content)),
+    )
+  )
+    plan.owner = manualPublicationOwnerFromEnv();
+  return plan;
+}
+
+function runApplyDecisions(options: EventOptions, paths: EventRecordPaths): void {
   const args = [
-    "run",
     "apply-decisions",
-    "--",
     "--target-repo",
     options.targetRepo,
     "--item-numbers",
@@ -459,7 +608,7 @@ function runApplyDecisions(options: EventOptions): void {
     options.closeReasons,
     ...(options.reviewOnly ? ["--sync-comments-only", "--suppress-automation-markers"] : []),
     "--stale-min-age-days",
-    "30",
+    "60",
     "--limit",
     options.reviewOnly ? "0" : "1",
     "--processed-limit",
@@ -477,235 +626,193 @@ function runApplyDecisions(options: EventOptions): void {
     "--skip-dashboard",
     "--report-path",
     options.reportPath,
+    ...eventRecordDirectoryArgs(options, paths),
   ];
-  runStreaming("pnpm", args);
+  runClawsweeper(options, args);
 }
 
-function publishSnapshot({
+function eventRecordDirectoryArgs(options: EventOptions, paths: EventRecordPaths): string[] {
+  const directories = eventRecordDirectories(paths, options.workRoot);
+  return [
+    "--record-root",
+    options.workRoot,
+    "--items-dir",
+    directories.items,
+    "--closed-dir",
+    directories.closed,
+    "--plans-dir",
+    directories.plans,
+    "--decision-packets-dir",
+    directories.decisionPackets,
+  ];
+}
+
+async function publishSnapshot({
   paths,
   options,
   summary,
-  stateBaseCommit,
   guardedOpenAction,
   requeueLatestExpected,
   routableSyncExpected,
   deferredCloseCoverageExpected,
+  policyNoopExpected,
   terminalClosedExpected,
   terminalMissingExpected,
 }: {
   paths: EventRecordPaths;
   options: EventOptions;
   summary: () => void;
-  stateBaseCommit: string | null;
   guardedOpenAction: string | null;
   requeueLatestExpected: boolean;
   routableSyncExpected: boolean;
   deferredCloseCoverageExpected: boolean;
+  policyNoopExpected: boolean;
   terminalClosedExpected: boolean;
   terminalMissingExpected: boolean;
-}): PublishedEventSnapshot | null {
-  const observer = stateWriterObserver();
-  const recorder = new StateWriterTelemetryRecorder({
-    ...(process.env.GITHUB_RUN_ID ? { runId: process.env.GITHUB_RUN_ID } : {}),
-    ...(process.env.GITHUB_RUN_ATTEMPT ? { runAttempt: process.env.GITHUB_RUN_ATTEMPT } : {}),
-    ...(observer ? { observer } : {}),
-  });
-  const commitPaths = [
-    paths.itemRecord,
-    paths.closedRecord,
-    paths.planRecord,
-    paths.decisionPacket,
-  ];
-  const resetTelemetry = setStatePublishTelemetryObserver(recorder);
-  try {
-    const complete = (
-      candidateApplied: boolean,
-      supersededReason?: "remote_newer_tuple" | "remote_closed",
-    ): PublishedEventSnapshot => {
-      // The reconciliation push can succeed just before another publisher
-      // advances the same tuple. Refresh from the authoritative remote before
-      // emitting any completion output; the workflow never routes an ordinary
-      // synced verdict inline, so no read-then-route atomicity is implied here.
-      hardResetToRemoteMain();
-      refreshSourceAfterStatePublish(commitPaths, stateBaseCommit);
-      const candidateMatchesCurrentTuple = candidateApplied && eventSnapshotMatchesCurrent(paths);
-      const candidateTupleState = candidateEventTupleState(paths);
-      const disposition = exactEventPublishDisposition({
-        candidateMatchesCurrentTuple,
-        candidateTupleState,
-        terminalClosedExpected,
-        terminalMissingExpected,
-        guardedOpenAction,
-        routableSyncExpected,
-      });
-      const completionSupersededReason =
-        supersededReason ||
-        (deferredCloseCoverageExpected && !candidateMatchesCurrentTuple
-          ? ("remote_newer_tuple" as const)
-          : undefined);
-      const deferredCloseCoverage = !completionSupersededReason && deferredCloseCoverageExpected;
-      const published = {
-        ...disposition,
-        completionKind: completionSupersededReason
-          ? ("superseded" as const)
-          : deferredCloseCoverage
-            ? ("deferred" as const)
-            : ("published" as const),
-        reasonCode:
-          completionSupersededReason ||
-          (deferredCloseCoverage
-            ? ("close_coverage_deferred" as const)
-            : ("publication_applied" as const)),
-        policyNoop: disposition.guardedOpenAction === "skipped_same_author_pair",
-        requeueLatest:
-          requeueLatestExpected && candidateMatchesCurrentTuple && candidateTupleState === "open",
-        remoteTupleVerified: candidateMatchesCurrentTuple,
-        routingDeferred:
-          exactEventRoutingDeferred({
-            candidateMatchesCurrentTuple,
-            candidateTupleState,
-            guardedOpenAction,
-            requeueLatestExpected,
-          }) && !deferredCloseCoverage,
-      };
-      if (completionSupersededReason) {
-        summary();
-        return published;
-      }
-      if (routableSyncExpected && !published.routableSyncVerified) {
-        throw new RoutableSyncPublishRaceError(
-          `Durable review sync for ${paths.targetSlug}#${options.itemNumber} lost the publish race; requeue against the latest item revision`,
-        );
-      }
-      if (terminalMissingExpected && !published.terminalMissing) {
-        throw new TerminalMissingPublishRaceError(
-          `Verified missing item ${paths.targetSlug}#${options.itemNumber} lost the publish race; requeue against the latest item revision`,
-        );
-      }
-      if (terminalClosedExpected && !published.terminalClosed) {
-        throw new TerminalClosedPublishRaceError(
-          `Verified terminal close for ${paths.targetSlug}#${options.itemNumber} lost the publish race; requeue against the latest item revision`,
-        );
-      }
-      if (requeueLatestExpected && !published.requeueLatest) {
-        throw new SourceDriftPublishRaceError(
-          `Verified source drift for ${paths.targetSlug}#${options.itemNumber} lost the publish race; requeue against the latest item revision`,
-        );
-      }
-      if (
-        guardedOpenAction !== null &&
-        !published.terminalClosed &&
-        !published.terminalMissing &&
-        published.guardedOpenAction === null
-      ) {
-        throw new GuardedOpenPublishRaceError(
-          `Deterministic remain-open guard for ${paths.targetSlug}#${options.itemNumber} lost the publish race; requeue against the latest item revision`,
-        );
-      }
+}): Promise<PublishedEventSnapshot> {
+  const complete = (
+    candidateApplied: boolean,
+    supersededReason?: "remote_newer_tuple" | "remote_closed",
+  ): PublishedEventSnapshot => {
+    const candidateMatchesCurrentTuple = candidateApplied && eventSnapshotMatchesCurrent(paths);
+    const candidateTupleState = candidateEventTupleState(paths);
+    const disposition = exactEventPublishDisposition({
+      candidateMatchesCurrentTuple,
+      candidateTupleState,
+      terminalClosedExpected,
+      terminalMissingExpected,
+      guardedOpenAction,
+      routableSyncExpected,
+    });
+    const completionSupersededReason =
+      supersededReason ||
+      ((deferredCloseCoverageExpected || policyNoopExpected) && !candidateMatchesCurrentTuple
+        ? ("remote_newer_tuple" as const)
+        : undefined);
+    const deferredCloseCoverage = !completionSupersededReason && deferredCloseCoverageExpected;
+    const published = {
+      ...disposition,
+      completionKind: completionSupersededReason
+        ? ("superseded" as const)
+        : deferredCloseCoverage
+          ? ("deferred" as const)
+          : ("published" as const),
+      reasonCode:
+        completionSupersededReason ||
+        (deferredCloseCoverage
+          ? ("close_coverage_deferred" as const)
+          : ("publication_applied" as const)),
+      policyNoop: candidateMatchesCurrentTuple && policyNoopExpected,
+      requeueLatest:
+        requeueLatestExpected && candidateMatchesCurrentTuple && candidateTupleState === "open",
+      remoteTupleVerified: candidateMatchesCurrentTuple,
+      routingDeferred:
+        exactEventRoutingDeferred({
+          candidateMatchesCurrentTuple,
+          candidateTupleState,
+          guardedOpenAction,
+          requeueLatestExpected,
+        }) &&
+        !deferredCloseCoverage &&
+        !policyNoopExpected,
+    };
+    if (completionSupersededReason) {
       summary();
       return published;
-    };
-    const mutation = withStatePublishLease(
-      () => {
-        hardResetToRemoteMain();
-        const stateRoot = publishRoot();
-        const snapshotResult = applyEventSnapshot(
-          paths,
-          stateRoot ? { remoteRoot: stateRoot } : {},
-        );
-        if (snapshotResult === "remote-closed") {
-          console.log(
-            `Remote already has closed record for ${paths.targetSlug}#${options.itemNumber}; skipping open-record publish`,
-          );
-          return {
-            candidateApplied: false,
-            supersededReason: "remote_closed" as const,
-            writerOutcome: "superseded" as const,
-          };
-        }
-        if (snapshotResult === "remote-newer") {
-          console.log(
-            `Remote has newer record tuple for ${paths.targetSlug}#${options.itemNumber}; skipping stale event publish`,
-          );
-          return {
-            candidateApplied: false,
-            supersededReason: "remote_newer_tuple" as const,
-            writerOutcome: "superseded" as const,
-          };
-        }
-        if (snapshotResult === "missing") {
-          throw new PublicationResultError(
-            "missing_record_tuple",
-            `No event record snapshot for ${paths.targetSlug}#${options.itemNumber}`,
-          );
-        }
-
-        syncPublishPaths(commitPaths);
-        stagePaths(commitPaths);
-        if (!hasStagedChanges()) {
-          console.log("No event result changes");
-          return {
-            candidateApplied: true,
-            supersededReason: undefined,
-            writerOutcome: "unchanged" as const,
-          };
-        }
-
-        runGit([
-          "commit",
-          "-m",
-          commitMessageForPublishedPaths(
-            `chore: apply event sweep result for ${paths.targetSlug}#${options.itemNumber}`,
-            commitPaths,
-          ),
-        ]);
-        if (!pushSingleRecordTupleCommit({ paths: commitPaths, pushAttempts: 3 })) return null;
-        return {
-          candidateApplied: true,
-          supersededReason: undefined,
-          writerOutcome: "materialized" as const,
-        };
-      },
-      { observer: recorder },
-    );
-    if (!mutation) {
-      recorder.finalize("failed");
-      writeStateWriterOutput(recorder);
-      return null;
     }
-    const published = complete(mutation.candidateApplied, mutation.supersededReason);
-    if (mutation.writerOutcome === "materialized" && published.remoteTupleVerified) {
-      recorder.recordMaterializedCommit(1);
+    if (routableSyncExpected && !published.routableSyncVerified) {
+      throw new RoutableSyncPublishRaceError(
+        `Durable review sync for ${paths.targetSlug}#${options.itemNumber} lost the publish race; requeue against the latest item revision`,
+      );
     }
-    const writerOutcome =
-      published.completionKind === "superseded"
-        ? "superseded"
-        : mutation.writerOutcome === "materialized" && !published.remoteTupleVerified
-          ? "failed"
-          : mutation.writerOutcome;
-    recorder.finalize(writerOutcome);
-    const stateWriter = recorder.toTerminalObject();
-    return { ...published, ...(stateWriter ? { stateWriter } : {}) };
-  } catch (error) {
-    recorder.finalize(
-      error instanceof StatePublishContentionError ? "contention_timeout" : "failed",
-    );
-    writeStateWriterOutput(recorder);
+    if (terminalMissingExpected && !published.terminalMissing) {
+      throw new TerminalMissingPublishRaceError(
+        `Verified missing item ${paths.targetSlug}#${options.itemNumber} lost the publish race; requeue against the latest item revision`,
+      );
+    }
+    if (terminalClosedExpected && !published.terminalClosed) {
+      throw new TerminalClosedPublishRaceError(
+        `Verified terminal close for ${paths.targetSlug}#${options.itemNumber} lost the publish race; requeue against the latest item revision`,
+      );
+    }
+    if (requeueLatestExpected && !published.requeueLatest) {
+      throw new SourceDriftPublishRaceError(
+        `Verified source drift for ${paths.targetSlug}#${options.itemNumber} lost the publish race; requeue against the latest item revision`,
+      );
+    }
     if (
-      error instanceof GitCommandTimeoutError ||
-      error instanceof RecordTupleError ||
-      error instanceof StatePublishContentionError ||
-      error instanceof GuardedOpenPublishRaceError ||
-      error instanceof RoutableSyncPublishRaceError ||
-      error instanceof SourceDriftPublishRaceError ||
-      error instanceof TerminalClosedPublishRaceError ||
-      error instanceof TerminalMissingPublishRaceError
-    )
-      throw error;
+      guardedOpenAction !== null &&
+      !published.terminalClosed &&
+      !published.terminalMissing &&
+      published.guardedOpenAction === null
+    ) {
+      throw new GuardedOpenPublishRaceError(
+        `Deterministic remain-open guard for ${paths.targetSlug}#${options.itemNumber} lost the publish race; requeue against the latest item revision`,
+      );
+    }
+    summary();
+    return published;
+  };
+  try {
+    const snapshotResult = applyEventSnapshot(paths, { remoteRoot: options.workRoot });
+    if (snapshotResult === "remote-closed") {
+      console.log(
+        `Remote already has closed record for ${paths.targetSlug}#${options.itemNumber}; skipping open-record publish`,
+      );
+      return complete(false, "remote_closed");
+    }
+    if (snapshotResult === "remote-newer") {
+      console.log(
+        `Remote has newer record tuple for ${paths.targetSlug}#${options.itemNumber}; skipping stale event publish`,
+      );
+      return complete(false, "remote_newer_tuple");
+    }
+    if (snapshotResult === "missing") {
+      throw new PublicationResultError(
+        "missing_record_tuple",
+        `No event record snapshot for ${paths.targetSlug}#${options.itemNumber}`,
+      );
+    }
+
+    const itemKey = envValue("EXACT_REVIEW_ITEM_KEY");
+    const revision = positiveEnvInteger("EXACT_REVIEW_LEASE_REVISION");
+    const plan = prepareTupleMutationPlan(
+      paths,
+      options.workRoot,
+      {
+        itemKey,
+        revision,
+        claimGeneration: positiveEnvInteger("EXACT_REVIEW_CLAIM_GENERATION"),
+      },
+      {
+        canonicalTargetKey: `${options.targetRepo}#${options.itemNumber}`,
+        fenceKey: itemKey,
+      },
+    );
+    const publication = await postDirectPublicationResult({
+      baseUrl: envValue("EXACT_REVIEW_QUEUE_URL"),
+      webhookSecret: envValue("CLAWSWEEPER_WEBHOOK_SECRET"),
+      path: "/internal/exact-review/publication-batch-results",
+      payload: prepareDirectPublicationPayload({
+        revision,
+        plan,
+      }),
+    });
+    if (publication.kind === "fallback") {
+      throw new PublicationResultError(
+        publication.status === undefined || publication.status === 429 || publication.status >= 500
+          ? "state_contention"
+          : "policy_invariant",
+        `Canonical exact-event publication failed: ${publication.reason}`,
+      );
+    }
+    if (publication.response.superseded === true) {
+      return complete(false, "remote_newer_tuple");
+    }
+    return complete(true);
+  } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
-    return null;
-  } finally {
-    resetTelemetry();
+    throw error;
   }
 }
 
@@ -720,18 +827,23 @@ function candidateEventTupleState(paths: EventRecordPaths): "closed" | "open" | 
 function eventOptionsFromEnv(): EventOptions {
   const workRoot = resolve(process.env.EXACT_REVIEW_WORK_ROOT || ".");
   return {
+    codeRoot: resolve(process.env.CLAWSWEEPER_CODE_ROOT || process.env.GITHUB_WORKSPACE || "."),
+    workRoot,
     targetRepo: envValue("TARGET_REPO"),
     itemNumber: envValue("ITEM_NUMBER"),
-    closeReasons:
-      process.env.CLOSE_REASONS ||
-      "implemented_on_main,duplicate_or_superseded,low_signal_unmergeable_pr",
+    closeReasons: process.env.CLOSE_REASONS || process.env.CLAWSWEEPER_AUTO_CLOSE_REASONS || "all",
     minAgeMinutes: process.env.MIN_AGE_MINUTES || "0",
     reviewOnly: process.env.REVIEW_ONLY === "true",
     exactEventPublication: process.env.EXACT_EVENT_PUBLICATION === "true",
-    artifactDir: join(workRoot, "artifacts/event"),
+    artifactDir: resolve(
+      workRoot,
+      process.env.EXACT_REVIEW_PUBLICATION_ARTIFACT_DIR || "artifacts/event",
+    ),
     reportPath: join(workRoot, ".artifacts/event-apply-report.json"),
     snapshotDir: join(workRoot, ".artifacts/event-record-snapshot"),
-    batchMutationOutput: process.env.EXACT_REVIEW_BATCH_MUTATION_OUTPUT || null,
+    batchMutationOutput: process.env.EXACT_REVIEW_BATCH_MUTATION_OUTPUT
+      ? resolve(workRoot, process.env.EXACT_REVIEW_BATCH_MUTATION_OUTPUT)
+      : null,
   };
 }
 
@@ -797,7 +909,10 @@ function writeStaleEventDispositionOutputs(disposition: StaleEventDisposition): 
   );
 }
 
-function writeEventDispositionOutputs(published: PublishedEventSnapshot): void {
+function writeEventDispositionOutputs(
+  published: PublishedEventSnapshot,
+  reviewHeadSha?: string,
+): void {
   const outputPath = process.env.GITHUB_OUTPUT;
   if (!outputPath) return;
   fs.appendFileSync(
@@ -806,6 +921,9 @@ function writeEventDispositionOutputs(published: PublishedEventSnapshot): void {
       `completion_kind=${published.completionKind}`,
       `reason_code=${published.reasonCode}`,
       `remote_tuple_verified=${published.remoteTupleVerified ? "true" : "false"}`,
+      ...(reviewHeadSha && /^[0-9a-f]{40}$/.test(reviewHeadSha)
+        ? [`review_head_sha=${reviewHeadSha}`]
+        : []),
       `terminal_missing=${published.terminalMissing ? "true" : "false"}`,
       `terminal_closed=${published.terminalClosed ? "true" : "false"}`,
       `guarded_open=${published.guardedOpenAction === null ? "false" : "true"}`,
@@ -813,36 +931,10 @@ function writeEventDispositionOutputs(published: PublishedEventSnapshot): void {
       `policy_noop=${published.policyNoop ? "true" : "false"}`,
       `requeue_latest=${published.requeueLatest ? "true" : "false"}`,
       `routing_deferred=${published.routingDeferred ? "true" : "false"}`,
-      ...(published.stateWriter
-        ? [`state_writer_json=${JSON.stringify(published.stateWriter)}`]
-        : []),
       "",
     ].join("\n"),
     "utf8",
   );
-}
-
-function writeStateWriterOutput(recorder: StateWriterTelemetryRecorder): void {
-  const terminal = recorder.toTerminalObject();
-  const outputPath = process.env.GITHUB_OUTPUT;
-  if (!terminal || !outputPath) return;
-  fs.appendFileSync(outputPath, `state_writer_json=${JSON.stringify(terminal)}\n`, "utf8");
-}
-
-function stateWriterObserver(): StateWriterTelemetryObserver | undefined {
-  const integer = (value: string | undefined) => {
-    const number = Number(value);
-    return Number.isInteger(number) && number > 0 ? number : null;
-  };
-  return stateWriterProgressReporter({
-    queueUrl: String(process.env.EXACT_REVIEW_QUEUE_URL || ""),
-    leaseId: String(process.env.EXACT_REVIEW_LEASE_ID || ""),
-    itemKey: String(process.env.EXACT_REVIEW_ITEM_KEY || ""),
-    leaseRevision: integer(process.env.EXACT_REVIEW_LEASE_REVISION) ?? 0,
-    claimGeneration: integer(process.env.EXACT_REVIEW_CLAIM_GENERATION) ?? 0,
-    runId: String(process.env.GITHUB_RUN_ID || ""),
-    runAttempt: integer(process.env.GITHUB_RUN_ATTEMPT) ?? 0,
-  });
 }
 
 function writeLegacyRefreshRequiredOutputs(): void {
@@ -872,6 +964,7 @@ function writePublicationCompletionOutputs(
     | "remote_newer_tuple"
     | "remote_closed"
     | "close_coverage_deferred"
+    | "github_rate_limit"
     | "github_transient"
     | "state_contention"
     | "review_lease_active"
@@ -889,17 +982,15 @@ function writePublicationCompletionOutputs(
     [
       `completion_kind=${completionKind}`,
       `reason_code=${reasonCode}`,
+      ...(reasonCode === "github_rate_limit" || reasonCode === "github_transient"
+        ? [`failure_kind=${reasonCode}`]
+        : []),
       ...(fingerprint ? [`error_fingerprint=${fingerprint}`] : []),
       ...(retryAt ? [`retry_at=${retryAt}`] : []),
       "",
     ].join("\n"),
     "utf8",
   );
-}
-
-function errorFingerprint(error: unknown): string {
-  const message = error instanceof Error ? `${error.name}:${error.message}` : String(error);
-  return `sha256:${createHash("sha256").update(message).digest("hex")}`;
 }
 
 function validateTargetRepo(targetRepo: string): void {
@@ -912,17 +1003,25 @@ function validateItemNumber(itemNumber: string): void {
   if (!/^[0-9]+$/.test(itemNumber)) throw new Error(`Invalid item number: ${itemNumber}`);
 }
 
-function envValue(name: string): string {
-  const value = process.env[name];
-  if (!value) throw new Error(`${name} is required`);
-  return value;
-}
-
-function runStreaming(command: string, args: readonly string[]): void {
-  const child = spawnSync(command, [...args], { stdio: "inherit", env: process.env });
-  if (child.status !== 0) throw new Error(`${command} ${args.join(" ")} exited ${child.status}`);
-}
-
-function sleep(milliseconds: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, milliseconds));
+function runClawsweeper(options: EventOptions, args: readonly string[]): void {
+  const cli = join(options.codeRoot, "dist/clawsweeper.js");
+  const child = spawnSync(process.execPath, [cli, ...args], {
+    cwd: options.workRoot,
+    encoding: "utf8",
+    maxBuffer: 8 * 1024 * 1024,
+    stdio: ["inherit", "inherit", "pipe"],
+    env: process.env,
+  });
+  const stderr = child.stderr ?? "";
+  if (stderr) process.stderr.write(stderr);
+  if (child.error) throw Object.assign(child.error, { stderr });
+  if (child.status !== 0) {
+    const authorityError = manualPublicationAuthorityTransportErrorFromStderr(stderr);
+    if (authorityError) throw authorityError;
+    const error = Object.assign(
+      new Error(`${process.execPath} ${cli} ${args.join(" ")} exited ${child.status}`),
+      { stderr },
+    );
+    throw ghRetryKind(error) === "throttle" ? new GitHubRateLimitError(error) : error;
+  }
 }

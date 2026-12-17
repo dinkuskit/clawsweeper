@@ -1,6 +1,13 @@
-import { createHash } from "node:crypto";
+import {
+  requireRecord as objectValue,
+  requireString as stringValue,
+  rejectUnexpectedKeys,
+} from "./value-coerce.js";
+import { sha256 } from "./content-hash.js";
 import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, relative } from "node:path";
+import { basename, dirname, relative } from "node:path";
+import { parseReportFrontMatter, replaceFrontMatterValue } from "./report-front-matter.js";
+import { readReviewRecord, requireReviewRecord } from "./review-record.js";
 
 export type MaintainerDecisionKind =
   | "none"
@@ -114,6 +121,7 @@ const OWNER_KEYS = new Set(["person", "reason", "confidence"]);
 export function parseMaintainerDecision(
   value: unknown,
   path = "maintainerDecision",
+  source: "model" | "stored" = "stored",
 ): MaintainerDecision {
   const record = objectValue(value, path);
   rejectUnexpectedKeys(record, DECISION_KEYS, path);
@@ -126,7 +134,11 @@ export function parseMaintainerDecision(
     parseMaintainerDecisionOption(entry, `${path}.options[${index}]`),
   );
   if (options.length > 3) throw new Error(`${path}.options must contain at most 3 options`);
-  const likelyOwner = parseMaintainerDecisionOwner(record.likelyOwner, `${path}.likelyOwner`);
+  const likelyOwner = parseMaintainerDecisionOwner(
+    record.likelyOwner,
+    `${path}.likelyOwner`,
+    source,
+  );
 
   if (!required) {
     if (kind !== "none") throw new Error(`${path}.kind must be none when no decision is required`);
@@ -137,12 +149,19 @@ export function parseMaintainerDecision(
     if (kind === "none") throw new Error(`${path}.kind must identify the required decision`);
     if (!question) throw new Error(`${path}.question must not be empty`);
     if (!rationale) throw new Error(`${path}.rationale must not be empty`);
-    if (options.length === 0) throw new Error(`${path}.options must contain at least 1 option`);
+    if (options.length < 2) throw new Error(`${path}.options must contain at least 2 options`);
+    const optionKeys = options.map((option) =>
+      JSON.stringify([option.title.toLowerCase(), option.body.toLowerCase()]),
+    );
+    if (new Set(optionKeys).size !== options.length) {
+      throw new Error(`${path}.options must contain distinct options`);
+    }
     if (options.filter((option) => option.recommended).length !== 1) {
       throw new Error(`${path}.options must contain exactly 1 recommended option`);
     }
     if (!likelyOwner.person) throw new Error(`${path}.likelyOwner.person must not be empty`);
-    if (!likelyOwner.reason) throw new Error(`${path}.likelyOwner.reason must not be empty`);
+    if (source === "stored" && !likelyOwner.reason)
+      throw new Error(`${path}.likelyOwner.reason must not be empty`);
   }
 
   return { required, kind, question, rationale, options, likelyOwner };
@@ -160,31 +179,19 @@ export function emptyMaintainerDecision(): MaintainerDecision {
 }
 
 export function maintainerDecisionFromReport(markdown: string): MaintainerDecision | null {
-  const raw = frontMatter(markdown).maintainer_decision;
-  if (!raw || raw === "none" || raw === "unknown") return null;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    throw new Error("maintainer_decision must contain valid JSON");
-  }
-  return parseMaintainerDecision(parsed, "maintainer_decision");
-}
-
-export function maintainerDecisionBlocksClose(markdown: string): boolean {
-  try {
-    return maintainerDecisionFromReport(markdown)?.required === true;
-  } catch {
-    return true;
-  }
+  return requireReviewRecord(markdown).decision.maintainerDecision;
 }
 
 export function buildDecisionPacketFromReport(
   markdown: string,
   options: DecisionPacketBuildOptions = {},
 ): DecisionPacket | null {
-  const frontmatter = frontMatter(markdown);
-  const decision = maintainerDecisionFromReport(markdown);
+  const record = readReviewRecord(markdown);
+  if (!record) return null;
+  const parsedFrontmatter = readFrontMatter(markdown);
+  if (parsedFrontmatter.ambiguous) return null;
+  const frontmatter = parsedFrontmatter.values;
+  const decision = record.decision.maintainerDecision;
   const repo = frontmatter.repository;
   const kind = frontmatter.type;
   const number = numberValue(frontmatter.number);
@@ -232,7 +239,7 @@ export function buildDecisionPacketFromReport(
       ...(headSha ? { headSha } : {}),
     },
     lane: decision.kind,
-    priority: priorityValue(frontmatter.triage_priority),
+    priority: priorityValue(record.decision.triagePriority),
     question: decision.question,
     rationale: decision.rationale,
     options: decision.options,
@@ -249,33 +256,69 @@ export function buildDecisionPacketFromReport(
 }
 
 export function renderDecisionPacketPublicBlock(markdown: string): string {
-  const packet = buildDecisionPacketFromReport(markdown);
+  const record = readReviewRecord(markdown);
+  let packet: Pick<MaintainerDecision, "question" | "rationale" | "options"> | null;
+  try {
+    const decision = record?.decision.maintainerDecision;
+    packet = decision
+      ? decision.required && decision.kind !== "none"
+        ? decision
+        : null
+      : buildDecisionPacketFromReport(markdown);
+  } catch {
+    return "The stored maintainer decision is invalid. Run a fresh review before resolving it.";
+  }
   if (!packet) return "";
-  const options = packet.options.map(
-    (option) =>
-      `  - **${option.title}${option.recommended ? " (recommended)" : ""}:** ${option.body}`,
-  );
-  return [
-    `- Question: ${packet.question}`,
-    `- Rationale: ${packet.rationale}`,
-    `- Likely owner: ${packet.likelyOwner.person} — ${packet.likelyOwner.reason}`,
-    "- Options:",
-    ...options,
-  ].join("\n");
+  const recommendation = packet.options.find((option) => option.recommended);
+  // Report-provided text renders inline: escape HTML openers and keep each value on one line.
+  const inline = (value: string) =>
+    value
+      .replace(/<(?=[a-z/!?])/gi, "&lt;")
+      .replace(/\s+/g, " ")
+      .trim();
+  const lines = [`- **Question:** ${inline(packet.question)}`];
+  if (recommendation) {
+    lines.push(
+      `- **Recommendation:** **${inline(recommendation.title)}:** ${inline(recommendation.body)}`,
+    );
+  } else if (packet.options.length) {
+    // A packet without a flagged recommendation is still an outstanding maintainer
+    // choice; show the options instead of hiding it.
+    lines.push(
+      "- **Options:**",
+      ...packet.options.map((option) => `  - **${inline(option.title)}:** ${inline(option.body)}`),
+    );
+  } else {
+    lines.push("- **Options:** Maintainer decision needed.");
+  }
+  lines.push(`- **Why:** ${inline(packet.rationale)}`);
+  return lines.join("\n");
 }
 
 export function syncDecisionPacketRecord(
   options: DecisionPacketSyncOptions,
 ): DecisionPacketSyncResult {
-  const packet = buildDecisionPacketFromReport(options.markdown, {
-    reportPath: repoRelativePath(options.repoRoot, options.reportPath),
-    ...(options.generatedAt ? { generatedAt: options.generatedAt } : {}),
-    ...(options.reportUrl ? { reportUrl: options.reportUrl } : {}),
-    ...(options.subjectState ? { subjectState: options.subjectState } : {}),
-  });
-  const number = numberValue(frontMatter(options.markdown).number);
+  let packet: DecisionPacket | null;
+  try {
+    packet = buildDecisionPacketFromReport(options.markdown, {
+      reportPath: repoRelativePath(options.repoRoot, options.reportPath),
+      ...(options.generatedAt ? { generatedAt: options.generatedAt } : {}),
+      ...(options.reportUrl ? { reportUrl: options.reportUrl } : {}),
+      ...(options.subjectState ? { subjectState: options.subjectState } : {}),
+    });
+  } catch {
+    // Legacy decisions can fail current validation. Drop only the derived
+    // sidecar; keep the report's invalid decision and its fresh-review hold.
+    packet = null;
+  }
+  const frontmatter = readFrontMatter(options.markdown);
+  const reportNumber = reportNumberFromPath(options.reportPath);
+  const metadataNumber = frontmatter.ambiguous ? null : numberValue(frontmatter.values.number);
+  const number = reportNumber ?? metadataNumber;
   const packetPath = number === null ? undefined : `${options.packetsDir}/${number}.json`;
-  if (!packet || !packetPath) {
+  const packetMatchesReport =
+    packet !== null && (reportNumber === null || packet.subject.number === reportNumber);
+  if (!packetMatchesReport || !packetPath) {
     if (packetPath && existsSync(packetPath)) unlinkSync(packetPath);
     return {
       markdown: replacePacketFrontmatter(options.markdown, "none", "none"),
@@ -287,7 +330,7 @@ export function syncDecisionPacketRecord(
   mkdirSync(dirname(packetPath), { recursive: true });
   const json = `${JSON.stringify(packet, null, 2)}\n`;
   writeFileSync(packetPath, json, "utf8");
-  const packetSha256 = createHash("sha256").update(json).digest("hex");
+  const packetSha256 = sha256(json);
   return {
     markdown: replacePacketFrontmatter(
       options.markdown,
@@ -310,35 +353,19 @@ function parseMaintainerDecisionOption(value: unknown, path: string): Maintainer
   return { title, body, recommended: booleanValue(record.recommended, `${path}.recommended`) };
 }
 
-function parseMaintainerDecisionOwner(value: unknown, path: string): MaintainerDecisionOwner {
+function parseMaintainerDecisionOwner(
+  value: unknown,
+  path: string,
+  source: "model" | "stored",
+): MaintainerDecisionOwner {
   const record = objectValue(value, path);
   rejectUnexpectedKeys(record, OWNER_KEYS, path);
   return {
     person: stringValue(record.person, `${path}.person`).trim(),
-    reason: stringValue(record.reason, `${path}.reason`).trim(),
-    confidence: enumValue(record.confidence, CONFIDENCES, `${path}.confidence`),
+    reason: source === "model" ? "" : stringValue(record.reason, `${path}.reason`).trim(),
+    confidence:
+      source === "model" ? "low" : enumValue(record.confidence, CONFIDENCES, `${path}.confidence`),
   };
-}
-
-function objectValue(value: unknown, path: string): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error(`${path} must be an object`);
-  }
-  return value as Record<string, unknown>;
-}
-
-function rejectUnexpectedKeys(
-  record: Record<string, unknown>,
-  allowed: ReadonlySet<string>,
-  path: string,
-): void {
-  const unexpected = Object.keys(record).filter((key) => !allowed.has(key));
-  if (unexpected.length) throw new Error(`${path} has unexpected keys: ${unexpected.join(", ")}`);
-}
-
-function stringValue(value: unknown, path: string): string {
-  if (typeof value !== "string") throw new Error(`${path} must be a string`);
-  return value;
 }
 
 function booleanValue(value: unknown, path: string): boolean {
@@ -351,15 +378,21 @@ function enumValue<T extends string>(value: unknown, values: ReadonlySet<T>, pat
   throw new Error(`${path} has invalid value`);
 }
 
-function frontMatter(markdown: string): Record<string, string> {
-  const match = markdown.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+function readFrontMatter(markdown: string): {
+  values: Record<string, string>;
+  ambiguous: boolean;
+} {
+  const parsed = parseReportFrontMatter(markdown);
   const values: Record<string, string> = {};
-  for (const line of (match?.[1] ?? "").split(/\r?\n/)) {
-    const separator = line.indexOf(":");
-    if (separator <= 0) continue;
-    values[line.slice(0, separator).trim()] = unquote(line.slice(separator + 1).trim());
+  if (!parsed) return { values, ambiguous: false };
+  let ambiguous = parsed.ambiguous;
+  const competingKeys = new Set([...parsed.competingKeys].map((key) => key.trim()));
+  for (const [rawKey, entries] of parsed.fields) {
+    const key = rawKey.trim();
+    if (Object.hasOwn(values, key) || competingKeys.has(key)) ambiguous = true;
+    values[key] = unquote((entries[0] ?? "").trim());
   }
-  return values;
+  return { values, ambiguous };
 }
 
 function replacePacketFrontmatter(markdown: string, path: string, sha256: string): string {
@@ -368,13 +401,6 @@ function replacePacketFrontmatter(markdown: string, path: string, sha256: string
     "decision_packet_sha256",
     sha256,
   );
-}
-
-function replaceFrontMatterValue(markdown: string, key: string, value: string): string {
-  const line = `${key}: ${value}`;
-  const pattern = new RegExp(`^${escapeRegExp(key)}:\\s*.*$`, "m");
-  if (pattern.test(markdown)) return markdown.replace(pattern, line);
-  return markdown.replace(/^---\r?\n/, `---\n${line}\n`);
 }
 
 function numberValue(value: string | undefined): number | null {
@@ -435,6 +461,7 @@ function repoRelativePath(repoRoot: string, path: string): string {
   return relative(repoRoot, path).replace(/\\/g, "/");
 }
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+function reportNumberFromPath(reportPath: string): number | null {
+  const match = basename(reportPath).match(/(?:^|-)([1-9]\d*)\.md$/);
+  return numberValue(match?.[1]);
 }

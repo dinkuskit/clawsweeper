@@ -5,6 +5,26 @@ store. Mutable comments, dashboard rows, CrabFleet sessions, router ledgers,
 and latest-report files are projections of that history, not the source of
 truth.
 
+Explicit manual publication uses the same owned coordination and comment-write
+receipts, with record/comment-only policy retained in queue decision JSON and
+canonical reports. Publication attempts do not authorize label, close, repair,
+implementation, or router actions. Artifact retention is evidence, not a
+completion receipt or authority to adopt a historical producer lease.
+
+Aggregate failed-review recovery is a read-only projection in
+`src/review-recovery.ts`, invoked by the workflow utility CLI. It uses the
+canonical importer with an exact run attempt, complete shard parts, and
+producer/causal bindings. A native item start and recognized retryable item
+terminal are required; batch terminals and coordination mutation outcomes
+cannot substitute. Later cleanup remains part of the fold, so an unmatched or
+unknown mutation holds the item even after its terminal.
+
+Completed reports may be staged for the existing guarded publisher only after
+their terminal digest, subject identity, complete status, and checkout
+provenance match. Missing evidence is a visible hold, never an inferred retry.
+No selected-item event, schema, or producer fact is added; automatic recovery
+of the unstarted tail remains a follow-up.
+
 Writers first spool individual events locally:
 
 ```text
@@ -105,6 +125,12 @@ confidential-identifier checks as every other durable machine-text field.
   workflow run and bounded before another dispatch.
 - Mutation events require an explicit business `idempotencyIdentity`; outcome
   status and failure reason never define side-effect identity.
+- Review and apply share the mutation-attempt recorder: it owns receipt hashes,
+  causal parent links, attempt counts, and accepted/rejected/unknown outcomes.
+  Their business identities remain separate: review binds coordination writes to
+  the observed item update, while apply binds writes to the source revision,
+  review content, and decision packet. Each caller retains its own phase,
+  subject, operation identity, and mutation bookkeeping.
 - Review operation identity binds each selected item's repository, kind, number,
   and observed `updated_at`, while item starts are written only when processing
   actually begins. Apply operation identity may retain checkpoint and batch
@@ -126,6 +152,8 @@ confidential-identifier checks as every other durable machine-text field.
   so a changed failed-review record cannot reuse an earlier dispatch receipt.
   Operators must reconcile the workflow run before another launch; automatic
   retry never duplicates an outcome-unknown dispatch.
+  Retry receipts link to the producing Actions run; the dispatch workflow page
+  remains in the retry report and sidecar, not in ledger run-URL evidence.
 - Repository, producer SHA, workflow, job, run, attempt, and component all bind
   shard identity. They do not define the logical operation.
 - Workflow, step, invocation, and component identifiers keep a readable prefix
@@ -199,7 +227,19 @@ confidential-identifier checks as every other durable machine-text field.
   disappearing during cleanup is benign. Contenders reclaim a lock as soon as
   its recorded process is dead or a Linux zombie, bypass PID-only identity
   caches before stale decisions, and use sub-second macOS process start identity.
-  A live holder is never evicted solely because of lock age.
+  macOS identity binds the numeric boot seconds/microseconds, PID, and microsecond
+  start time, excluding mutable process status and the timezone-dependent human
+  boot date. Invalid or unavailable identity data remains unknown instead of
+  falling back to a different identity, and is retried on the next query. A live
+  holder is never evicted solely because of lock age.
+- macOS producer and import locks use schema version 2 for the stable identity
+  scheme; other platforms continue writing version 1. Readers accept versions
+  1 and 2 and reject unknown versions. On macOS, a live version 1 owner remains
+  unverified and cannot be reclaimed by comparing its legacy hash to the new
+  scheme; contention retains the existing 10-second timeout. Dead version 1
+  owners remain reclaimable, and version 2 owners retain fresh PID-reuse checks.
+  Older readers reject version 2, so the serialized-lock transition fails closed
+  in both directions. Non-macOS version 1 identity checks are unchanged.
 - Partition-marker reads are capped at 64 bytes. Existing and raced shard reads
   are capped at the same 2 MiB limit as new shard writes. Direct shard readers
   also require a non-empty collection of at most 1024 unique, acyclic events in
@@ -272,7 +312,7 @@ Durable relative data paths must use portable ASCII segments beneath one of
 `.artifacts/`, `artifacts/`, `jobs/`, `ledger/`, `logs/`, `notifications/`,
 `records/`, or `results/`. Arbitrary prose, bare namespaces, hidden child
 segments, traversal, encoded octets, and absolute paths are rejected by both
-runtime validation and the checked-in schema.
+runtime validation.
 
 Durable JSON files must already be the exact canonical encoding with unique
 object keys that the writer emits, including the trailing newline. Readers
@@ -281,8 +321,7 @@ and reject other noncanonical bytes before accepting the value. Direct event
 and shard reads cap allocation at 1 MiB and 2 MiB respectively.
 
 Every event records a privacy classification, redaction version, and fields
-dropped. The checked-in JSON schema is
-[`schema/state-ledger-event.schema.json`](../schema/state-ledger-event.schema.json).
+dropped.
 
 ## Event Families
 
@@ -357,6 +396,12 @@ privacy-checked.
 
 ## Projections
 
+Exact review and publication workflows retain their distinct producer identities
+and publish immutable event/binding manifests through their existing paths.
+The old aggregate `publish-review-action-ledger` matrix job is retired; its
+historical events remain readable. The separate apply/retry ledger paths remain
+active and do not confer review retry authority by themselves.
+
 Consumers fold immutable events into purpose-specific views:
 
 - the marker-backed GitHub review comment shows a bounded review history;
@@ -372,15 +417,15 @@ first publishes authoritative local shards, then gives the entire optional
 projection drain for that spool root one 10000 ms deadline, bounded to at most
 60000 ms through the runtime flush option. Independent ledger roots do not wait
 for or fail one another's projection queues. Timeout, HTTP, and
-response-cleanup failures remain projection failures. Live delivery, including
-exported direct posts, runs at most four fetches concurrently. Each spool root
+response-cleanup failures remain projection failures. Workflow-owned live
+projections run at most four fetches concurrently. Each spool root
 may queue 64 projections, with 64 queued roots and 256 queued projections
 process-wide. Admission selects the queued root with the fewest active requests,
 so one saturated root cannot deny the next recovered slot to an independent
 root. A timed-out fetch keeps its concurrency slot until the underlying request
 and response-body cleanup settle; only that request set's queued projections
-fail closed if all of its slots remain unresolved. Direct events are validated
-before admission, and queued requests have their own bounded deadline so
+fail closed if all of its slots remain unresolved. Workflow events are validated
+before projection admission, and queued requests have their own bounded deadline so
 invalid events, dead slots, or ignored cancellation cannot leave caller
 promises pending forever. Queued projections snapshot their endpoint, session,
 token, and timeout before admission, so later environment mutation cannot

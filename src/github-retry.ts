@@ -1,7 +1,96 @@
+import { ExactReviewBatchQueueTransportError } from "./repair/exact-review-queue-transport-error.js";
+
 export type GhRetryKind = "none" | "throttle" | "transient";
+
+export type GitHubCredentialScope = "repository_actions" | "target_app";
+export type GitHubRateLimitProvenance =
+  | "retry_after"
+  | "rate_limit_reset"
+  | "rate_limit_status"
+  | "fallback";
+
+export function githubCredentialScopeForToken(
+  selectedToken: string,
+  identityEnv: NodeJS.ProcessEnv,
+): GitHubCredentialScope {
+  const repositoryTokens = [
+    identityEnv.CLAWSWEEPER_PUBLIC_GH_TOKEN?.trim(),
+    identityEnv.REPO_TOKEN?.trim(),
+    identityEnv.GITHUB_TOKEN?.trim(),
+  ].filter((token): token is string => Boolean(token));
+  return repositoryTokens.includes(selectedToken) ? "repository_actions" : "target_app";
+}
+
+type GitHubRateLimitOptions = {
+  scope?: GitHubCredentialScope;
+  retryAt?: string | number;
+  provenance?: GitHubRateLimitProvenance;
+  authoritative?: boolean;
+};
+
+export class GitHubRateLimitError extends Error {
+  readonly retryAt: string;
+  readonly scope: GitHubCredentialScope;
+  readonly provenance: GitHubRateLimitProvenance;
+  readonly authoritative: boolean;
+
+  constructor(cause: unknown, now = Date.now(), options: GitHubRateLimitOptions = {}) {
+    const message = ghRetryDiagnostic(cause);
+    const retryAfter = message.match(/\bretry-after\s*[:=]\s*(\d+)\b/i)?.[1];
+    const reset = message.match(/\bx-ratelimit-reset\s*[:=]\s*(\d+)\b/i)?.[1];
+    const propagated = message.match(/\brate limited until\s+(\d{4}-\d{2}-\d{2}T[\d:.]+Z)/i)?.[1];
+    const propagatedScope = message.match(/\bcredential scope\s+([a-z_]+)\b/i)?.[1];
+    const propagatedProvenance = message.match(/\breset source\s+([a-z_]+)\b/i)?.[1];
+    const carriedProvenance = [
+      "retry_after",
+      "rate_limit_reset",
+      "rate_limit_status",
+      "fallback",
+    ].includes(propagatedProvenance || "")
+      ? (propagatedProvenance as GitHubRateLimitProvenance)
+      : null;
+    const explicitRetryAt =
+      typeof options.retryAt === "number"
+        ? options.retryAt
+        : Date.parse(options.retryAt || "") || 0;
+    const propagatedRetryAt = propagated ? Date.parse(propagated) || 0 : 0;
+    const hintedRetryAt = retryAfter
+      ? now + Number(retryAfter) * 1_000
+      : reset
+        ? Number(reset) * 1_000
+        : propagatedRetryAt;
+    const provenance =
+      options.provenance ??
+      (retryAfter ? "retry_after" : reset ? "rate_limit_reset" : carriedProvenance || "fallback");
+    const scope =
+      options.scope ??
+      (propagatedScope === "repository_actions" || propagatedScope === "target_app"
+        ? propagatedScope
+        : "target_app");
+    const retryFloor = propagatedRetryAt > now ? now : now + 60_000;
+    const retryAt = new Date(Math.max(retryFloor, explicitRetryAt, hintedRetryAt)).toISOString();
+    super(
+      `GitHub API rate limited until ${retryAt}; credential scope ${scope}; reset source ${provenance}: ${message}`,
+      { cause },
+    );
+    this.name = "GitHubRateLimitError";
+    this.retryAt = retryAt;
+    this.scope = scope;
+    this.provenance = provenance;
+    this.authoritative =
+      options.authoritative ??
+      Boolean(
+        retryAfter ||
+        reset ||
+        provenance === "rate_limit_status" ||
+        (propagated && carriedProvenance && carriedProvenance !== "fallback"),
+      );
+  }
+}
 
 const GH_THROTTLE_PATTERNS = [
   /was submitted too quickly/i,
+  /abuse detection/i,
   /secondary rate/i,
   /API rate limit exceeded/i,
   /rate limit/i,
@@ -32,7 +121,9 @@ const GH_TRANSIENT_PATTERNS = [
 ];
 
 export function ghRetryKind(error: unknown): GhRetryKind {
-  const message = ghErrorText(error);
+  // Coordinator retries belong to their queue, not the GitHub retry loop.
+  if (error instanceof ExactReviewBatchQueueTransportError) return "none";
+  const message = ghRetryDiagnostic(error);
   if (GH_THROTTLE_PATTERNS.some((pattern) => pattern.test(message))) return "throttle";
   if (hasGitHubStatus(message, [429])) return "throttle";
   if (hasGitHubStatus(message, [500, 502, 503, 504])) return "transient";
@@ -51,6 +142,14 @@ export function isLockedConversationCommentError(error: unknown): boolean {
     /(?:issue|conversation|discussion).{0,80}locked|locked.{0,80}(?:issue|conversation|discussion)/i.test(
       message,
     )
+  );
+}
+
+/** gh reports the HTTP status on stderr. Its command line can contain a PATCH body. */
+export function isGitHubForbiddenError(error: unknown): boolean {
+  return (
+    !(error instanceof GitHubRateLimitError) &&
+    /^(?:gh:\s*)?HTTP 403\b|\(HTTP 403\)\s*$/im.test(errorField(error, "stderr"))
   );
 }
 
@@ -75,12 +174,45 @@ export function summarizeGhArgs(args: readonly string[]): string {
   return `gh ${args.slice(0, 3).join(" ")}`;
 }
 
+/** Preserve gh's response when a spawnSync caller turns a nonzero exit into an error. */
+export function ghCommandError(result: {
+  status: number | null;
+  stdout: string | null;
+  stderr: string | null;
+}): Error {
+  const { status, stdout, stderr } = result;
+  return Object.assign(new Error(stderr?.trim() || `GitHub CLI exited with status ${status}`), {
+    status,
+    stdout,
+    stderr,
+  });
+}
+
+function ghRetryDiagnostic(error: unknown): string {
+  const diagnostic = ghErrorText(error);
+  // A flattened command failure has no reliable boundary between multiline
+  // arguments and the response. It cannot establish a retry or a reset hint.
+  return diagnostic.startsWith("Command failed:") ? "" : diagnostic;
+}
+
 function ghErrorText(error: unknown): string {
-  return [
-    error instanceof Error ? error.message : String(error),
-    errorField(error, "stdout"),
+  const message = error instanceof Error ? error.message : String(error);
+  if (typeof error !== "object" || error === null || !("stdout" in error || "stderr" in error)) {
+    return message;
+  }
+  // Node's command-failure message includes all of argv, including multiline
+  // PATCH bodies. Captured diagnostics and native transport codes describe the failure.
+  const response = [
     errorField(error, "stderr"),
-  ].join("\n");
+    errorField(error, "stdout"),
+    errorField(error, "code"),
+  ]
+    .filter(Boolean)
+    .join("\n");
+  if (response || "status" in error || "cmd" in error || message.startsWith("Command failed:")) {
+    return response;
+  }
+  return message;
 }
 
 function hasGitHubStatus(message: string, statuses: readonly number[]): boolean {
@@ -100,7 +232,7 @@ function hasGitHubStatus(message: string, statuses: readonly number[]): boolean 
   });
 }
 
-function errorField(error: unknown, field: "stdout" | "stderr"): string {
+function errorField(error: unknown, field: "stdout" | "stderr" | "code"): string {
   if (typeof error !== "object" || error === null || !(field in error)) return "";
   const value = (error as Record<string, unknown>)[field];
   if (Buffer.isBuffer(value)) return value.toString("utf8");

@@ -4,8 +4,10 @@ dist/
 .DS_Store
 .env
 .artifacts/
+.crabbox/
 artifacts/
 dashboard/.wrangler/
+.wrangler/
 .clawsweeper-repair/
 .claude/
 tmp/

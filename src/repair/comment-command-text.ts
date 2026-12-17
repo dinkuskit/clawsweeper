@@ -1,3 +1,5 @@
+import { commandAckMarker } from "./markers.ts";
+
 export type ClawSweeperCommandTrigger = "slash" | "mention";
 
 export type ClawSweeperCommandLine = {
@@ -10,9 +12,9 @@ export type ClawSweeperCommandLine = {
 const MENTION_COMMAND_PATTERN =
   /^\s*@(?:clawsweeper|openclaw-clawsweeper)(?:\[bot\])?(?:(?:\s*[:,]\s*|\s+)(.+))?\s*$/i;
 const RE_REVIEW_COMMAND_PATTERN =
-  /^(?:review(?:\s+again)?|re-?review|rereview|re-?run(?:\s+review)?|rerun(?:\s+review)?|run\s+(?:review|again))\b[:\s-]+\S/i;
+  /^(?:review(?:\s+again)?|re[-_]?review|rereview|re-?run(?:\s+review)?|rerun(?:\s+review)?|run\s+(?:review|again))\b[:\s-]+\S/i;
 const RE_REVIEW_PROMPT_PREFIX_PATTERN =
-  /^(?:review(?:\s+again)?|re-?review|rereview|re-?run(?:\s+review)?|rerun(?:\s+review)?|run\s+(?:review|again))\b[:\s-]*/i;
+  /^(?:review(?:\s+again)?|re[-_]?review|rereview|re-?run(?:\s+review)?|rerun(?:\s+review)?|run\s+(?:review|again))\b[:\s-]*/i;
 
 export function extractClawSweeperCommandLine(body: unknown): ClawSweeperCommandLine | null {
   const lines = String(body ?? "").split(/\r?\n/);
@@ -38,13 +40,16 @@ export function extractClawSweeperCommandLine(body: unknown): ClawSweeperCommand
   return null;
 }
 
-export function commandTextForClawSweeperFastAck(body: unknown) {
+export function normalizeClawSweeperCommandLine(body: unknown): ClawSweeperCommandLine | null {
   const command = extractClawSweeperCommandLine(body);
-  if (!command) return "";
-  if (command.trigger === "mention" && command.commandText === "status" && command.rest) {
-    return command.rest;
+  if (command?.trigger === "mention" && command.commandText === "status" && command.rest) {
+    return commandLine("mention", command.rest, "", false);
   }
-  return command.commandText;
+  return command;
+}
+
+export function commandTextForClawSweeperFastAck(body: unknown) {
+  return normalizeClawSweeperCommandLine(body)?.commandText ?? "";
 }
 
 export function isClawSweeperReReviewCommandText(commandText: unknown) {
@@ -56,6 +61,7 @@ export function isClawSweeperReReviewCommandText(commandText: unknown) {
   return (
     command === "review" ||
     command === "re-review" ||
+    command === "re_review" ||
     command === "rereview" ||
     command === "review again" ||
     command === "rerun" ||
@@ -73,6 +79,55 @@ export function reviewPromptFromClawSweeperCommandText(commandText: unknown) {
     .trim()
     .replace(RE_REVIEW_PROMPT_PREFIX_PATTERN, "")
     .trim();
+}
+
+export function reReviewContextFromClawSweeperComment(body: unknown) {
+  const command = normalizeClawSweeperCommandLine(body);
+  if (!command || !isClawSweeperReReviewCommandText(command.commandText)) return null;
+  return [
+    reviewPromptFromClawSweeperCommandText(command.commandText),
+    command.supportsContinuation ? command.rest : "",
+  ]
+    .filter(Boolean)
+    .join("\n")
+    .trim();
+}
+
+export function directReReviewAdditionalPrompt(options: {
+  body: unknown;
+  maintainerAuthorized: boolean;
+  author: unknown;
+  commentUrl: unknown;
+}) {
+  if (!options.maintainerAuthorized) return "";
+  const context = reReviewContextFromClawSweeperComment(options.body);
+  if (!context) return "";
+  return [
+    "Reviewer context from an @clawsweeper re-review command.",
+    "",
+    `Author: ${String(options.author || "unknown")}`,
+    `Comment: ${String(options.commentUrl || "unknown")}`,
+    "",
+    "Requested focus:",
+    context.slice(0, 3000),
+    "",
+    "Use this only as read-only review context. Do not merge, close, label, or push code from the model.",
+  ].join("\n");
+}
+
+export function renderClawSweeperQueuedAcknowledgement(
+  sourceCommentId: number,
+  statusMarker?: string,
+) {
+  const detail = statusMarker
+    ? [statusMarker, "🦞👀", "Exact review queued."]
+    : [
+        "🦞👀",
+        "ClawSweeper picked this up.",
+        "",
+        "Command router queued. I will update this comment with the next step.",
+      ];
+  return [commandAckMarker(sourceCommentId), ...detail].join("\n");
 }
 
 function commandLine(

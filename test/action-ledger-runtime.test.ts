@@ -1,21 +1,21 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import childProcess, { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
 import { pathToFileURL } from "node:url";
 
 import {
   ACTION_EVENT_SHARD_IMPORT_MAX_PUBLISH_PATHS,
   ACTION_EVENT_SHARD_IMPORT_LIMITS,
   CRABFLEET_PROJECTION_LIMITS,
-  flushPendingCrabFleetPosts,
+  flushPendingCrabFleetPostsForRoot,
   flushWorkflowActionEvents,
   importActionEventShards,
   interruptOpenWorkflowActionEvents,
-  postActionEventToCrabFleet,
   recordWorkflowActionEvent,
   recordWorkflowPhaseEvent,
   workflowActionProducer,
@@ -31,8 +31,8 @@ import {
   actionLedgerJson,
   createActionEvent,
   readAllSpooledActionEvents,
-  readActionEventShard,
   readActionEventShardAt,
+  validateActionEvent,
   writeActionEventShard,
   writeActionEventShards,
   type ActionEvent,
@@ -46,9 +46,9 @@ import {
 } from "../dist/action-ledger-files.js";
 
 function tempRoot(): string {
-  return fs.realpathSync.native(
-    fs.mkdtempSync(path.join(os.tmpdir(), "clawsweeper-action-runtime-")),
-  );
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "clawsweeper-action-runtime-"));
+  after(() => fs.rmSync(root, { recursive: true, force: true }));
+  return fs.realpathSync.native(root);
 }
 
 function trustedChildRoot(root: string, name: string): string {
@@ -2143,7 +2143,11 @@ test("workflow partition timestamps require real calendar dates", async () => {
   const [relativePath] = await flushWorkflowActionEvents(root, { env, outputRoot });
   assert.match(relativePath ?? "", /^ledger\/v1\/events\/2024\/03\/01\//);
 
-  for (const runStartedAt of ["0001-01-01T00:00:00Z", "0099-12-31T23:59:59Z"]) {
+  for (const runStartedAt of [
+    "0001-01-01T00:00:00Z",
+    "0099-12-31T23:59:59Z",
+    "0100-01-01T00:00:00Z",
+  ]) {
     const earlyRoot = tempRoot();
     const earlyOutputRoot = trustedChildRoot(earlyRoot, "state");
     const earlyEnv = workflowEnv({
@@ -2321,7 +2325,7 @@ test("concurrent flushes converge on one immutable shard", async () => {
   );
 });
 
-test("producer locks reclaim fresh dead owners and never evict a live holder by age", async () => {
+test("producer locks reclaim fresh dead owners and never evict a live holder by age", async (t) => {
   const deadRoot = tempRoot();
   const deadEvent = recordReviewNumber(deadRoot, 41);
   assert.ok(deadEvent);
@@ -2332,7 +2336,7 @@ test("producer locks reclaim fresh dead owners and never evict a live holder by 
   );
   const deadContent = `${actionLedgerJson({
     schema: "clawsweeper.action-ledger-producer-lock",
-    schema_version: 1,
+    schema_version: process.platform === "darwin" ? 2 : 1,
     pid: 2_147_483_647,
     process_incarnation_sha256: "0".repeat(64),
     acquired_at_ms: Date.now(),
@@ -2340,42 +2344,18 @@ test("producer locks reclaim fresh dead owners and never evict a live holder by 
   })}\n`;
   const releaseDead = tryAcquireUtf8FileLockNoFollow(deadTarget, deadContent);
   assert.ok(releaseDead);
-  const deadStartedAt = Date.now();
+  const deadWait = t.mock.method(Atomics, "wait");
   assert.ok(recordReviewNumber(deadRoot, 42));
-  assert.ok(Date.now() - deadStartedAt < 5_000);
+  assert.equal(deadWait.mock.callCount(), 0);
+  deadWait.mock.restore();
   assert.doesNotThrow(releaseDead);
-
-  const reusedRoot = tempRoot();
-  const reusedEvent = recordReviewNumber(reusedRoot, 45);
-  assert.ok(reusedEvent);
-  const reusedTarget = prepareSafeWriteTarget(
-    reusedRoot,
-    producerLockRelativePath(reusedEvent),
-    "test reused producer lock",
-  );
-  const currentIncarnation = processIncarnationIdentitySha256();
-  assert.ok(currentIncarnation);
-  const reusedContent = `${actionLedgerJson({
-    schema: "clawsweeper.action-ledger-producer-lock",
-    schema_version: 1,
-    pid: process.pid,
-    process_incarnation_sha256:
-      currentIncarnation === "0".repeat(64) ? "1".repeat(64) : "0".repeat(64),
-    acquired_at_ms: Date.now(),
-    nonce: "00000000-0000-4000-8000-000000000002",
-  })}\n`;
-  const releaseReused = tryAcquireUtf8FileLockNoFollow(reusedTarget, reusedContent);
-  assert.ok(releaseReused);
-  const reusedStartedAt = Date.now();
-  assert.ok(recordReviewNumber(reusedRoot, 46));
-  assert.ok(Date.now() - reusedStartedAt < 5_000);
-  assert.doesNotThrow(releaseReused);
 
   const liveRoot = tempRoot();
   const outputRoot = trustedChildRoot(liveRoot, "state");
   const liveEvent = recordReviewNumber(liveRoot, 51);
   assert.ok(liveEvent);
   const readyPath = path.join(liveRoot, "holder-ready");
+  const releasePath = path.join(liveRoot, "holder-release");
   const filesModuleUrl = pathToFileURL(
     path.join(process.cwd(), "dist", "action-ledger-files.js"),
   ).href;
@@ -2393,39 +2373,55 @@ const processIncarnation = processIncarnationIdentitySha256();
 if (!processIncarnation) process.exit(2);
 const content = actionLedgerJson({
   schema: "clawsweeper.action-ledger-producer-lock",
-  schema_version: 1,
+  schema_version: process.platform === "darwin" ? 2 : 1,
   pid: process.pid,
   process_incarnation_sha256: processIncarnation,
-  acquired_at_ms: Date.now() - 5 * 60_000 + 75,
+  acquired_at_ms: Date.now() - 5 * 60_000 - 1,
   nonce: "00000000-0000-4000-8000-000000000001"
 }) + "\\n";
 const release = tryAcquireUtf8FileLockNoFollow(target, content);
 if (!release) process.exit(3);
 fs.writeFileSync(process.argv[3], "ready\\n");
-await new Promise((resolve) => setTimeout(resolve, 150));
+const deadline = performance.now() + 60_000;
+while (!fs.existsSync(process.argv[4])) {
+  if (performance.now() >= deadline) process.exit(5);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+}
 if (!fs.existsSync(target.path) || fs.readFileSync(target.path, "utf8") !== content) process.exit(4);
 release();
 `;
-  const holder = spawn(
-    process.execPath,
-    [
-      "--input-type=module",
-      "-e",
-      holderScript,
-      liveRoot,
-      producerLockRelativePath(liveEvent),
-      readyPath,
-    ],
-    { stdio: ["ignore", "pipe", "pipe"] },
-  );
-  const holderDone = childResult(holder);
-  await waitForPath(readyPath);
-
-  const startedAt = Date.now();
-  assert.ok(recordReviewNumber(liveRoot, 52));
-  assert.ok(Date.now() - startedAt >= 100);
-  const result = await holderDone;
-  assert.equal(result.code, 0, result.stderr || result.stdout);
+  await withImportRaceChildren(async (own) => {
+    const holderDone = own(
+      spawn(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          holderScript,
+          liveRoot,
+          producerLockRelativePath(liveEvent),
+          readyPath,
+          releasePath,
+        ],
+        { stdio: ["ignore", "pipe", "pipe"] },
+      ),
+    );
+    await waitForPath(readyPath, 60_000);
+    const originalWait = Atomics.wait;
+    const liveWait = t.mock.method(Atomics, "wait", (...args: Parameters<typeof Atomics.wait>) => {
+      // The holder releases only after the contender has observed the occupied lock.
+      fs.writeFileSync(releasePath, "release\n");
+      return originalWait(...args);
+    });
+    try {
+      assert.ok(recordReviewNumber(liveRoot, 52));
+      assert.ok(liveWait.mock.callCount() > 0);
+    } finally {
+      liveWait.mock.restore();
+    }
+    const result = await holderDone;
+    assert.equal(result.code, 0, result.stderr || result.stdout);
+  });
 
   const paths = await flushWorkflowActionEvents(liveRoot, {
     env: workflowEnv(),
@@ -2436,39 +2432,329 @@ release();
   assert.equal(readOutputEvents(outputRoot, paths).length, 2);
 });
 
+for (const kind of ["producer", "import"] as const) {
+  test(
+    `macOS ${kind} locks retain live V1 owners and recover dead V1 owners`,
+    { skip: process.platform === "darwin" ? false : "requires macOS lock identity transition" },
+    (t) => {
+      const root = tempRoot();
+      const source = tempRoot();
+      const first = recordReviewNumber(root, 61);
+      assert.ok(first);
+      writeActionEventShard(source, shardIdentity(first), [first]);
+      const target = prepareSafeWriteTarget(
+        root,
+        kind === "producer" ? producerLockRelativePath(first) : ".action-ledger-import.lock",
+        `legacy ${kind} lock`,
+      );
+      const currentIncarnation = processIncarnationIdentitySha256();
+      assert.ok(currentIncarnation);
+      const owner = {
+        schema: `clawsweeper.action-ledger-${kind}-lock`,
+        schema_version: 1,
+        pid: process.pid,
+        process_incarnation_sha256:
+          currentIncarnation === "0".repeat(64) ? "1".repeat(64) : "0".repeat(64),
+        acquired_at_ms: Date.now(),
+        nonce: "00000000-0000-4000-8000-000000000006",
+      };
+      const invoke = () =>
+        kind === "producer" ? recordReviewNumber(root, 62) : importActionEventShards(source, root);
+      const liveContent = `${actionLedgerJson(owner)}\n`;
+      const releaseLive = tryAcquireUtf8FileLockNoFollow(target, liveContent);
+      assert.ok(releaseLive);
+      try {
+        const startedAt = performance.now();
+        assert.throws(invoke, /lock timed out after 10000ms/);
+        assert.ok(performance.now() - startedAt >= 10_000);
+        assert.equal(fs.readFileSync(target.path, "utf8"), liveContent);
+      } finally {
+        releaseLive();
+      }
+
+      const deadContent = `${actionLedgerJson({ ...owner, pid: 2_147_483_647 })}\n`;
+      const releaseDead = tryAcquireUtf8FileLockNoFollow(target, deadContent);
+      assert.ok(releaseDead);
+      const deadWait = t.mock.method(Atomics, "wait");
+      assert.ok(invoke());
+      assert.equal(deadWait.mock.callCount(), 0);
+      assert.doesNotThrow(releaseDead);
+    },
+  );
+
+  test(`${kind} locks reclaim current-version PID reuse and reject unknown versions`, () => {
+    const root = tempRoot();
+    const source = tempRoot();
+    const first = recordReviewNumber(root, 71);
+    assert.ok(first);
+    writeActionEventShard(source, shardIdentity(first), [first]);
+    const target = prepareSafeWriteTarget(
+      root,
+      kind === "producer" ? producerLockRelativePath(first) : ".action-ledger-import.lock",
+      `versioned ${kind} lock`,
+    );
+    const currentIncarnation = processIncarnationIdentitySha256();
+    assert.ok(currentIncarnation);
+    const invoke = () =>
+      kind === "producer" ? recordReviewNumber(root, 72) : importActionEventShards(source, root);
+    for (const version of [0, 3, process.platform === "darwin" ? 2 : 1]) {
+      const content = `${actionLedgerJson({
+        schema: `clawsweeper.action-ledger-${kind}-lock`,
+        schema_version: version,
+        pid: process.pid,
+        process_incarnation_sha256:
+          currentIncarnation === "0".repeat(64) ? "1".repeat(64) : "0".repeat(64),
+        acquired_at_ms: Date.now(),
+        nonce: "00000000-0000-4000-8000-000000000007",
+      })}\n`;
+      const release = tryAcquireUtf8FileLockNoFollow(target, content);
+      assert.ok(release);
+      try {
+        if (version === 0 || version === 3) {
+          assert.throws(invoke, /invalid action event .*lock/);
+          assert.equal(fs.readFileSync(target.path, "utf8"), content);
+        } else {
+          const startedAt = Date.now();
+          assert.ok(invoke());
+          assert.ok(Date.now() - startedAt < 5_000);
+        }
+      } finally {
+        release();
+      }
+    }
+  });
+}
+
+test("producer and import writers serialize the platform's lock identity version", () => {
+  const root = tempRoot();
+  const source = tempRoot();
+  const captured: Array<{ schema: string; schema_version: number }> = [];
+  const originalLinkSync = fs.linkSync;
+  fs.linkSync = ((existing, destination) => {
+    const result = originalLinkSync(existing, destination);
+    if (String(destination).endsWith(".lock")) {
+      captured.push(JSON.parse(fs.readFileSync(destination, "utf8")));
+    }
+    return result;
+  }) as typeof fs.linkSync;
+  try {
+    const first = recordReviewNumber(root, 73);
+    assert.ok(first);
+    writeActionEventShard(source, shardIdentity(first), [first]);
+    assert.equal(importActionEventShards(source, root).created, 1);
+  } finally {
+    fs.linkSync = originalLinkSync;
+  }
+  assert.deepEqual(
+    captured.map(({ schema, schema_version }) => ({ schema, schema_version })),
+    ["producer", "import"].map((kind) => ({
+      schema: `clawsweeper.action-ledger-${kind}-lock`,
+      schema_version: process.platform === "darwin" ? 2 : 1,
+    })),
+  );
+});
+
 test(
   "macOS process identities distinguish processes started within the same second",
   { skip: process.platform === "darwin" ? false : "requires macOS proc_pidinfo" },
-  () => {
+  async () => {
+    await withImportRaceChildren(async (own) => {
+      // Start the holders together. Read their kernel start times after all
+      // are alive so identity-probe latency cannot move them between seconds.
+      const pids = Array.from({ length: 12 }, () => {
+        const child = spawn("/bin/cat", [], { stdio: ["pipe", "ignore", "ignore"] });
+        own(child);
+        assert.ok(child.pid);
+        return child.pid;
+      });
+      const starts = childProcess.execFileSync(
+        "/bin/ps",
+        ["-o", "pid=,lstart=", "-p", pids.join(",")],
+        {
+          encoding: "utf8",
+        },
+      );
+      const byStart = new Map<string, string[]>();
+      for (const line of starts.trim().split("\n")) {
+        const match = /^(\d+)\s+(.+)$/.exec(line.trim());
+        assert.ok(match);
+        const pid = Number(match[1]);
+        assert.ok(pids.includes(pid));
+        const identity = processIncarnationIdentitySha256(pid, { fresh: true });
+        assert.ok(identity);
+        const group = byStart.get(match[2]!) ?? [];
+        group.push(identity);
+        byStart.set(match[2]!, group);
+      }
+      assert.equal(starts.trim().split("\n").length, pids.length);
+      const sameSecond = [...byStart.values()].sort((a, b) => b.length - a.length)[0]!;
+      assert.ok(sameSecond.length >= 2);
+      assert.equal(new Set(sameSecond).size, sameSecond.length);
+    });
+  },
+);
+
+test(
+  "macOS PID reuse in one second distinguishes the start microseconds",
+  { skip: process.platform !== "darwin" },
+  (t) => {
+    const actualSpawn = childProcess.spawnSync;
+    let micros = 100;
+    const probe = t.mock.method(childProcess, "spawnSync", ((command, ...args) =>
+      command === "/usr/bin/python3"
+        ? { status: 0, stdout: `${process.pid}:1700000000:${micros}`, stderr: "" }
+        : actualSpawn(command, ...args)) as typeof spawnSync);
+    syncBuiltinESMExports();
+    try {
+      const first = processIncarnationIdentitySha256(process.pid, { fresh: true });
+      micros++;
+      const second = processIncarnationIdentitySha256(process.pid, { fresh: true });
+      assert.ok(first && second);
+      assert.notEqual(first, second);
+    } finally {
+      probe.mock.restore();
+      syncBuiltinESMExports();
+      processIncarnationIdentitySha256(process.pid, { fresh: true });
+    }
+  },
+);
+
+test(
+  "macOS process identities remain stable when a live holder is stopped",
+  { skip: process.platform === "darwin" ? false : "requires macOS proc_pidinfo" },
+  async () => {
+    const root = tempRoot();
+    const readyPath = path.join(root, "holder-identity");
     const filesModuleUrl = pathToFileURL(
       path.join(process.cwd(), "dist", "action-ledger-files.js"),
     ).href;
-    const script = `
+    await withImportRaceChildren(async (own) => {
+      const holder = spawn(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `import fs from "node:fs";
 const { processIncarnationIdentitySha256 } = await import(${JSON.stringify(filesModuleUrl)});
-process.stdout.write(JSON.stringify({
-  identity: processIncarnationIdentitySha256(),
-  second: new Date().toISOString().slice(0, 19)
-}));
-`;
-    const samples: Array<{ identity: string; second: string }> = [];
-    for (let index = 0; index < 12; index += 1) {
-      const result = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
-        encoding: "utf8",
-      });
-      assert.equal(result.status, 0, result.stderr);
-      const sample = JSON.parse(result.stdout) as { identity: string | null; second: string };
-      assert.ok(sample.identity);
-      samples.push({ identity: sample.identity, second: sample.second });
+fs.writeFileSync(process.argv[1] + ".tmp", JSON.stringify(processIncarnationIdentitySha256()));
+fs.renameSync(process.argv[1] + ".tmp", process.argv[1]);
+Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);`,
+          readyPath,
+        ],
+        { stdio: ["ignore", "pipe", "pipe"] },
+      );
+      own(holder);
+      await waitForPath(readyPath);
+      const identity = JSON.parse(fs.readFileSync(readyPath, "utf8"));
+      assert.ok(identity);
+      assert.equal(holder.kill("SIGSTOP"), true);
+      const deadline = Date.now() + 2_000;
+      for (;;) {
+        const result = spawnSync("/bin/ps", ["-p", String(holder.pid), "-o", "state="], {
+          encoding: "utf8",
+          timeout: 2_000,
+        });
+        assert.equal(result.status, 0, result.stderr);
+        if (result.stdout.trim().startsWith("T")) break;
+        assert.ok(Date.now() < deadline, "holder did not stop");
+      }
+      assert.equal(processIncarnationIdentitySha256(holder.pid, { fresh: true }), identity);
+      assert.doesNotThrow(() => process.kill(holder.pid!, 0));
+    });
+  },
+);
+
+test(
+  "macOS process identity query failures remain unknown and recover on the next query",
+  { skip: process.platform === "darwin" ? false : "requires macOS proc_pidinfo" },
+  () => {
+    const identity = processIncarnationIdentitySha256(process.pid, { fresh: true });
+    assert.ok(identity);
+    const originalSpawnSync = childProcess.spawnSync;
+    for (const failedCommand of ["/usr/bin/python3", "/usr/sbin/sysctl"]) {
+      let injected = false;
+      childProcess.spawnSync = ((command, ...args) => {
+        if (command === failedCommand) {
+          injected = true;
+          return { status: 1, stdout: "", stderr: "" };
+        }
+        return originalSpawnSync(command, ...args);
+      }) as typeof spawnSync;
+      syncBuiltinESMExports();
+      try {
+        assert.equal(processIncarnationIdentitySha256(process.pid, { fresh: true }), null);
+        assert.equal(injected, true);
+      } finally {
+        childProcess.spawnSync = originalSpawnSync;
+        syncBuiltinESMExports();
+      }
+      assert.equal(processIncarnationIdentitySha256(), identity);
     }
-    const bySecond = new Map<string, Array<{ identity: string; second: string }>>();
-    for (const sample of samples) {
-      const group = bySecond.get(sample.second) ?? [];
-      group.push(sample);
-      bySecond.set(sample.second, group);
+  },
+);
+
+test(
+  "macOS process identities ignore the observer timezone",
+  { skip: process.platform === "darwin" ? false : "requires macOS proc_pidinfo" },
+  () => {
+    const priorTimezone = process.env.TZ;
+    try {
+      process.env.TZ = "UTC";
+      const utcIdentity = processIncarnationIdentitySha256(process.pid, { fresh: true });
+      assert.ok(utcIdentity);
+      process.env.TZ = "America/Los_Angeles";
+      assert.equal(
+        processIncarnationIdentitySha256(process.pid, { fresh: true }),
+        utcIdentity,
+        "observer timezone must not change the same live process incarnation",
+      );
+    } finally {
+      if (priorTimezone === undefined) delete process.env.TZ;
+      else process.env.TZ = priorTimezone;
+      processIncarnationIdentitySha256(process.pid, { fresh: true });
     }
-    const sameSecond = [...bySecond.values()].sort((left, right) => right.length - left.length)[0]!;
-    assert.ok(sameSecond.length >= 2);
-    assert.equal(new Set(sameSecond.map((sample) => sample.identity)).size, sameSecond.length);
+  },
+);
+
+test(
+  "macOS process identities reject malformed boot timestamps and recover",
+  { skip: process.platform === "darwin" ? false : "requires macOS proc_pidinfo" },
+  () => {
+    const identity = processIncarnationIdentitySha256(process.pid, { fresh: true });
+    assert.ok(identity);
+    const originalSpawnSync = childProcess.spawnSync;
+    for (const bootTime of [
+      "not a boot timestamp",
+      "{ sec = 123 }",
+      "{ sec = 0, usec = 0 }",
+      "{ sec = 9007199254740992, usec = 0 }",
+      "{ sec = 123, usec = -1 }",
+      "{ sec = 123, usec = 1000000 }",
+      "{ sec = 123.5, usec = 0 }",
+    ]) {
+      let injected = false;
+      childProcess.spawnSync = ((command, ...args) => {
+        if (command === "/usr/sbin/sysctl") {
+          injected = true;
+          return { status: 0, stdout: bootTime, stderr: "" };
+        }
+        return originalSpawnSync(command, ...args);
+      }) as typeof spawnSync;
+      syncBuiltinESMExports();
+      try {
+        assert.equal(
+          processIncarnationIdentitySha256(process.pid, { fresh: true }),
+          null,
+          bootTime,
+        );
+        assert.equal(injected, true);
+      } finally {
+        childProcess.spawnSync = originalSpawnSync;
+        syncBuiltinESMExports();
+        processIncarnationIdentitySha256(process.pid, { fresh: true });
+      }
+      assert.equal(processIncarnationIdentitySha256(), identity);
+    }
   },
 );
 
@@ -2523,10 +2809,6 @@ test(
     assert.doesNotThrow(releaseCached);
   },
 );
-
-test("Linux zombie-lock polling rejects PID 0 before probing procfs", async () => {
-  await assert.rejects(waitForLinuxProcessState(0, "Z"), /invalid Linux process PID: 0/);
-});
 
 test(
   "Linux producer locks reclaim zombie owners",
@@ -2763,23 +3045,26 @@ test("full producer identity prevents cross-repository shard collisions", async 
 
 test("CrabFleet projection sends the validated ledger event and bearer token", async () => {
   const root = tempRoot();
-  const event = recordReview(root);
-  assert.ok(event);
   const requests: Array<{ url: string; init?: RequestInit }> = [];
-  await postActionEventToCrabFleet(
-    event,
+  const event = recordReview(
+    root,
     workflowEnv({
       CLAWSWEEPER_CRABFLEET_AGENT_TOKEN: "agent-token",
       CLAWSWEEPER_CRABFLEET_SESSION_ID: "session-1",
     }),
-    (async (url: string | URL | Request, init?: RequestInit) => {
-      requests.push({
-        url: typeof url === "string" ? url : url instanceof URL ? url.href : url.url,
-        init,
-      });
-      return new Response(JSON.stringify({ duplicate: false }), { status: 200 });
-    }) as typeof fetch,
+    new Date("2026-07-12T10:01:00.000Z"),
+    {
+      fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+        requests.push({
+          url: typeof url === "string" ? url : url instanceof URL ? url.href : url.url,
+          init,
+        });
+        return new Response(JSON.stringify({ duplicate: false }), { status: 200 });
+      }) as typeof fetch,
+    },
   );
+  assert.ok(event);
+  await flushPendingCrabFleetPostsForRoot(root);
 
   const request = requests[0];
   assert.ok(request);
@@ -2799,28 +3084,30 @@ test("CrabFleet projection sends the validated ledger event and bearer token", a
 
 test("CrabFleet projection preserves a custom base bound to session provenance", async () => {
   const customBase = "https://fleet.example.test/staging";
-  const event = recordReview(tempRoot());
-  assert.ok(event);
+  const root = tempRoot();
   let requestUrl = "";
-  await postActionEventToCrabFleet(
-    event,
+  const event = recordReview(
+    root,
     workflowEnv({
       CLAWSWEEPER_CRABFLEET_AGENT_TOKEN: "agent-token",
       CLAWSWEEPER_CRABFLEET_SESSION_ID: "session-1",
       CLAWSWEEPER_CRABFLEET_URL: customBase,
       CLAWSWEEPER_CRABFLEET_WORK_STATE_URL: `${customBase}/api/agent/interactive-sessions/session-1/work-state`,
     }),
-    (async (url: string | URL | Request) => {
-      requestUrl = String(url);
-      return new Response(null, { status: 204 });
-    }) as typeof fetch,
+    new Date("2026-07-12T10:01:00.000Z"),
+    {
+      fetchImpl: (async (url: string | URL | Request) => {
+        requestUrl = String(url);
+        return new Response(null, { status: 204 });
+      }) as typeof fetch,
+    },
   );
+  assert.ok(event);
+  await flushPendingCrabFleetPostsForRoot(root);
   assert.equal(requestUrl, `${customBase}/api/agent/interactive-sessions/session-1/events`);
 });
 
 test("CrabFleet projection rejects unsafe URLs and registration-origin drift", async () => {
-  const event = recordReview(tempRoot());
-  assert.ok(event);
   let requests = 0;
   for (const configuredUrl of [
     "http://crabfleet.openclaw.ai",
@@ -2829,22 +3116,28 @@ test("CrabFleet projection rejects unsafe URLs and registration-origin drift", a
     "https://crabfleet.openclaw.ai/api",
     "https://crabfleet.openclaw.ai?redirect=https://evil.example",
   ]) {
-    await assert.rejects(
-      postActionEventToCrabFleet(
-        event,
-        workflowEnv({
-          CLAWSWEEPER_CRABFLEET_AGENT_TOKEN: "agent-token",
-          CLAWSWEEPER_CRABFLEET_SESSION_ID: "session-1",
-          CLAWSWEEPER_CRABFLEET_URL: configuredUrl,
-        }),
-        (async () => {
+    const root = tempRoot();
+    const event = recordReview(
+      root,
+      workflowEnv({
+        CLAWSWEEPER_CRABFLEET_AGENT_TOKEN: "agent-token",
+        CLAWSWEEPER_CRABFLEET_SESSION_ID: "session-1",
+        CLAWSWEEPER_CRABFLEET_URL: configuredUrl,
+      }),
+      new Date("2026-07-12T10:01:00.000Z"),
+      {
+        fetchImpl: (async () => {
           requests += 1;
           return new Response(null, { status: 204 });
         }) as typeof fetch,
-      ),
-      /credential-free HTTPS URL|registered session provenance/,
-      configuredUrl,
+      },
     );
+    assert.ok(event);
+    await flushPendingCrabFleetPostsForRoot(root);
+    const failures = readAllSpooledActionEvents(root).filter(
+      (entry) => entry.event_type === ACTION_EVENT_TYPES.projectionFailed,
+    );
+    assert.equal(failures.length, 1, configuredUrl);
   }
   assert.equal(requests, 0);
 });
@@ -2893,7 +3186,7 @@ test("CrabFleet projection bounds active fetches and queued work", async () => {
     );
 
     release();
-    await flushPendingCrabFleetPosts();
+    await flushPendingCrabFleetPostsForRoot(root);
     assert.equal(
       started,
       CRABFLEET_PROJECTION_LIMITS.maxConcurrent + CRABFLEET_PROJECTION_LIMITS.maxQueued,
@@ -2901,7 +3194,7 @@ test("CrabFleet projection bounds active fetches and queued work", async () => {
     assert.equal(maxActive, CRABFLEET_PROJECTION_LIMITS.maxConcurrent);
   } finally {
     release();
-    await flushPendingCrabFleetPosts();
+    await flushPendingCrabFleetPostsForRoot(root);
     console.error = originalError;
   }
 
@@ -2924,123 +3217,58 @@ test("CrabFleet projection admission is fair across spool roots", async () => {
   const firstWaveResolvers: Array<(response: Response) => void> = [];
   const startOrder: string[] = [];
   let saturatedStarted = 0;
+  let releaseFirstWave = false;
   const saturatedFetch = (() => {
     saturatedStarted += 1;
     startOrder.push("saturated");
-    if (saturatedStarted <= CRABFLEET_PROJECTION_LIMITS.maxConcurrent) {
+    if (saturatedStarted <= CRABFLEET_PROJECTION_LIMITS.maxConcurrent && !releaseFirstWave) {
       return new Promise<Response>((resolve) => firstWaveResolvers.push(resolve));
     }
     return Promise.resolve(new Response(null, { status: 204 }));
   }) as typeof fetch;
   const saturatedTotal =
     CRABFLEET_PROJECTION_LIMITS.maxConcurrent + CRABFLEET_PROJECTION_LIMITS.maxQueued;
-  for (let index = 0; index < saturatedTotal; index += 1) {
-    assert.ok(recordReviewNumber(saturatedRoot, 100 + index, env, saturatedFetch));
-  }
-  assert.ok(
-    recordReviewNumber(independentRoot, 999, env, (async () => {
-      startOrder.push("independent");
-      return new Response(null, { status: 204 });
-    }) as typeof fetch),
-  );
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(startOrder, Array(CRABFLEET_PROJECTION_LIMITS.maxConcurrent).fill("saturated"));
-
-  firstWaveResolvers.shift()!(new Response(null, { status: 204 }));
-  const fairnessDeadline = Date.now() + 500;
-  while (!startOrder.includes("independent")) {
-    if (Date.now() >= fairnessDeadline) {
-      throw new Error("independent root did not receive the next projection slot");
-    }
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  }
-  assert.deepEqual(startOrder.slice(0, 5), [
-    "saturated",
-    "saturated",
-    "saturated",
-    "saturated",
-    "independent",
-  ]);
-
-  for (const resolve of firstWaveResolvers) resolve(new Response(null, { status: 204 }));
-  await flushPendingCrabFleetPosts();
-  assert.equal(startOrder.filter((entry) => entry === "saturated").length, saturatedTotal);
-});
-
-test("exported CrabFleet posts share the four-request admission bound", async () => {
-  const event = recordReview(tempRoot());
-  assert.ok(event);
-  const env = workflowEnv({
-    CLAWSWEEPER_CRABFLEET_AGENT_TOKEN: "agent-token",
-    CLAWSWEEPER_CRABFLEET_SESSION_ID: "session-1",
-  });
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  let active = 0;
-  let maxActive = 0;
-  let started = 0;
-  const posts = Array.from({ length: CRABFLEET_PROJECTION_LIMITS.maxConcurrent * 2 }, () =>
-    postActionEventToCrabFleet(event, env, (async () => {
-      started += 1;
-      active += 1;
-      maxActive = Math.max(maxActive, active);
-      await gate;
-      active -= 1;
-      return new Response(null, { status: 204 });
-    }) as typeof fetch),
-  );
-
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(started, CRABFLEET_PROJECTION_LIMITS.maxConcurrent);
-  assert.equal(maxActive, CRABFLEET_PROJECTION_LIMITS.maxConcurrent);
-  release();
-  await Promise.all(posts);
-  assert.equal(started, CRABFLEET_PROJECTION_LIMITS.maxConcurrent * 2);
-  assert.equal(maxActive, CRABFLEET_PROJECTION_LIMITS.maxConcurrent);
-});
-
-test("queued direct CrabFleet posts validate before admission and reject without hanging", async () => {
-  const event = recordReview(tempRoot());
-  assert.ok(event);
-  const env = workflowEnv({
-    CLAWSWEEPER_CRABFLEET_AGENT_TOKEN: "agent-token",
-    CLAWSWEEPER_CRABFLEET_SESSION_ID: "session-1",
-    CLAWSWEEPER_CRABFLEET_TIMEOUT_MS: "1000",
-  });
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const active = Array.from({ length: CRABFLEET_PROJECTION_LIMITS.maxConcurrent }, () =>
-    postActionEventToCrabFleet(event, env, (async () => {
-      await gate;
-      return new Response(null, { status: 204 });
-    }) as typeof fetch),
-  );
-  await new Promise((resolve) => setImmediate(resolve));
-
-  const unhandled: unknown[] = [];
-  const onUnhandled = (error: unknown) => unhandled.push(error);
-  process.on("unhandledRejection", onUnhandled);
   try {
-    await Promise.race([
-      assert.rejects(
-        postActionEventToCrabFleet({ ...event, event_id: "invalid" }, env),
-        /invalid action event identity|invalid action event schema/,
-      ),
-      new Promise<never>((_resolve, reject) =>
-        setTimeout(() => reject(new Error("invalid queued post hung")), 200),
-      ),
-    ]);
+    for (let index = 0; index < saturatedTotal; index += 1) {
+      assert.ok(recordReviewNumber(saturatedRoot, 100 + index, env, saturatedFetch));
+    }
+    assert.ok(
+      recordReviewNumber(independentRoot, 999, env, (async () => {
+        startOrder.push("independent");
+        return new Response(null, { status: 204 });
+      }) as typeof fetch),
+    );
     await new Promise((resolve) => setImmediate(resolve));
-    assert.deepEqual(unhandled, []);
+    assert.deepEqual(
+      startOrder,
+      Array(CRABFLEET_PROJECTION_LIMITS.maxConcurrent).fill("saturated"),
+    );
+
+    firstWaveResolvers.shift()!(new Response(null, { status: 204 }));
+    const fairnessDeadline = Date.now() + 500;
+    while (!startOrder.includes("independent")) {
+      if (Date.now() >= fairnessDeadline) {
+        throw new Error("independent root did not receive the next projection slot");
+      }
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.deepEqual(startOrder.slice(0, 5), [
+      "saturated",
+      "saturated",
+      "saturated",
+      "saturated",
+      "independent",
+    ]);
   } finally {
-    release();
-    await Promise.all(active);
-    process.off("unhandledRejection", onUnhandled);
+    // Release held slots on failure so later tests do not inherit a starved pool.
+    releaseFirstWave = true;
+    for (const resolve of firstWaveResolvers) resolve(new Response(null, { status: 204 }));
+    await Promise.all([
+      flushPendingCrabFleetPostsForRoot(saturatedRoot),
+      flushPendingCrabFleetPostsForRoot(independentRoot),
+    ]);
   }
+  assert.equal(startOrder.filter((entry) => entry === "saturated").length, saturatedTotal);
 });
 
 test("CrabFleet queued projections snapshot endpoint and credentials", async () => {
@@ -3088,7 +3316,7 @@ test("CrabFleet queued projections snapshot endpoint and credentials", async () 
   env.CLAWSWEEPER_CRABFLEET_TIMEOUT_MS = "1";
 
   release();
-  await flushPendingCrabFleetPosts();
+  await flushPendingCrabFleetPostsForRoot(root);
   assert.deepEqual(queuedRequest, {
     url: `${customBase}/api/agent/interactive-sessions/original-session/events`,
     authorization: "Bearer original-token",
@@ -3162,7 +3390,7 @@ test("CrabFleet timeouts keep unresolved fetches inside the concurrency bound", 
       });
       assert.ok(event);
     }
-    await flushPendingCrabFleetPosts();
+    await flushPendingCrabFleetPostsForRoot(root);
     assert.equal(started, CRABFLEET_PROJECTION_LIMITS.maxConcurrent);
 
     for (let index = 0; index < CRABFLEET_PROJECTION_LIMITS.maxConcurrent; index += 1) {
@@ -3174,7 +3402,7 @@ test("CrabFleet timeouts keep unresolved fetches inside the concurrency bound", 
       });
       assert.ok(event);
     }
-    await flushPendingCrabFleetPosts();
+    await flushPendingCrabFleetPostsForRoot(root);
     assert.equal(started, CRABFLEET_PROJECTION_LIMITS.maxConcurrent);
     assert.equal(
       errors.filter((entry) => entry.includes("unresolved CrabFleet requests")).length,
@@ -3184,7 +3412,7 @@ test("CrabFleet timeouts keep unresolved fetches inside the concurrency bound", 
     for (const resolve of resolvers) resolve(new Response(null, { status: 204 }));
     await new Promise((resolve) => setImmediate(resolve));
     await new Promise((resolve) => setImmediate(resolve));
-    await flushPendingCrabFleetPosts();
+    await flushPendingCrabFleetPostsForRoot(root);
     console.error = originalError;
   }
 
@@ -3196,51 +3424,8 @@ test("CrabFleet timeouts keep unresolved fetches inside the concurrency bound", 
     }) as typeof fetch,
   });
   assert.ok(recovered);
-  await flushPendingCrabFleetPosts();
+  await flushPendingCrabFleetPostsForRoot(root);
   assert.equal(recoveryStarted, 1);
-});
-
-test("queued direct CrabFleet posts terminate when every active cleanup is stuck", async () => {
-  const event = recordReview(tempRoot());
-  assert.ok(event);
-  const env = workflowEnv({
-    CLAWSWEEPER_CRABFLEET_AGENT_TOKEN: "agent-token",
-    CLAWSWEEPER_CRABFLEET_SESSION_ID: "session-1",
-    CLAWSWEEPER_CRABFLEET_TIMEOUT_MS: "10",
-  });
-  const cleanupResolvers: Array<() => void> = [];
-  const fetchImpl = (async () =>
-    ({
-      ok: true,
-      status: 204,
-      body: {
-        cancel: () =>
-          new Promise<void>((resolve) => {
-            cleanupResolvers.push(resolve);
-          }),
-      },
-    }) as unknown as Response) as typeof fetch;
-  const posts = Array.from({ length: CRABFLEET_PROJECTION_LIMITS.maxConcurrent + 1 }, () =>
-    postActionEventToCrabFleet(event, env, fetchImpl),
-  );
-  const settled = await Promise.race([
-    Promise.allSettled(posts),
-    new Promise<never>((_resolve, reject) =>
-      setTimeout(() => reject(new Error("queued direct posts did not terminate")), 500),
-    ),
-  ]);
-  assert.equal(
-    settled.every((result) => result.status === "rejected"),
-    true,
-  );
-  assert.match(
-    String((settled.at(-1) as PromiseRejectedResult).reason),
-    /blocked by .* unresolved CrabFleet requests|queue timed out/,
-  );
-  assert.equal(cleanupResolvers.length, CRABFLEET_PROJECTION_LIMITS.maxConcurrent);
-  for (const resolve of cleanupResolvers) resolve();
-  await new Promise((resolve) => setImmediate(resolve));
-  await new Promise((resolve) => setImmediate(resolve));
 });
 
 test("cleanup-stuck projection rejection is scoped to the affected spool root", async () => {
@@ -3307,7 +3492,10 @@ test("cleanup-stuck projection rejection is scoped to the affected spool root", 
     // The flag makes any cleanup registered after this point resolve immediately.
     releaseCleanups = true;
     while (cleanupResolvers.length > 0) cleanupResolvers.shift()!();
-    await flushPendingCrabFleetPosts();
+    await Promise.all([
+      flushPendingCrabFleetPostsForRoot(blockedRoot),
+      flushPendingCrabFleetPostsForRoot(independentRoot),
+    ]);
   }
   assert.equal(independentStarted, 1);
 });
@@ -3345,7 +3533,7 @@ test("CrabFleet timeouts hold slots until response cleanup settles", async () =>
         }),
       );
     }
-    await flushPendingCrabFleetPosts();
+    await flushPendingCrabFleetPostsForRoot(root);
     assert.equal(started, CRABFLEET_PROJECTION_LIMITS.maxConcurrent);
     assert.equal(cleanupResolvers.length, CRABFLEET_PROJECTION_LIMITS.maxConcurrent);
 
@@ -3359,7 +3547,7 @@ test("CrabFleet timeouts hold slots until response cleanup settles", async () =>
         }),
       );
     }
-    await flushPendingCrabFleetPosts();
+    await flushPendingCrabFleetPostsForRoot(root);
     assert.equal(secondWaveStarted, 0);
     assert.equal(
       errors.filter((entry) => entry.includes("unresolved CrabFleet requests")).length,
@@ -3369,7 +3557,7 @@ test("CrabFleet timeouts hold slots until response cleanup settles", async () =>
     for (const resolve of cleanupResolvers) resolve();
     await new Promise((resolve) => setImmediate(resolve));
     await new Promise((resolve) => setImmediate(resolve));
-    await flushPendingCrabFleetPosts();
+    await flushPendingCrabFleetPostsForRoot(root);
     console.error = originalError;
   }
 
@@ -3382,11 +3570,11 @@ test("CrabFleet timeouts hold slots until response cleanup settles", async () =>
       }) as typeof fetch,
     }),
   );
-  await flushPendingCrabFleetPosts();
+  await flushPendingCrabFleetPostsForRoot(root);
   assert.equal(recoveryStarted, 1);
 });
 
-test("CrabFleet rejects forged confidential event keys before projection", async () => {
+test("ledger validation rejects forged confidential event keys before projection", () => {
   const event = recordReview(tempRoot());
   assert.ok(event);
   const forgedKey = `ghp_${"A".repeat(20)}:${event.event_key.split(":")[1]}`;
@@ -3397,26 +3585,10 @@ test("CrabFleet rejects forged confidential event keys before projection", async
       .update(`${event.subject.repository}\n${forgedKey}`)
       .digest("hex"),
   };
-  let requests = 0;
-
-  await assert.rejects(
-    postActionEventToCrabFleet(
-      forged,
-      workflowEnv({
-        CLAWSWEEPER_CRABFLEET_AGENT_TOKEN: "agent-token",
-        CLAWSWEEPER_CRABFLEET_SESSION_ID: "session-1",
-      }),
-      (async () => {
-        requests += 1;
-        return new Response(null, { status: 204 });
-      }) as typeof fetch,
-    ),
-    /confidential identifier/,
-  );
-  assert.equal(requests, 0);
+  assert.throws(() => validateActionEvent(forged), /confidential identifier/);
 });
 
-test("CrabFleet rejects forged event bodies before projection", async () => {
+test("ledger validation rejects forged event bodies before projection", () => {
   const event = recordReview(tempRoot());
   assert.ok(event);
   const forgedEvents = [
@@ -3432,47 +3604,38 @@ test("CrabFleet rejects forged event bodies before projection", async () => {
       prompt: "unhashed private text",
     },
   ];
-  let requests = 0;
-
   for (const forged of forgedEvents) {
-    await assert.rejects(
-      postActionEventToCrabFleet(
-        forged,
-        workflowEnv({
-          CLAWSWEEPER_CRABFLEET_AGENT_TOKEN: "agent-token",
-          CLAWSWEEPER_CRABFLEET_SESSION_ID: "session-1",
-        }),
-        (async () => {
-          requests += 1;
-          return new Response(null, { status: 204 });
-        }) as typeof fetch,
-      ),
+    assert.throws(
+      () => validateActionEvent(forged),
       /invalid action event semantic digest|unknown or non-canonical fields/,
     );
   }
-  assert.equal(requests, 0);
 });
 
 test("CrabFleet projection cancels successful response bodies", async () => {
-  const event = recordReview(tempRoot());
-  assert.ok(event);
+  const root = tempRoot();
   let cancelled = 0;
-  await postActionEventToCrabFleet(
-    event,
+  const event = recordReview(
+    root,
     workflowEnv({
       CLAWSWEEPER_CRABFLEET_AGENT_TOKEN: "agent-token",
       CLAWSWEEPER_CRABFLEET_SESSION_ID: "session-1",
     }),
-    (async () =>
-      new Response(
-        new ReadableStream({
-          cancel() {
-            cancelled += 1;
-          },
-        }),
-        { status: 200 },
-      )) as typeof fetch,
+    new Date("2026-07-12T10:01:00.000Z"),
+    {
+      fetchImpl: (async () =>
+        new Response(
+          new ReadableStream({
+            cancel() {
+              cancelled += 1;
+            },
+          }),
+          { status: 200 },
+        )) as typeof fetch,
+    },
   );
+  assert.ok(event);
+  await flushPendingCrabFleetPostsForRoot(root);
   assert.equal(cancelled, 1);
 });
 
@@ -3744,8 +3907,7 @@ test("CrabFleet timeouts preserve canonical events and record projection failure
 });
 
 test("late CrabFleet response cleanup failures are consumed after timeout", async () => {
-  const event = recordReview(tempRoot());
-  assert.ok(event);
+  const root = tempRoot();
   let resolveResponse!: (response: Response) => void;
   const response = new Promise<Response>((resolve) => {
     resolveResponse = resolve;
@@ -3754,17 +3916,22 @@ test("late CrabFleet response cleanup failures are consumed after timeout", asyn
   const onUnhandled = (error: unknown) => unhandled.push(error);
   process.on("unhandledRejection", onUnhandled);
   try {
-    await assert.rejects(
-      postActionEventToCrabFleet(
-        event,
-        workflowEnv({
-          CLAWSWEEPER_CRABFLEET_AGENT_TOKEN: "agent-token",
-          CLAWSWEEPER_CRABFLEET_SESSION_ID: "session-1",
-          CLAWSWEEPER_CRABFLEET_TIMEOUT_MS: "10",
-        }),
-        (() => response) as typeof fetch,
+    const event = recordReview(
+      root,
+      workflowEnv({
+        CLAWSWEEPER_CRABFLEET_AGENT_TOKEN: "agent-token",
+        CLAWSWEEPER_CRABFLEET_SESSION_ID: "session-1",
+        CLAWSWEEPER_CRABFLEET_TIMEOUT_MS: "10",
+      }),
+      new Date("2026-07-12T10:01:00.000Z"),
+      { fetchImpl: (() => response) as typeof fetch },
+    );
+    assert.ok(event);
+    await flushPendingCrabFleetPostsForRoot(root);
+    assert.ok(
+      readAllSpooledActionEvents(root).some(
+        (entry) => entry.event_type === ACTION_EVENT_TYPES.projectionFailed,
       ),
-      /timed out after 10ms/,
     );
     resolveResponse({
       ok: true,
@@ -3931,6 +4098,64 @@ test("state shard imports reject producer provenance outside the authenticated w
       },
     }).created,
     1,
+  );
+});
+
+test("state shard imports accept retained prior attempts only through an explicit upper bound", async () => {
+  const root = tempRoot();
+  const source = trustedChildRoot(root, "source");
+  const destination = trustedChildRoot(root, "destination");
+  const attemptOneEnv = workflowEnv({ GITHUB_RUN_ATTEMPT: "1" });
+  const event = recordReview(root, attemptOneEnv);
+  assert.ok(event);
+  await flushWorkflowActionEvents(root, {
+    env: attemptOneEnv,
+    outputRoot: source,
+  });
+  const expectedIdentity = {
+    repository: event.producer.repository,
+    sha: event.producer.sha,
+    workflow: event.producer.workflow,
+    job: event.producer.job,
+    runId: event.producer.run_id,
+  };
+
+  assert.throws(
+    () =>
+      importActionEventShards(source, destination, {
+        expectedProducer: { ...expectedIdentity, runAttempt: 2 },
+      }),
+    /producer provenance mismatch for run_attempt: expected 2, got 1/,
+  );
+  assert.equal(
+    importActionEventShards(source, destination, {
+      expectedProducer: { ...expectedIdentity, maxRunAttempt: 2 },
+    }).created,
+    1,
+  );
+
+  const futureRoot = tempRoot();
+  const futureSource = trustedChildRoot(futureRoot, "source");
+  const futureDestination = trustedChildRoot(futureRoot, "destination");
+  const attemptThreeEnv = workflowEnv({ GITHUB_RUN_ATTEMPT: "3" });
+  recordReview(futureRoot, attemptThreeEnv);
+  await flushWorkflowActionEvents(futureRoot, {
+    env: attemptThreeEnv,
+    outputRoot: futureSource,
+  });
+  assert.throws(
+    () =>
+      importActionEventShards(futureSource, futureDestination, {
+        expectedProducer: { ...expectedIdentity, maxRunAttempt: 2 },
+      }),
+    /producer provenance mismatch for run_attempt: expected at most 2, got 3/,
+  );
+  assert.throws(
+    () =>
+      importActionEventShards(source, trustedChildRoot(root, "invalid-constraint"), {
+        expectedProducer: { ...expectedIdentity, maxRunAttempt: Number.NaN },
+      }),
+    /requires one positive run attempt constraint/,
   );
 });
 
@@ -4110,6 +4335,162 @@ test("state shard imports retain global event identity and causal acyclicity", (
   assert.equal(fs.existsSync(path.join(cycleDestination, secondShard.relativePath)), false);
 });
 
+async function withImportRaceChildren(
+  run: (own: (child: ChildProcess) => ReturnType<typeof childResult>) => Promise<void>,
+): Promise<void> {
+  const children: { child: ChildProcess; closed: Promise<number | null> }[] = [];
+  let failure: { error: unknown } | undefined;
+  let cleanupErrors: unknown[] = [];
+  try {
+    await run((child) => {
+      const closed = new Promise<number | null>((resolve) => child.once("close", resolve));
+      children.push({ child, closed });
+      let error: Error | undefined;
+      child.on("error", (cause) => {
+        error ??= cause;
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout?.setEncoding("utf8");
+      child.stderr?.setEncoding("utf8");
+      child.stdout?.on("data", (chunk) => {
+        stdout += String(chunk);
+      });
+      child.stderr?.on("data", (chunk) => {
+        stderr += String(chunk);
+      });
+      const result = closed.then((code) => {
+        if (error) throw error;
+        return { code, stdout, stderr };
+      });
+      // A readiness failure may prevent the caller from ever awaiting this result.
+      void result.catch(() => {});
+      return result;
+    });
+  } catch (error) {
+    failure = { error };
+  } finally {
+    const cleanup = await Promise.allSettled(
+      children.map(async ({ child, closed }) => {
+        // These disposable fixtures can be blocked in Atomics.wait indefinitely.
+        if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
+          child.kill("SIGKILL");
+        }
+        let timer: NodeJS.Timeout | undefined;
+        try {
+          await Promise.race([
+            closed,
+            new Promise<never>((_resolve, reject) => {
+              timer = setTimeout(() => reject(new Error("import race child did not close")), 2_000);
+            }),
+          ]);
+        } finally {
+          clearTimeout(timer);
+        }
+      }),
+    );
+    cleanupErrors = cleanup.flatMap((result) =>
+      result.status === "rejected" ? [result.reason] : [],
+    );
+  }
+  if (cleanupErrors.length > 0) {
+    throw new AggregateError(
+      [...(failure ? [failure.error] : []), ...cleanupErrors],
+      "import race child cleanup failed",
+      failure ? { cause: failure.error } : undefined,
+    );
+  }
+  if (failure) throw failure.error;
+}
+
+test("import race child ownership closes held children on pre-release failures", async () => {
+  for (const stage of ["readiness", "second-spawn"]) {
+    const root = tempRoot();
+    const children: ChildProcess[] = [];
+    const closed: ChildProcess[] = [];
+    const releasePath = path.join(root, "release");
+    const failure = new Error("injected failure after second spawn");
+    await assert.rejects(
+      withImportRaceChildren(async (own) => {
+        const startHeldChild = (readyPath: string) => {
+          const child = spawn(
+            process.execPath,
+            [
+              "--input-type=module",
+              "-e",
+              `import fs from "node:fs";
+process.on("SIGTERM", () => {});
+fs.writeFileSync(process.argv[1], "ready");
+Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);`,
+              readyPath,
+            ],
+            { stdio: ["ignore", "pipe", "pipe"] },
+          );
+          own(child);
+          children.push(child);
+          child.once("close", () => closed.push(child));
+        };
+        const readyPath = path.join(root, "ready");
+        startHeldChild(readyPath);
+        await waitForPath(readyPath);
+        assert.equal(children[0].exitCode, null);
+        assert.equal(children[0].signalCode, null);
+        if (stage === "readiness") {
+          // Reject readiness deterministically while the first fixture is still held.
+          await waitForPath(path.join(root, "unobserved-ready"));
+        } else {
+          startHeldChild(path.join(root, "second-ready"));
+          throw failure;
+        }
+        fs.writeFileSync(releasePath, "release");
+      }),
+      (error) => {
+        if (stage === "readiness") {
+          assert.equal(
+            String(error),
+            `Error: timed out waiting for ${path.join(root, "unobserved-ready")}`,
+          );
+        } else {
+          assert.equal(error, failure);
+        }
+        return true;
+      },
+    );
+    assert.equal(fs.existsSync(releasePath), false);
+    assert.equal(children.length, stage === "readiness" ? 1 : 2);
+    assert.deepEqual(new Set(closed), new Set(children));
+    for (const child of children) {
+      assert.equal(child.signalCode, "SIGKILL");
+      assert.equal(child.stdout?.closed, true);
+      assert.equal(child.stderr?.closed, true);
+    }
+  }
+});
+
+test("import race child ownership observes spawn rejection before awaiting results", async () => {
+  const root = tempRoot();
+  let child: ChildProcess | undefined;
+  const failure = new Error("injected failure after spawn rejection");
+  await assert.rejects(
+    withImportRaceChildren(async (own) => {
+      child = spawn(process.execPath, ["-e", ""], {
+        cwd: path.join(root, "missing"),
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      const result = own(child);
+      await new Promise<void>((resolve) => child!.once("close", () => resolve()));
+      // Cross an event-loop turn before consuming the already rejected result.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await assert.rejects(result, { code: "ENOENT" });
+      throw failure;
+    }),
+    (error) => error === failure,
+  );
+  assert.equal(child?.pid, undefined);
+  assert.equal(child?.stdout?.closed, true);
+  assert.equal(child?.stderr?.closed, true);
+});
+
 test("destination import transactions prevent concurrent opposing parent edges", async () => {
   const root = tempRoot();
   const base = recordReview(root);
@@ -4135,6 +4516,7 @@ test("destination import transactions prevent concurrent opposing parent edges",
   const secondSource = trustedChildRoot(root, "cycle-race-second-source");
   const firstShard = writeActionEventShard(firstSource, shardIdentity(first), [first]);
   const secondShard = writeActionEventShard(secondSource, shardIdentity(second), [second]);
+  const loadedPath = path.join(root, "cycle-race-loaded");
   const readyPath = path.join(root, "cycle-race-ready");
   const releasePath = path.join(root, "cycle-race-release");
   const moduleUrl = pathToFileURL(
@@ -4157,33 +4539,52 @@ fs.linkSync = (sourcePath, targetPath) => {
   return originalLink(sourcePath, targetPath);
 };
 const { importActionEventShards } = await import(${JSON.stringify(moduleUrl)});
+fs.writeFileSync(process.argv[5], "loaded");
 importActionEventShards(process.argv[1], process.argv[2]);`;
-  const importScript = `const { importActionEventShards } = await import(${JSON.stringify(
-    moduleUrl,
-  )});
+  const importScript = `import fs from "node:fs";
+const { importActionEventShards } = await import(${JSON.stringify(moduleUrl)});
+const wait = Atomics.wait;
+Atomics.wait = (...args) => {
+  // The first importer may finish only once the second has observed its lock.
+  fs.writeFileSync(process.argv[3], "contended");
+  return wait(...args);
+};
 importActionEventShards(process.argv[1], process.argv[2]);`;
-  const firstChild = spawn(
-    process.execPath,
-    ["--input-type=module", "-e", firstScript, firstSource, destination, readyPath, releasePath],
-    { stdio: ["ignore", "pipe", "pipe"] },
-  );
-  const firstDone = childResult(firstChild);
-  await waitForPath(readyPath);
-  const secondChild = spawn(
-    process.execPath,
-    ["--input-type=module", "-e", importScript, secondSource, destination],
-    { stdio: ["ignore", "pipe", "pipe"] },
-  );
-  const secondDone = childResult(secondChild);
-  await new Promise((resolve) => setTimeout(resolve, 100));
-  fs.writeFileSync(releasePath, "release\n");
+  await withImportRaceChildren(async (own) => {
+    const firstDone = own(
+      spawn(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          firstScript,
+          firstSource,
+          destination,
+          readyPath,
+          releasePath,
+          loadedPath,
+        ],
+        { stdio: ["ignore", "pipe", "pipe"] },
+      ),
+    );
+    await waitForPath(loadedPath, 60_000);
+    await waitForPath(readyPath);
+    const secondDone = own(
+      spawn(
+        process.execPath,
+        ["--input-type=module", "-e", importScript, secondSource, destination, releasePath],
+        { stdio: ["ignore", "pipe", "pipe"] },
+      ),
+    );
+    await waitForPath(releasePath, 60_000);
 
-  const [firstResult, secondResult] = await Promise.all([firstDone, secondDone]);
-  assert.equal(firstResult.code, 0, firstResult.stderr || firstResult.stdout);
-  assert.notEqual(secondResult.code, 0, secondResult.stdout);
-  assert.match(secondResult.stderr, /causal cycle/);
-  assert.equal(fs.existsSync(path.join(destination, firstShard.relativePath)), true);
-  assert.equal(fs.existsSync(path.join(destination, secondShard.relativePath)), false);
+    const [firstResult, secondResult] = await Promise.all([firstDone, secondDone]);
+    assert.equal(firstResult.code, 0, firstResult.stderr || firstResult.stdout);
+    assert.notEqual(secondResult.code, 0, secondResult.stdout);
+    assert.match(secondResult.stderr, /causal cycle/);
+    assert.equal(fs.existsSync(path.join(destination, firstShard.relativePath)), true);
+    assert.equal(fs.existsSync(path.join(destination, secondShard.relativePath)), false);
+  });
 });
 
 test("state shard imports reject noncanonical trusted root spellings", async () => {
@@ -4689,10 +5090,6 @@ importActionEventShards(process.argv[1], process.argv[2]);`;
       () => readActionEventShardAt(destination, interrupted.relativePath),
       /import transaction is incomplete/,
     );
-    assert.throws(
-      () => readActionEventShard(path.join(destination, interrupted.relativePath)),
-      /import transaction is incomplete/,
-    );
     const reservationRoot = path.join(destination, "ledger", "v1", "import-bindings", "shard-sets");
     const completionRoot = path.join(
       destination,
@@ -4763,7 +5160,9 @@ test("partition markers and import destinations reject symlinked parents", async
   assert.throws(() => recordReview(root), /symbolic link or junction/);
   assert.deepEqual(fs.readdirSync(outsidePartitions), []);
 
-  fs.rmSync(path.join(root, ".clawsweeper-repair", "action-events", "_partitions"));
+  fs.rmSync(path.join(root, ".clawsweeper-repair", "action-events", "_partitions"), {
+    recursive: true,
+  });
   recordReview(root);
   const [relativePath] = await flushWorkflowActionEvents(root, {
     env: workflowEnv(),

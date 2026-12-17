@@ -506,7 +506,7 @@ function assertSafeStateOutput(stateRoot, outputPath) {
     }
   } catch (error) {
     if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") {
-      throw new Error("state root is missing");
+      throw new Error("state root is missing", { cause: error });
     }
     throw error;
   }

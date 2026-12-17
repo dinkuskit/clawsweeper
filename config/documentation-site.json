@@ -1,0 +1,89 @@
+{
+  "version": 1,
+  "sections": [
+    {
+      "name": "Start",
+      "pages": ["README.md", "orchestration.md", "scheduler.md", "work-lane.md"]
+    },
+    {
+      "name": "Review and policy",
+      "pages": [
+        "commit-sweeper.md",
+        "review-cache.md",
+        "intake-triage.md",
+        "pr-review-comments.md",
+        "pr-proof-triage-dashboard.md",
+        "author-pr-budget-close-policy.md",
+        "implemented-on-main-close-policy.md",
+        "obsolescence-close-policies.md",
+        "product-direction-close-policy.md",
+        "stalled-pr-close-policies.md",
+        "oversized-pr-close-policy.md",
+        "unsponsored-feature-close-policy.md"
+      ]
+    },
+    {
+      "name": "Operations",
+      "pages": [
+        "limits.md",
+        "crabbox-proof.md",
+        "public-api.md",
+        "github-egress-telemetry.md",
+        "github-api-limits.md",
+        "github-webhook-read-model.md",
+        "operator-configuration.md",
+        "input-scan-diagnostics.md",
+        "coverage-credential-probe.md",
+        "private-inference.md",
+        "live-dashboard.md",
+        "agent-performance-metrics.md",
+        "openclaw-event-hooks.md",
+        "state-storage.md",
+        "action-ledger.md",
+        "target-dispatcher.md",
+        "target-repositories.md",
+        "triage-dashboard.md",
+        "related-issue-discovery.md",
+        "local-clawsweeper-skill.md",
+        "local-package.md"
+      ]
+    }
+  ],
+  "noncanonical": [
+    {
+      "path": "canonical-body-tiering.md",
+      "lifecycle": "proposed",
+      "banner": "This is an unapproved storage design. It grants no schema, deployment, migration, or deletion authority."
+    },
+    {
+      "path": "review-authority.md",
+      "lifecycle": "proposed",
+      "banner": "Requester command paths use bound permission evidence. Broader author-cohort and organization-policy integration remains proposed."
+    },
+    {
+      "path": "portable-review-receipt.md",
+      "lifecycle": "proposed",
+      "banner": "This candidate exports a local advisory summary; general attachment and hosted enforcement are not enabled."
+    },
+    {
+      "path": "queue-service-split-runbook.md",
+      "lifecycle": "proposed",
+      "banner": "This is an unapproved proposal, not current operator guidance."
+    },
+    {
+      "path": "sqlite-change-policy-proposal.md",
+      "lifecycle": "proposed",
+      "banner": "This is an unapproved policy proposal; it grants no review, label, or merge authority."
+    },
+    {
+      "prefix": "proof/",
+      "lifecycle": "historical proof",
+      "banner": "This immutable proof records behavior at its stated revision and does not override current documentation."
+    },
+    {
+      "prefix": "dinkuskit-",
+      "lifecycle": "fork overlay",
+      "banner": "This page documents the DinkusKit fork overlay; it is not upstream openclaw/clawsweeper guidance."
+    }
+  ]
+}

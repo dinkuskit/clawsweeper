@@ -1,13 +1,17 @@
 #!/usr/bin/env node
 
-import { pathToFileURL } from "node:url";
+import { createHmac } from "node:crypto";
+import { realpathSync } from "node:fs";
 
 const cliUrl = process.argv.find((arg, index) => index > 1 && arg !== "--");
 const baseUrl = cliUrl || process.env.CLAWSWEEPER_STATUS_URL || "http://127.0.0.1:8787";
 const expectedDeploySha = String(process.env.CLAWSWEEPER_EXPECTED_DEPLOY_SHA || "").trim();
+// The queue Durable Object can keep serving the previous version for minutes
+// after a deploy (4 min 45 s observed on 2026-10-14), so wait up to 10 minutes.
+const DEFAULT_DEPLOY_READY_TIMEOUT_MS = 600_000;
 const deploymentReadyTimeoutMs = positiveInteger(
   process.env.CLAWSWEEPER_DEPLOY_READY_TIMEOUT_MS,
-  180_000,
+  DEFAULT_DEPLOY_READY_TIMEOUT_MS,
 );
 const deploymentReadyIntervalMs = positiveInteger(
   process.env.CLAWSWEEPER_DEPLOY_READY_INTERVAL_MS,
@@ -15,6 +19,10 @@ const deploymentReadyIntervalMs = positiveInteger(
 );
 
 async function main() {
+  const webhookSecret = process.env.CLAWSWEEPER_WEBHOOK_SECRET || "";
+  if (expectedDeploySha && !webhookSecret) {
+    throw new Error("deployment smoke requires CLAWSWEEPER_WEBHOOK_SECRET");
+  }
   const health = expectedDeploySha
     ? await waitForDashboardDeployment({
         baseUrl,
@@ -24,6 +32,15 @@ async function main() {
       })
     : await fetchJson(`${baseUrl}/api/health`);
   if (health.ok !== true) throw new Error("health endpoint did not return ok");
+  const reviewAdmission = expectedDeploySha
+    ? await verifyReviewAdmission({
+        secret: webhookSecret,
+        baseUrl,
+        expectedSha: expectedDeploySha,
+        timeoutMs: deploymentReadyTimeoutMs,
+        intervalMs: deploymentReadyIntervalMs,
+      })
+    : { state: "skipped", reason: "no_expected_deployment" };
 
   const statusStartedAt = Date.now();
   const statusResponse = await fetch(`${baseUrl}/api/status`);
@@ -33,20 +50,13 @@ async function main() {
   const status = await statusResponse.json();
   const statusFetchMs = Date.now() - statusStartedAt;
   const cacheState = statusResponse.headers.get("x-clawsweeper-cache") || "unknown";
-  if (status.schema_version !== 1) throw new Error("unexpected status schema");
-  if (!status.fleet || typeof status.fleet.active_workflow_runs !== "number") {
-    throw new Error("status response is missing fleet metrics");
-  }
-  if (!Array.isArray(status.workers)) throw new Error("status response is missing worker details");
-  if (!Array.isArray(status.pipeline)) throw new Error("status response is missing pipeline rows");
-  if (!status.bay || status.bay.tide_threshold !== 20) {
-    throw new Error("status response is missing the bounded Bay tide contract");
-  }
-  if (!Array.isArray(status.bay.terminal_buffer) || !Array.isArray(status.bay.recently_washed)) {
-    throw new Error("status response is missing Bay terminal outcome arrays");
-  }
-  if (status.bay.timings?.sample_kind !== "completed_review_journeys") {
-    throw new Error("status response is missing the evidenced Bay timing sample");
+  try {
+    validateStatus(status);
+  } catch (error) {
+    console.error(
+      `status diagnostic: ${JSON.stringify(statusDiagnostic(status, cacheState, statusFetchMs))}`,
+    );
+    throw error;
   }
 
   const exactReviewQueue = await fetchJson(`${baseUrl}/api/exact-review-queue`);
@@ -67,61 +77,11 @@ async function main() {
     );
   }
 
+  // The overview is the static dashboard-site build, served from Cloudflare Pages by this Worker.
   const html = await fetchText(`${baseUrl}/`);
-  if (!html.includes("ClawSweeper Live")) throw new Error("dashboard HTML title missing");
-  if (!html.includes("System Overview")) throw new Error("dashboard system overview missing");
-  if (!html.includes('id="worker-dialog"')) throw new Error("dashboard worker drill-down missing");
-  if (html.includes('href="/bay-demo"')) {
-    throw new Error("experimental Bay route leaked into the overview navigation");
-  }
-
-  const bayResponse = await fetch(`${baseUrl}/bay-demo`);
-  if (!bayResponse.ok) throw new Error(`${baseUrl}/bay-demo returned ${bayResponse.status}`);
-  if (bayResponse.headers.get("cache-control") !== "no-store") {
-    throw new Error("Bay demo HTML is not marked no-store");
-  }
-  if (bayResponse.headers.get("x-robots-tag") !== "noindex, nofollow, noarchive") {
-    throw new Error("Bay demo is missing its noindex response policy");
-  }
-  const bayCsp = bayResponse.headers.get("content-security-policy") || "";
-  if (
-    !bayCsp.includes("connect-src 'self' https://*.openclaw.ai") ||
-    !bayCsp.includes("frame-ancestors 'none'")
-  ) {
-    throw new Error("Bay demo is missing its expected content security policy");
-  }
-  const bayHtml = await bayResponse.text();
-  if (!bayHtml.includes("OpenClaw Bay · ClawSweeper")) {
-    throw new Error("Bay demo HTML title missing");
-  }
-  if (!bayHtml.includes('fetch("/api/status"')) {
-    throw new Error("Bay demo does not use the shared status endpoint");
-  }
-  if (containsDirectGitHubApiUrl(bayHtml)) {
-    throw new Error("Bay demo contains a direct browser-to-GitHub request");
-  }
-
-  const unpublishedBay = await fetch(`${baseUrl}/bay`);
-  if (unpublishedBay.status !== 404) {
-    throw new Error(`${baseUrl}/bay returned ${unpublishedBay.status}, expected 404`);
-  }
-
-  const bayAssets = {};
-  for (const asset of [
-    "bay-background.webp",
-    "bay-background-portrait.webp",
-    "crustaceans-atlas.webp",
-    "master-sweeper.webp",
-  ]) {
-    const response = await fetch(`${baseUrl}/bay-assets/${asset}`);
-    if (!response.ok) throw new Error(`${baseUrl}/bay-assets/${asset} returned ${response.status}`);
-    if (response.headers.get("content-type") !== "image/webp") {
-      throw new Error(`${asset} did not return image/webp`);
-    }
-    const bytes = (await response.arrayBuffer()).byteLength;
-    if (bytes < 1_000) throw new Error(`${asset} is unexpectedly small`);
-    bayAssets[asset] = bytes;
-  }
+  if (!html.includes("<title>Overview · ClawSweeper</title>"))
+    throw new Error("dashboard overview title missing");
+  if (!html.includes('href="/queue/"')) throw new Error("dashboard queue page link missing");
 
   console.log(
     JSON.stringify(
@@ -129,6 +89,7 @@ async function main() {
         ok: true,
         url: baseUrl,
         deployment_sha: health.deployment_sha || null,
+        review_admission: reviewAdmission,
         active_workflow_runs: status.fleet.active_workflow_runs,
         active_codex_jobs: status.fleet.active_codex_jobs,
         worker_details: status.workers.length,
@@ -138,12 +99,6 @@ async function main() {
         cache_state: cacheState,
         status_fetch_ms: statusFetchMs,
         diagnostic_errors: status.diagnostics?.errors || [],
-        bay_demo: {
-          route: "/bay-demo",
-          unlisted: true,
-          direct_github_requests: 0,
-          assets: bayAssets,
-        },
       },
       null,
       2,
@@ -151,10 +106,104 @@ async function main() {
   );
 }
 
+export async function verifyReviewAdmission({
+  secret,
+  baseUrl,
+  expectedSha,
+  timeoutMs = DEFAULT_DEPLOY_READY_TIMEOUT_MS,
+  intervalMs = 5_000,
+  fetchImpl = fetch,
+  sleep = (delayMs) => new Promise((resolve) => setTimeout(resolve, delayMs)),
+  now = Date.now,
+}) {
+  // Verify the producer contract before a Worker-first rollout can enable new producers.
+  // Redirects must never forward the signed request to another endpoint.
+  const body = "{}";
+  const deadline = now() + timeoutMs;
+  const timeoutMessage = `review queue deployment ${expectedSha} was not ready within ${timeoutMs}ms`;
+  while (true) {
+    if (now() >= deadline) throw new Error(timeoutMessage);
+    let response;
+    try {
+      response = await fetchImpl(`${baseUrl}/internal/exact-review/admission-capabilities`, {
+        method: "POST",
+        redirect: "error",
+        signal: AbortSignal.timeout(Math.min(20_000, Math.max(1, deadline - now()))),
+        headers: {
+          "content-type": "application/json",
+          "x-clawsweeper-exact-review-signature": `sha256=${createHmac("sha256", secret).update(body).digest("hex")}`,
+        },
+        body,
+      });
+    } catch (error) {
+      throw new Error(
+        now() >= deadline ? timeoutMessage : "review admission capability request failed",
+        { cause: error },
+      );
+    }
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error(`review admission capabilities returned HTTP ${response.status}`);
+    }
+    const capability = await response.json().catch(() => null);
+    const feed = capability?.scheduled_feed;
+    const manual = capability?.manual_publication;
+    if (
+      !Number.isSafeInteger(feed?.target_rate_per_hour) ||
+      feed.target_rate_per_hour <= 0 ||
+      feed.enqueue_replay !== "scheduled_disposition_v1" ||
+      manual?.policy !== "record_comment_only" ||
+      typeof manual.enabled !== "boolean"
+    ) {
+      throw new Error("review admission capability contract is invalid");
+    }
+    // A healthy outer Worker can still call the previous Durable Object version.
+    // Its own deployment identity must match before new producer contracts go live.
+    if (capability.deployment_sha !== expectedSha) {
+      const remainingMs = deadline - now();
+      if (remainingMs <= 0) {
+        throw new Error(timeoutMessage);
+      }
+      await sleep(Math.min(intervalMs, remainingMs));
+      continue;
+    }
+    return {
+      state: "verified",
+      deployment_sha: capability.deployment_sha,
+      target_rate_per_hour: feed.target_rate_per_hour,
+      manual_publication_enabled: manual.enabled,
+    };
+  }
+}
+
+function validateStatus(status) {
+  if (status.schema_version !== 1) throw new Error("unexpected status schema");
+  if (!status.fleet || typeof status.fleet.active_workflow_runs !== "number") {
+    throw new Error("status response is missing fleet metrics");
+  }
+  if (!Array.isArray(status.workers)) throw new Error("status response is missing worker details");
+  if (!Array.isArray(status.pipeline)) throw new Error("status response is missing pipeline rows");
+}
+
+function statusDiagnostic(status, cacheState, statusFetchMs) {
+  const complete = status?.public_projection_complete;
+  const freshness = status?.freshness?.state;
+  const errorCount = status?.diagnostics?.error_count;
+  return {
+    projection: complete === true ? "complete" : complete === false ? "unavailable" : "invalid",
+    freshness: ["fresh", "stale", "unavailable"].includes(freshness) ? freshness : "invalid",
+    cache_state: ["fresh", "stale", "miss"].includes(cacheState) ? cacheState : "unknown",
+    diagnostic_error_count:
+      Number.isSafeInteger(errorCount) && errorCount >= 0 && errorCount <= 20 ? errorCount : null,
+    status_fetch_ms:
+      Number.isSafeInteger(statusFetchMs) && statusFetchMs >= 0 ? statusFetchMs : null,
+  };
+}
+
 export async function waitForDashboardDeployment({
   baseUrl,
   expectedSha,
-  timeoutMs = 180_000,
+  timeoutMs = DEFAULT_DEPLOY_READY_TIMEOUT_MS,
   intervalMs = 5_000,
   fetchImpl = fetch,
   sleep = (delayMs) => new Promise((resolve) => setTimeout(resolve, delayMs)),
@@ -174,8 +223,17 @@ export async function waitForDashboardDeployment({
         lastObserved = `HTTP ${response.status}`;
       } else {
         const health = await response.json();
-        if (health.ok === true && health.deployment_sha === expectedSha) return health;
-        lastObserved = `deployment ${String(health.deployment_sha || "unknown")}`;
+        if (health.ok === true && health.deployment_sha === expectedSha) {
+          const queueResponse = await fetchImpl(`${baseUrl}/api/exact-review-queue`, {
+            cache: "no-store",
+            signal: AbortSignal.timeout(Math.min(10_000, Math.max(1, deadline - now()))),
+          });
+          await queueResponse.body?.cancel();
+          if (queueResponse.ok) return health;
+          lastObserved = `queue HTTP ${queueResponse.status}`;
+        } else {
+          lastObserved = `deployment ${String(health.deployment_sha || "unknown")}`;
+        }
       }
     } catch (error) {
       lastObserved = error instanceof Error ? error.message : String(error);
@@ -203,16 +261,12 @@ async function fetchText(url) {
   return response.text();
 }
 
-export function containsDirectGitHubApiUrl(html) {
-  return /(?:^|[^a-z0-9.-])api\.github\.com\.?(?=$|[^a-z0-9.-])/iu.test(html);
-}
-
 function positiveInteger(value, fallback) {
   const number = Number(value);
   return Number.isInteger(number) && number > 0 ? number : fallback;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && realpathSync(new URL(import.meta.url)) === realpathSync(process.argv[1])) {
   main().catch((error) => {
     console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;

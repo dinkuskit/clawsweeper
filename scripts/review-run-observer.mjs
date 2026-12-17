@@ -34,27 +34,41 @@ Examples:
 `;
 }
 
+export const REVIEW_RUN_OBSERVER_TITLE_LANES = Object.freeze({
+  "Review scheduled hot item ": "hot_intake",
+  "Review scheduled normal item ": "normal_backfill",
+  "Review event item": "exact_event",
+  "Review manual item": "exact_event",
+  "Review manual batch ": "exact_event",
+  "Review hot ClawSweeper items": "hot_intake",
+  "Review hot target repo ": "hot_intake",
+  "Review manual hot target": "hot_intake",
+  "Review target repo ": "normal_backfill",
+  "Review ClawSweeper items": "normal_backfill",
+  "Review manual target": "normal_backfill",
+});
+
 export function classifyReviewRun(run) {
   const title = String(run.display_title || run.name || "").trim();
   const event = String(run.event || "");
-  if (/^(Apply |Sync |Audit |Fan out )/.test(title)) return null;
-  let triggerLane;
-  if (title.startsWith("Review event item")) triggerLane = "exact_event";
-  else if (/^Review hot (?:ClawSweeper items|target repo)/.test(title)) triggerLane = "hot_intake";
-  else if (title.startsWith("Retry failed Codex reviews")) triggerLane = "recovery";
-  else if (/^Review (?:target repo|ClawSweeper items)/.test(title)) triggerLane = "normal_backfill";
-  else return null;
+  const titleRule = Object.entries(REVIEW_RUN_OBSERVER_TITLE_LANES).find(([prefix]) =>
+    title.startsWith(prefix),
+  );
+  if (!titleRule) return null;
+  const triggerLane = titleRule[1];
 
   const command = /\[(?:router-|command:)/i.test(title);
-  const triggerOrigin = command
-    ? "command"
-    : event === "schedule"
-      ? "schedule"
-      : event === "workflow_dispatch"
-        ? "manual"
-        : event === "repository_dispatch"
-          ? "webhook"
-          : "system";
+  const triggerOrigin = title.startsWith("Review scheduled ")
+    ? "schedule"
+    : command
+      ? "command"
+      : event === "schedule"
+        ? "schedule"
+        : event === "workflow_dispatch"
+          ? "manual"
+          : event === "repository_dispatch"
+            ? "webhook"
+            : "system";
   const targetMatch = title.match(
     /\b(?:repo |item |items |for )([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)(?:#|\b)/,
   );
@@ -206,17 +220,83 @@ async function publish(record) {
     throw new Error("CLAWSWEEPER_WEBHOOK_SECRET and QUEUE_URL are required");
   const body = JSON.stringify(record);
   const signature = `sha256=${createHmac("sha256", secret).update(body).digest("hex")}`;
-  const response = await fetch(`${queueUrl}/internal/exact-review/review-run-telemetry`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "x-clawsweeper-exact-review-signature": signature,
-    },
-    body,
-    signal: AbortSignal.timeout(20_000),
-  });
-  if (!response.ok)
-    throw new Error(`review telemetry write returned ${response.status}: ${await response.text()}`);
+  // The durable owner ignores duplicate run/attempt tuples, including a lost commit response.
+  // Keep the exact bytes and signature across attempts; never rebuild the observed event.
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(
+      () => controller.abort(new DOMException("Review telemetry request timeout", "TimeoutError")),
+      20_000,
+    );
+    let response;
+    let failure;
+    let retryable;
+    try {
+      response = await fetch(`${queueUrl}/internal/exact-review/review-run-telemetry`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-clawsweeper-exact-review-signature": signature,
+        },
+        body,
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        failure = new Error(`review telemetry write returned ${response.status}`);
+        retryable =
+          [408, 429].includes(response.status) ||
+          (response.status >= 500 && response.status <= 599);
+      }
+      await response.body?.cancel();
+      if (!failure) return;
+    } catch (error) {
+      if (response?.ok) {
+        controller.abort(error);
+        throw new Error("review telemetry was acknowledged but response cleanup failed", {
+          cause: error,
+        });
+      }
+      failure ??= error;
+      retryable ??= controller.signal.aborted || transientTelemetryTransport(error);
+    } finally {
+      clearTimeout(timer);
+    }
+    if (!retryable || attempt === 3) throw failure;
+    const delay = telemetryRetryDelay(response?.headers.get("retry-after"), attempt);
+    process.stderr.write(
+      `review telemetry retry attempt=${attempt + 1}/3 reason=${response ? `HTTP_${response.status}` : "transport"} delay_ms=${delay}\n`,
+    );
+    await new Promise((resolve) => setTimeout(resolve, delay));
+  }
+}
+
+function transientTelemetryTransport(error) {
+  const code = error?.code ?? error?.cause?.code;
+  return [
+    "ECONNRESET",
+    "ECONNREFUSED",
+    "EPIPE",
+    "ETIMEDOUT",
+    "EAI_AGAIN",
+    "ENETUNREACH",
+    "EHOSTUNREACH",
+    "UND_ERR_CONNECT_TIMEOUT",
+    "UND_ERR_HEADERS_TIMEOUT",
+    "UND_ERR_BODY_TIMEOUT",
+    "UND_ERR_SOCKET",
+  ].includes(code);
+}
+
+function telemetryRetryDelay(value, attempt) {
+  const seconds =
+    value && /^\d+$/.test(value.trim())
+      ? Number(value.trim())
+      : value
+        ? Math.ceil((Date.parse(value) - Date.now()) / 1_000)
+        : NaN;
+  return Number.isFinite(seconds)
+    ? Math.min(10_000, Math.max(0, seconds * 1_000))
+    : 1_000 * 2 ** (attempt - 1);
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] || "").href) {

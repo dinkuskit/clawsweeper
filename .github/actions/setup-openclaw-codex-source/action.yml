@@ -1,0 +1,77 @@
+name: Setup OpenClaw Codex source
+description: Materialize the OpenClaw-pinned Codex source beside review checkouts.
+inputs:
+  target-repo:
+    description: Repository being reviewed.
+    required: true
+  target-dir:
+    description: Target repository checkout path.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Normalize target repository
+      id: target
+      shell: bash
+      env:
+        TARGET_REPOSITORY: ${{ inputs.target-repo }}
+      run: |
+        if [[ ! "$TARGET_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+          echo "::error::Invalid target repository: expected owner/repository." >&2
+          exit 1
+        fi
+        echo "repository=$(printf '%s' "$TARGET_REPOSITORY" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+    # One cache entry per pinned Codex version. Without a valid base pin there is
+    # no key; install.sh still owns that decision.
+    - name: Resolve Codex source cache key
+      id: cache-key
+      if: ${{ steps.target.outputs.repository == 'openclaw/openclaw' && env.CLAWSWEEPER_RUNNER != 'openclaw' }}
+      shell: bash
+      env:
+        PIN_FILE: ${{ inputs.target-dir }}/extensions/codex/package.json
+      run: |
+        if [[ -f "$PIN_FILE" && ! -L "$PIN_FILE" ]] &&
+          version="$(node "$GITHUB_ACTION_PATH/validate-pin.mjs" "$PIN_FILE" 2>/dev/null)"; then
+          echo "key=${RUNNER_OS}-openclaw-codex-source-v2-${version}" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Restore Codex source object cache
+      id: cache
+      if: ${{ steps.target.outputs.repository == 'openclaw/openclaw' && env.CLAWSWEEPER_RUNNER != 'openclaw' && steps.cache-key.outputs.key != '' }}
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ inputs.target-dir }}-codex-cache.git
+        key: ${{ steps.cache-key.outputs.key }}
+
+    - name: Materialize pinned Codex source
+      id: materialize
+      if: ${{ steps.target.outputs.repository == 'openclaw/openclaw' && env.CLAWSWEEPER_RUNNER != 'openclaw' }}
+      shell: bash
+      run: |
+        set +e
+        "$GITHUB_ACTION_PATH/install.sh" \
+          "${STEPS_TARGET_OUTPUTS_REPOSITORY}" \
+          "${INPUTS_TARGET_DIR}" \
+          "${INPUTS_TARGET_DIR}-codex-cache.git"
+        setup_status=$?
+        set -e
+        if [ "$setup_status" -eq 80 ]; then
+          echo "::notice::The base checkout has no eligible Codex pin; deferring the decision to the materialized review tree."
+          exit 0
+        fi
+        if [ "$setup_status" -eq 0 ]; then
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+        fi
+        exit "$setup_status"
+      env:
+        STEPS_TARGET_OUTPUTS_REPOSITORY: ${{ steps.target.outputs.repository }}
+        INPUTS_TARGET_DIR: ${{ inputs.target-dir }}
+
+    - name: Save Codex source object cache
+      if: ${{ steps.cache-key.outputs.key != '' && steps.cache.outputs.cache-hit != 'true' && steps.materialize.outputs.ready == 'true' }}
+      continue-on-error: true
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ inputs.target-dir }}-codex-cache.git
+        key: ${{ steps.cache-key.outputs.key }}

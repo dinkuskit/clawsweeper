@@ -8,10 +8,14 @@ on:
         required: true
         type: boolean
         default: false
-
-concurrency:
-  group: exact-review-batch-publisher
-  cancel-in-progress: false
+      dispatch_id:
+        description: "Durable dispatcher reservation identifier"
+        required: false
+        type: string
+      dispatched_at:
+        description: "UTC timestamp for the dispatcher reservation"
+        required: false
+        type: string
 
 permissions:
   actions: write
@@ -27,15 +31,30 @@ jobs:
     timeout-minutes: 60
     env:
       EXACT_REVIEW_QUEUE_URL: ${{ vars.CLAWSWEEPER_EXACT_REVIEW_QUEUE_URL || 'https://clawsweeper.openclaw.ai' }}
+      CLAWSWEEPER_AUTO_CLOSE_REASONS: ${{ vars.CLAWSWEEPER_AUTO_CLOSE_REASONS || 'all' }}
+      CLAWSWEEPER_UNCONFIRMED_PRODUCT_DIRECTION_CLOSE_ENABLED: ${{ vars.CLAWSWEEPER_UNCONFIRMED_PRODUCT_DIRECTION_CLOSE_ENABLED || 'false' }}
+      CLAWSWEEPER_UNSPONSORED_FEATURE_CLOSE_ENABLED: ${{ vars.CLAWSWEEPER_UNSPONSORED_FEATURE_CLOSE_ENABLED || 'false' }}
+      CLAWSWEEPER_STALE_VERSION_BUG_CLOSE_ENABLED: ${{ vars.CLAWSWEEPER_STALE_VERSION_BUG_CLOSE_ENABLED || 'false' }}
+      CLAWSWEEPER_OBSOLETE_FIX_PR_CLOSE_ENABLED: ${{ vars.CLAWSWEEPER_OBSOLETE_FIX_PR_CLOSE_ENABLED || 'false' }}
+      CLAWSWEEPER_AUTHOR_PR_BUDGET: ${{ vars.CLAWSWEEPER_AUTHOR_PR_BUDGET || '15' }}
+      CLAWSWEEPER_AUTHOR_PR_BUDGET_MAX_CLOSES_PER_RUN: ${{ vars.CLAWSWEEPER_AUTHOR_PR_BUDGET_MAX_CLOSES_PER_RUN || '5' }}
+      CLAWSWEEPER_IDEA_REVIVAL_REACTIONS: ${{ vars.CLAWSWEEPER_IDEA_REVIVAL_REACTIONS || '5' }}
       EXACT_REVIEW_BATCH_ID: exact-review-batch:${{ github.run_id }}
       EXACT_REVIEW_BATCH_LEASE_OWNER: github:${{ github.run_id }}
+      EXACT_REVIEW_BATCH_DISPATCH_ID: ${{ inputs.dispatch_id }}
+      EXACT_REVIEW_BATCH_DISPATCHED_AT: ${{ inputs.dispatched_at }}
       EXACT_REVIEW_BATCH_MANIFEST: .artifacts/exact-review-batch/manifest.json
+      CLAWSWEEPER_GITHUB_RATE_LIMIT_OBSERVATION_PATH: .artifacts/exact-review-batch/github-rate-limits.jsonl
+      CLAWSWEEPER_GITHUB_REQUEST_METRICS_PATH: .artifacts/exact-review-batch/github-request-metrics.jsonl
       # Scan the full queue window so owner filtering can still fill the 32-item lease cap.
       EXACT_REVIEW_BATCH_MAX_ITEMS: "50"
-      EXACT_REVIEW_BATCH_PREPARE_CONCURRENCY: "4"
+      EXACT_REVIEW_BATCH_PREPARE_CONCURRENCY: "2"
       CLAWSWEEPER_APP_CLIENT_ID: Iv23liOECG0slfuhz093
       CLAWSWEEPER_APP_PRIVATE_KEY: ${{ secrets.CLAWSWEEPER_APP_PRIVATE_KEY }}
     steps:
+      - name: Capture runner start timestamp
+        run: echo "EXACT_REVIEW_BATCH_RUNNER_STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v7
         with:
           ref: main
@@ -45,7 +64,17 @@ jobs:
 
       - uses: ./.github/actions/setup-pnpm
         with:
-          build-script: build:all
+          build-script: build:node
+
+      - uses: ./.github/actions/setup-github-egress-observer
+        id: github-egress-observer
+        continue-on-error: true
+        with:
+          metrics-path: .artifacts/exact-review-batch/github-egress-v2.jsonl
+          rate-limit-path: .artifacts/exact-review-batch/github-rate-limit-details-v2.jsonl
+          pool-class: repository_actions
+          stage: publication_prepare
+          source-action: exact_review_artifact_publish
 
       - name: Claim one durable publication batch
         id: batch
@@ -63,27 +92,26 @@ jobs:
           owner: ${{ steps.batch.outputs.target_owner }}
           repositories: ${{ steps.batch.outputs.target_repositories }}
           permission-checks: read
-          permission-contents: write
+          permission-contents: read
           permission-issues: write
           permission-pull-requests: write
           permission-statuses: read
 
-      - name: Create state token
+      - name: Record batch preparation start
         if: ${{ steps.batch.outputs.claimed == 'true' && steps.batch.outputs.item_count != '0' }}
-        id: state-token
-        uses: ./.github/actions/create-state-token
-        with:
-          client-id: ${{ env.CLAWSWEEPER_APP_CLIENT_ID }}
-          private-key: ${{ env.CLAWSWEEPER_APP_PRIVATE_KEY }}
+        continue-on-error: true
+        env:
+          CLAWSWEEPER_WEBHOOK_SECRET: ${{ secrets.CLAWSWEEPER_WEBHOOK_SECRET }}
+          EXACT_REVIEW_BATCH_OBSERVATION: preparation_started
+        run: pnpm run --silent repair:exact-review-batch observe
 
       - uses: ./.github/actions/setup-state
         if: ${{ steps.batch.outputs.claimed == 'true' && steps.batch.outputs.item_count != '0' }}
         with:
-          coordinator-class: publication_batch
-          coordinator-enabled: ${{ vars.CLAWSWEEPER_STATE_COORDINATOR_ENABLED || 'false' }}
           coordinator-url: ${{ vars.CLAWSWEEPER_EXACT_REVIEW_QUEUE_URL || 'https://clawsweeper.openclaw.ai' }}
-          token: ${{ steps.state-token.outputs.token }}
-          fetch-depth: 1
+          hydrate-records: "false"
+          hydrate-git-state: "false"
+          hydrate-state-blobs: "false"
 
       - name: Prepare each item independently
         if: ${{ steps.batch.outputs.claimed == 'true' && steps.batch.outputs.item_count != '0' }}
@@ -98,7 +126,7 @@ jobs:
           pnpm run --silent repair:exact-review-batch heartbeat
           (
             while sleep 60; do
-              if ! pnpm run --silent repair:exact-review-batch heartbeat; then
+              if ! pnpm run --silent repair:exact-review-batch heartbeat --tolerate-until-lease; then
                 touch "$heartbeat_failed"
                 exit 1
               fi
@@ -114,11 +142,20 @@ jobs:
             node scripts/prepare-exact-review-batch.mjs
           test ! -f "$heartbeat_failed"
 
+      - name: Record batch preparation finish
+        if: ${{ always() && steps.batch.outputs.claimed == 'true' && steps.batch.outputs.item_count != '0' }}
+        continue-on-error: true
+        env:
+          CLAWSWEEPER_WEBHOOK_SECRET: ${{ secrets.CLAWSWEEPER_WEBHOOK_SECRET }}
+          EXACT_REVIEW_BATCH_OBSERVATION: preparation_finished
+        run: pnpm run --silent repair:exact-review-batch observe
+
       - name: Finalize healthy members under a fenced heartbeat
         if: ${{ steps.batch.outputs.claimed == 'true' && steps.batch.outputs.item_count != '0' }}
         env:
           CLAWSWEEPER_WEBHOOK_SECRET: ${{ secrets.CLAWSWEEPER_WEBHOOK_SECRET }}
           GH_TOKEN: ${{ github.token }}
+          TARGET_GH_TOKEN: ${{ steps.target-token.outputs.token }}
           CLAWSWEEPER_COMMENT_LOOKBACK_MINUTES: ${{ vars.CLAWSWEEPER_COMMENT_LOOKBACK_MINUTES || '180' }}
           CLAWSWEEPER_COMMENT_MAX_COMMENTS: ${{ vars.CLAWSWEEPER_COMMENT_MAX_COMMENTS || '1000' }}
         run: |
@@ -128,7 +165,7 @@ jobs:
           pnpm run --silent repair:exact-review-batch heartbeat
           (
             while sleep 60; do
-              if ! pnpm run --silent repair:exact-review-batch heartbeat; then
+              if ! pnpm run --silent repair:exact-review-batch heartbeat --tolerate-until-lease; then
                 touch "$heartbeat_failed"
                 exit 1
               fi
@@ -143,45 +180,78 @@ jobs:
 
           pnpm run --silent repair:exact-review-batch commit
           test ! -f "$heartbeat_failed"
+          receipt_path="$(dirname "$EXACT_REVIEW_BATCH_MANIFEST")/state-receipt.json"
           jq -c '.items[]' "$EXACT_REVIEW_BATCH_MANIFEST" | while IFS= read -r item; do
             test ! -f "$heartbeat_failed"
             outcome_path="$(jq -r '.outcomePath' <<<"$item")"
             [ -f "$outcome_path" ] || continue
-            if ! jq -e '.kind == "eligible" or (.kind == "superseded" and .disposition.requeueLatestExpected == true)' "$outcome_path" >/dev/null; then
+            outcome_kind="$(jq -r '.kind // empty' "$outcome_path")"
+            fence_key="$(jq -r '.itemKey' <<<"$item")"
+            receipt_outcome="$(jq -r --arg fence_key "$fence_key" \
+              '[.outcomes[]? | select(.fenceKey == $fence_key) | .outcome] | last // empty' \
+              "$receipt_path")"
+            if [ "$outcome_kind" = "eligible" ]; then
+              if [ "$receipt_outcome" != "accepted" ] && [ "$receipt_outcome" != "deduped" ] && \
+                [ "$receipt_outcome" != "superseded" ] && [ "$receipt_outcome" != "permanent" ]; then
+                continue
+              fi
+            elif [ "$outcome_kind" != "superseded" ] && [ "$outcome_kind" != "permanent_failure" ]; then
               continue
             fi
             target_repo="$(jq -r '.decision.targetRepo' <<<"$item")"
             target_branch="$(jq -r '.decision.targetBranch' <<<"$item")"
             item_number="$(jq -r '.decision.itemNumber' <<<"$item")"
             source_action="$(jq -r '.decision.publication.producerDecision.sourceAction' <<<"$item")"
-            if jq -e '.disposition.requeueLatestExpected == true' "$outcome_path" >/dev/null; then
-              delivery_id="publisher-source-drift:$(jq -r '.itemKey' <<<"$item"):$(jq -r '.revision' <<<"$item")"
-              producer_decision="$(jq -c '.decision.publication.producerDecision' <<<"$item")"
-              payload="$(jq -cn \
-                --arg delivery_id "$delivery_id" \
-                --arg source_action "$source_action" \
-                --argjson decision "$producer_decision" \
-                '{
-                  delivery_id: $delivery_id,
-                  decision: ($decision + {
-                    sourceAction: (if $source_action == "failed_review_shard_recovery" then $source_action else "source_drift_requeue" end),
-                    supersedesInProgress: true
-                  })
-                }')"
-              signature="$(PAYLOAD="$payload" node -e 'const crypto=require("node:crypto"); process.stdout.write(`sha256=${crypto.createHmac("sha256", process.env.CLAWSWEEPER_WEBHOOK_SECRET).update(process.env.PAYLOAD).digest("hex")}`)')"
-              response="$(curl --fail --silent --show-error --connect-timeout 5 --max-time 20 \
-                --request POST \
-                --header "content-type: application/json" \
-                --header "x-clawsweeper-exact-review-signature: $signature" \
-                --data "$payload" \
-                "${EXACT_REVIEW_QUEUE_URL%/}/internal/exact-review/enqueue")"
+            publication_policy="$(jq -r '.decision.publication.producerDecision.publicationPolicy // ""' <<<"$item")"
+            repeat_revision="$(jq -r '.repeatRevision == true' <<<"$item")"
+            claim_generation="$(jq -r '.claimGeneration' <<<"$item")"
+            fence_key="$(jq -r '.itemKey' <<<"$item")"
+            revision="$(jq -r '.revision' <<<"$item")"
+            export TARGET_REPO="$target_repo" ITEM_NUMBER="$item_number" FENCE_KEY="$fence_key" REVISION="$revision"
+            export EXACT_REVIEW_GITHUB_REQUEST_REPEAT="$repeat_revision"
+            export CLAWSWEEPER_GITHUB_POOL_CLASS=repository_actions
+            export CLAWSWEEPER_GITHUB_STAGE=publication_router
+            export CLAWSWEEPER_GITHUB_SOURCE_ACTION="$source_action"
+            export CLAWSWEEPER_GITHUB_CLAIM_GENERATION="$claim_generation"
+            export CLAWSWEEPER_GITHUB_REQUEST_REPEAT="$repeat_revision"
+            lifecycle_terminal=""
+            lifecycle_router_outcome=""
+            lifecycle_deferred_coverage="false"
+            if [ "$receipt_outcome" = "superseded" ]; then
+              lifecycle_terminal="superseded"
+            elif jq -e '.disposition.requeueLatestExpected == true' "$outcome_path" >/dev/null; then
+              # The direct publisher builds the same body, so both paths requeue
+              # one producer generation under one delivery id.
+              payload="$(CLAIM_DECISION="$(jq -c '.decision.publication.producerDecision' <<<"$item")" \
+                PRODUCER_RUN_ID="$(jq -r '.decision.publication.producerRunId' <<<"$item")" \
+                PRODUCER_RUN_ATTEMPT="$(jq -r '.decision.publication.producerRunAttempt' <<<"$item")" \
+                node src/repair/exact-review-queue-request.ts enqueue source-drift)"
+              post_effect_payload="${outcome_path}.post-effect.json"
+              printf '%s' "$payload" > "$post_effect_payload"
+              response="$(pnpm run --silent repair:exact-review-batch post-effect --route enqueue --payload "$post_effect_payload")"
               jq -e '.ok == true and (.queued == true or .deduped == true or .shed == true)' <<<"$response" >/dev/null
-            elif jq -e '.disposition.deferredCloseCoverageExpected == true' "$outcome_path" >/dev/null; then
-              # The committed tuple is the durable input consumed by the bounded
-              # scheduled proof lane; no immediate mutation workflow is dispatched.
-              :
-            elif jq -e '.disposition.routableSyncExpected == true' "$outcome_path" >/dev/null && [ "$source_action" != "failed_review_shard_recovery" ]; then
-              gh workflow run repair-comment-router.yml \
+              lifecycle_terminal="requeue"
+            elif jq -e '.disposition.terminalMissingExpected == true' "$outcome_path" >/dev/null; then
+              lifecycle_terminal="target_missing"
+            elif { [ "$receipt_outcome" = "accepted" ] || [ "$receipt_outcome" = "deduped" ]; } && \
+              jq -e '.disposition.terminalClosedExpected == true' "$outcome_path" >/dev/null; then
+              lifecycle_terminal="target_closed"
+            elif jq -e '.disposition.guardedOpenAction != null and .disposition.guardedOpenAction != ""' "$outcome_path" >/dev/null; then
+              lifecycle_terminal="guarded_open"
+            elif [ "$outcome_kind" = "permanent_failure" ] || [ "$receipt_outcome" = "permanent" ]; then
+              # A permanent publisher result remains retryable until the durable
+              # queue decides whether it requeues or reaches dead-letter. The
+              # later guarded acknowledgement reads that terminal projection.
+              continue
+            elif [ "$outcome_kind" = "superseded" ]; then
+              lifecycle_terminal="superseded"
+            elif jq -e '.disposition.policyNoopExpected == true' "$outcome_path" >/dev/null; then
+              lifecycle_terminal="policy_noop"
+            elif [ -n "$publication_policy" ] || [ "$source_action" = "failed_review_shard_recovery" ]; then
+              lifecycle_router_outcome="not_required"
+            elif jq -e '.disposition.routableSyncExpected == true' "$outcome_path" >/dev/null; then
+              github_apply_error="$(mktemp)"
+              if gh workflow run repair-comment-router.yml \
                 --repo "$GITHUB_REPOSITORY" \
                 --ref main \
                 -f execute=true \
@@ -189,17 +259,87 @@ jobs:
                 -f target_branch="$target_branch" \
                 -f item_numbers="$item_number" \
                 -f lookback_minutes="$CLAWSWEEPER_COMMENT_LOOKBACK_MINUTES" \
-                -f max_comments="$CLAWSWEEPER_COMMENT_MAX_COMMENTS"
+                -f max_comments="$CLAWSWEEPER_COMMENT_MAX_COMMENTS" \
+                2>"$github_apply_error"; then
+                EXACT_REVIEW_GITHUB_RATE_LIMIT_SCOPE=repository_actions \
+                  EXACT_REVIEW_GITHUB_REQUEST_OUTCOME=success \
+                  pnpm run --silent repair:exact-review-batch request-metric
+                rm -f "$github_apply_error"
+              else
+                github_apply_status=$?
+                if grep -Eqi 'rate limit|abuse detection|was submitted too quickly|HTTP 429' "$github_apply_error"; then
+                  EXACT_REVIEW_GITHUB_RATE_LIMIT_SCOPE=repository_actions \
+                    pnpm run --silent repair:exact-review-batch rate-limit || true
+                  EXACT_REVIEW_BATCH_OBSERVATION=github_throttle \
+                    pnpm run --silent repair:exact-review-batch observe || true
+                else
+                  EXACT_REVIEW_GITHUB_RATE_LIMIT_SCOPE=repository_actions \
+                    EXACT_REVIEW_GITHUB_REQUEST_OUTCOME=error \
+                    pnpm run --silent repair:exact-review-batch request-metric || true
+                fi
+                cat "$github_apply_error" >&2
+                rm -f "$github_apply_error"
+                exit "$github_apply_status"
+              fi
+              lifecycle_router_outcome="durable"
+            elif jq -e '.disposition.deferredCloseCoverageExpected == true' "$outcome_path" >/dev/null; then
+              # Target closure remains a later proof-lane concern, while the
+              # durable handoff completes this review lifecycle.
+              lifecycle_router_outcome="durable"
+              lifecycle_deferred_coverage="true"
+            else
+              lifecycle_terminal="policy_noop"
+            fi
+            if [ -n "$lifecycle_router_outcome" ] || [ -n "$lifecycle_terminal" ]; then
+              temporary="${outcome_path}.tmp"
+              jq '.postEffectsRequired = true' "$outcome_path" > "$temporary"
+              mv "$temporary" "$outcome_path"
+            fi
+            if [ -n "$lifecycle_router_outcome" ]; then
+              export LIFECYCLE_ROUTER_OUTCOME="$lifecycle_router_outcome"
+              export LIFECYCLE_DEFERRED_COVERAGE="$lifecycle_deferred_coverage"
+              lifecycle_payload="$(node src/repair/exact-review-queue-request.ts batch-lifecycle router)"
+              post_effect_payload="${outcome_path}.post-effect.json"
+              printf '%s' "$lifecycle_payload" > "$post_effect_payload"
+              lifecycle_response="$(pnpm run --silent repair:exact-review-batch post-effect --route router-receipt --payload "$post_effect_payload")"
+              jq -e '.ok == true' <<<"$lifecycle_response" >/dev/null
+            elif [ -n "$lifecycle_terminal" ]; then
+              if [ "$lifecycle_terminal" = "target_closed" ]; then
+                if ! (
+                  GH_TOKEN="$TARGET_GH_TOKEN" CLAWSWEEPER_GITHUB_POOL_CLASS=target_app \
+                    node dist/repair/release-terminal-review-leases.js &&
+                  CLAWSWEEPER_PUBLIC_GH_TOKEN="$GH_TOKEN" GH_TOKEN="$TARGET_GH_TOKEN" \
+                    node dist/repair/confirm-terminal-item-closed.js
+                ); then
+                  # Leave this member's post-effects pending so completion retries it.
+                  continue
+                fi
+              fi
+              export LIFECYCLE_TERMINAL="$lifecycle_terminal"
+              lifecycle_payload="$(node src/repair/exact-review-queue-request.ts batch-lifecycle terminal)"
+              post_effect_payload="${outcome_path}.post-effect.json"
+              printf '%s' "$lifecycle_payload" > "$post_effect_payload"
+              lifecycle_response="$(pnpm run --silent repair:exact-review-batch post-effect --route terminal-disposition --payload "$post_effect_payload")"
+              jq -e '.ok == true' <<<"$lifecycle_response" >/dev/null
             fi
             temporary="${outcome_path}.tmp"
             jq '.postEffectsComplete = true' "$outcome_path" > "$temporary"
             mv "$temporary" "$outcome_path"
           done
           test ! -f "$heartbeat_failed"
+          EXACT_REVIEW_BATCH_OBSERVATION=final_github_apply \
+            pnpm run --silent repair:exact-review-batch observe || true
           pnpm run --silent repair:exact-review-batch complete
 
+      - name: Submit batch GitHub egress telemetry
+        if: ${{ always() && steps.github-egress-observer.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          CLAWSWEEPER_WEBHOOK_SECRET: ${{ secrets.CLAWSWEEPER_WEBHOOK_SECRET }}
+        run: pnpm run --silent repair:github-egress-telemetry submit
+
       - name: Release unfinished batch members
-        if: ${{ always() && steps.batch.outputs.claimed == 'true' && steps.batch.outputs.item_count != '0' }}
+        if: ${{ always() && steps.batch.outputs.manifest != '' }}
         continue-on-error: true
         env:
           CLAWSWEEPER_WEBHOOK_SECRET: ${{ secrets.CLAWSWEEPER_WEBHOOK_SECRET }}

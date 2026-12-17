@@ -56,6 +56,16 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   CLAWSWEEPER_APP_CLIENT_ID: Iv23liOECG0slfuhz093
   CLAWSWEEPER_MODEL: internal
+  CLAWSWEEPER_REASONING_EFFORT: ${{ vars.CLAWSWEEPER_REASONING_EFFORT }}
+  CLAWSWEEPER_SERVICE_TIER: ${{ vars.CLAWSWEEPER_SERVICE_TIER }}
+  CLAWSWEEPER_RUNNER: ${{ vars.CLAWSWEEPER_RUNNER || 'codex' }}
+  CLAWSWEEPER_OPENCLAW_MODEL: ${{ secrets.CLAWSWEEPER_OPENCLAW_MODEL }}
+  CLAWSWEEPER_OPENCLAW_PROVIDERS_JSON: ${{ secrets.CLAWSWEEPER_OPENCLAW_PROVIDERS_JSON }}
+  CLAWSWEEPER_OPENCLAW_OPENAI_KEY: ${{ vars.CLAWSWEEPER_RUNNER == 'openclaw' && secrets.OPENAI_API_KEY || '' }}
+  ANTHROPIC_API_KEY: ${{ vars.CLAWSWEEPER_RUNNER == 'openclaw' && secrets.ANTHROPIC_API_KEY || '' }}
+  GEMINI_API_KEY: ${{ vars.CLAWSWEEPER_RUNNER == 'openclaw' && secrets.GEMINI_API_KEY || '' }}
+  KIMI_API_KEY: ${{ vars.CLAWSWEEPER_RUNNER == 'openclaw' && secrets.KIMI_API_KEY || '' }}
+  OPENROUTER_API_KEY: ${{ vars.CLAWSWEEPER_RUNNER == 'openclaw' && secrets.OPENROUTER_API_KEY || '' }}
 
 concurrency:
   group: ${{ format('clawsweeper-assist-{0}-{1}-{2}', github.event.client_payload.target_repo || inputs.target_repo || 'openclaw/openclaw', github.event.client_payload.item_number || inputs.item_number || 'unknown', github.event.client_payload.comment_id || inputs.comment_id || 'manual') }}
@@ -127,19 +137,20 @@ jobs:
       - id: limit
         env:
           GH_TOKEN: ${{ github.token }}
+          WORKFLOW_REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
           cap="$(pnpm run --silent workflow -- worker-limit assist)"
           active_assist_jobs() {
             local runs total id jobs
             total=0
-            runs="$(gh run list --repo "${{ github.repository }}" --status in_progress --limit 100 --json databaseId,workflowName \
+            runs="$(gh run list --repo "${WORKFLOW_REPOSITORY}" --status in_progress --limit 100 --json databaseId,workflowName \
               | jq -r '.[] | select(.workflowName == "ClawSweeper assist") | .databaseId')"
             while IFS= read -r id; do
               if [ -z "$id" ]; then
                 continue
               fi
-              jobs="$(gh run view "$id" --repo "${{ github.repository }}" --json jobs 2>/dev/null \
+              jobs="$(gh run view "$id" --repo "${WORKFLOW_REPOSITORY}" --json jobs 2>/dev/null \
                 | jq '[.jobs[]? | select(.name == "assist") | select(.status == "in_progress" or .status == "pending" or .status == "queued" or .status == "waiting" or .status == "requested")] | length' 2>/dev/null \
                 || printf '0')"
               if [[ "$jobs" =~ ^[0-9]+$ ]]; then
@@ -205,9 +216,15 @@ jobs:
           permission-pull-requests: read
 
       - uses: ./.github/actions/setup-codex
+        if: ${{ env.CLAWSWEEPER_RUNNER != 'openclaw' }}
         env:
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          CLAWSWEEPER_INTERNAL_MODEL: ${{ secrets.CLAWSWEEPER_MODEL }}
+          OPENAI_API_KEY: ${{ vars.CLAWSWEEPER_CODEX_AUTH_MODE != 'clawrouter' && secrets.OPENAI_API_KEY || '' }}
+          CLAWSWEEPER_INTERNAL_MODEL: ${{ vars.CLAWSWEEPER_CODEX_AUTH_MODE != 'clawrouter' && secrets.CLAWSWEEPER_MODEL || '' }}
+          CLAWSWEEPER_CLAWROUTER_CONFIG: ${{ secrets.CLAWSWEEPER_CLAWROUTER_CONFIG }}
+        with:
+          auth-mode: ${{ vars.CLAWSWEEPER_CODEX_AUTH_MODE || 'proxy' }}
+
+      - uses: ./.github/actions/setup-openclaw
 
       - name: Generate bounded assist artifact
         id: generate
@@ -222,7 +239,6 @@ jobs:
           COMMENT_URL: ${{ github.event.client_payload.comment_url || inputs.comment_url || '' }}
           AUTHOR: ${{ github.event.client_payload.author || inputs.author || '' }}
           MODEL: internal
-          REASONING_EFFORT: high
           TIMEOUT_MS: ${{ github.event.client_payload.assist.timeout_ms || github.event.client_payload.timeout_ms || '120000' }}
         run: |
           set -euo pipefail
@@ -237,7 +253,6 @@ jobs:
             --comment-url "$COMMENT_URL" \
             --author "$AUTHOR" \
             --codex-model "$MODEL" \
-            --codex-reasoning-effort "$REASONING_EFFORT" \
             --codex-sandbox read-only \
             --codex-timeout-ms "$TIMEOUT_MS" \
             --run-id "$GITHUB_RUN_ID" \
@@ -303,7 +318,6 @@ jobs:
           COMMENT_ID: ${{ github.event.client_payload.comment_id || inputs.comment_id || '' }}
           COMMENT_URL: ${{ github.event.client_payload.comment_url || inputs.comment_url || '' }}
           AUTHOR: ${{ github.event.client_payload.author || inputs.author || '' }}
-          REASONING_EFFORT: high
           GENERATION_ATTEMPT: ${{ needs.assist.outputs.generation_attempt }}
         run: |
           set -euo pipefail
@@ -317,7 +331,6 @@ jobs:
             --comment-id "$COMMENT_ID" \
             --comment-url "$COMMENT_URL" \
             --author "$AUTHOR" \
-            --codex-reasoning-effort "$REASONING_EFFORT" \
             --run-id "$GITHUB_RUN_ID" \
             --run-attempt "$GENERATION_ATTEMPT"
 
@@ -343,7 +356,6 @@ jobs:
           COMMENT_ID: ${{ github.event.client_payload.comment_id || inputs.comment_id || '' }}
           COMMENT_URL: ${{ github.event.client_payload.comment_url || inputs.comment_url || '' }}
           AUTHOR: ${{ github.event.client_payload.author || inputs.author || '' }}
-          REASONING_EFFORT: high
           GENERATION_ATTEMPT: ${{ needs.assist.outputs.generation_attempt }}
         run: |
           set -euo pipefail
@@ -358,6 +370,5 @@ jobs:
             --comment-id "$COMMENT_ID" \
             --comment-url "$COMMENT_URL" \
             --author "$AUTHOR" \
-            --codex-reasoning-effort "$REASONING_EFFORT" \
             --run-id "$GITHUB_RUN_ID" \
             --run-attempt "$GENERATION_ATTEMPT"

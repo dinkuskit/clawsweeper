@@ -1,9 +1,13 @@
+import { isRecord } from "./value-coerce.js";
 import { readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { QueuePressureLevel } from "./queue-pressure.js";
 
 export type WorkerConfig = {
+  audit: {
+    max_parallel_targets: number;
+  };
   workers: {
     max: number;
     reserve_for_interactive: number;
@@ -13,16 +17,24 @@ export type WorkerConfig = {
   lanes: {
     exact_review: {
       max_concurrent: number;
+      target_max_concurrent: number;
     };
-    repair: {
-      cluster_max_live_runs: number;
+    assist: {
+      max: number;
     };
   };
 };
 
 export type AutomationLimits = {
+  audit: {
+    max_parallel_targets: number;
+  };
   exact_review: {
     concurrent_max: number;
+    target_concurrent_max: number;
+  };
+  assist: {
+    default: number;
   };
   review_shards: {
     normal_default: number;
@@ -31,31 +43,9 @@ export type AutomationLimits = {
     exact_item_default: number;
     hard_cap: number;
   };
-  commit_review: {
-    page_size_default: number;
-    page_size_hard_cap: number;
-  };
-  repair_live_runs: {
-    default: number;
-    hard_cap: number;
-    automerge_default: number;
-    issue_implementation_default: number;
-    cluster_default: number;
-  };
-  issue_implementation: {
-    dispatches_per_sweep_default: number;
-  };
 };
 
-export type WorkerLane =
-  | "normal_review"
-  | "hot_intake"
-  | "commit_review"
-  | "repair"
-  | "automerge_repair"
-  | "issue_implementation"
-  | "cluster_repair"
-  | "exact_item";
+export type WorkerLane = "normal_review" | "hot_intake" | "exact_item" | "assist";
 
 export const WORKER_CONFIG = readWorkerConfig();
 export const AUTOMATION_LIMITS = deriveAutomationLimits(WORKER_CONFIG);
@@ -69,10 +59,18 @@ export function readWorkerConfig(
 
 export function deriveAutomationLimits(config: WorkerConfig): AutomationLimits {
   const max = config.workers.max;
-  const clusterRepairMax = Math.min(config.lanes.repair.cluster_max_live_runs, max);
   return {
+    audit: { max_parallel_targets: config.audit.max_parallel_targets },
     exact_review: {
       concurrent_max: Math.min(config.lanes.exact_review.max_concurrent, max),
+      target_concurrent_max: Math.min(
+        config.lanes.exact_review.target_max_concurrent,
+        config.lanes.exact_review.max_concurrent,
+        max,
+      ),
+    },
+    assist: {
+      default: Math.min(config.lanes.assist.max, max),
     },
     review_shards: {
       normal_default: percent(max, 70),
@@ -80,20 +78,6 @@ export function deriveAutomationLimits(config: WorkerConfig): AutomationLimits {
       hot_intake_default: percent(max, 35),
       exact_item_default: 1,
       hard_cap: max,
-    },
-    commit_review: {
-      page_size_default: percent(max, 5),
-      page_size_hard_cap: max,
-    },
-    repair_live_runs: {
-      default: percent(max, 40),
-      hard_cap: max,
-      automerge_default: percent(max, 40),
-      issue_implementation_default: percent(max, 40),
-      cluster_default: clusterRepairMax,
-    },
-    issue_implementation: {
-      dispatches_per_sweep_default: percent(max, 4),
     },
   };
 }
@@ -115,19 +99,7 @@ export function workerLimit(
   } = {},
 ): number {
   if (lane === "exact_item") return limits.review_shards.exact_item_default;
-  if (lane === "repair") return priorityLimit(limits.repair_live_runs.default, activeCritical);
-  if (lane === "automerge_repair")
-    return priorityLimit(limits.repair_live_runs.automerge_default, activeCritical);
-  if (lane === "issue_implementation")
-    return priorityLimit(limits.repair_live_runs.issue_implementation_default, activeCritical);
-  if (lane === "cluster_repair")
-    return priorityLimit(limits.repair_live_runs.cluster_default, activeCritical);
-  if (lane === "commit_review")
-    return backgroundLimit(
-      limits.commit_review.page_size_default,
-      activeCritical,
-      activeBackground,
-    );
+  if (lane === "assist") return priorityLimit(limits.assist.default, activeCritical);
   if (lane === "hot_intake")
     return backgroundLimit(
       limits.review_shards.hot_intake_default,
@@ -153,7 +125,8 @@ export function workerLimit(
       rawAvailable >= config.workers.minimum_background ? rawAvailable : Math.max(1, rawAvailable);
     const normalBudget = Math.max(1, Math.min(laneMax, withFloor));
     if (pressureLevel === "soft") return Math.ceil(normalBudget * 0.5);
-    if (pressureLevel === "hard") return Math.max(1, Math.floor(normalBudget * 0.1));
+    if (pressureLevel === "hard" || pressureLevel === "unknown")
+      return Math.max(1, Math.floor(normalBudget * 0.1));
     return normalBudget;
   }
 }
@@ -161,6 +134,7 @@ export function workerLimit(
 function validateWorkerConfig(value: unknown): WorkerConfig {
   if (!isRecord(value)) throw new Error("automation limits must be an object");
   return {
+    audit: { max_parallel_targets: positiveInteger(value, "audit.max_parallel_targets") },
     workers: {
       max: positiveInteger(value, "workers.max"),
       reserve_for_interactive: nonNegativeInteger(value, "workers.reserve_for_interactive"),
@@ -170,13 +144,14 @@ function validateWorkerConfig(value: unknown): WorkerConfig {
     lanes: {
       exact_review: {
         max_concurrent: positiveInteger(value, "lanes.exact_review.max_concurrent"),
-      },
-      repair: {
-        cluster_max_live_runs: optionalPositiveInteger(
+        target_max_concurrent: optionalPositiveInteger(
           value,
-          "lanes.repair.cluster_max_live_runs",
-          1,
+          "lanes.exact_review.target_max_concurrent",
+          positiveInteger(value, "lanes.exact_review.max_concurrent"),
         ),
+      },
+      assist: {
+        max: positiveInteger(value, "lanes.assist.max"),
       },
     },
   };
@@ -234,10 +209,6 @@ function getOptionalPath(root: Record<string, unknown>, path: string): unknown {
     cursor = cursor[segment];
   }
   return cursor;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function repoRoot(): string {

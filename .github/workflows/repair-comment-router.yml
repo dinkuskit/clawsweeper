@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       execute:
-        description: "Post replies and dispatch repair workers"
+        description: "Post replies and queue exact reviews"
         required: true
         default: false
         type: boolean
@@ -55,16 +55,6 @@ on:
         required: false
         default: ""
         type: string
-      runner:
-        description: "Runner label for repair planning/review work"
-        required: true
-        default: blacksmith-4vcpu-ubuntu-2404
-        type: string
-      execution_runner:
-        description: "Runner label for fix/apply execution work"
-        required: true
-        default: blacksmith-16vcpu-ubuntu-2404
-        type: string
   schedule:
     - cron: "*/5 * * * *"
 
@@ -87,7 +77,16 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  hosted-target-admission:
+    uses: ./.github/workflows/hosted-target-admission.yml
+    with:
+      target_repo: ${{ github.event_name == 'workflow_dispatch' && inputs.target_repo || github.event_name == 'repository_dispatch' && github.event.client_payload.target_repo || vars.CLAWSWEEPER_TARGET_REPO || 'openclaw/openclaw' }}
+    secrets:
+      CLAWSWEEPER_APP_PRIVATE_KEY: ${{ secrets.CLAWSWEEPER_APP_PRIVATE_KEY }}
+
   route-comments:
+    needs: hosted-target-admission
+    if: ${{ needs.hosted-target-admission.outputs.outcome == 'public' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -98,15 +97,18 @@ jobs:
           sparse-checkout: |
             .github
             config
-            jobs
-            prompts/pr-close-coverage-proof.md
             results
-            schema/clawsweeper-pr-close-coverage-proof.schema.json
             scripts/hydrate-state.ts
+            scripts/comment-router-runner.mjs
+            scripts/operator-skip-reasons.mjs
+            scripts/prepare-worker-record-cache.ts
+            scripts/worker-blobs.ts
+            scripts/worker-records.ts
             src
             package.json
             pnpm-lock.yaml
             pnpm-workspace.yaml
+            tsconfig.json
             tsconfig.repair.json
           sparse-checkout-cone-mode: false
 
@@ -114,17 +116,25 @@ jobs:
         id: target
         env:
           TARGET_REPO: ${{ github.event_name == 'workflow_dispatch' && inputs.target_repo || github.event_name == 'repository_dispatch' && github.event.client_payload.target_repo || vars.CLAWSWEEPER_TARGET_REPO || 'openclaw/openclaw' }}
+          ITEM_NUMBERS: ${{ github.event_name == 'repository_dispatch' && github.event.client_payload.item_number || github.event_name == 'workflow_dispatch' && inputs.item_numbers || '' }}
         run: |
           set -euo pipefail
           target_repo="${TARGET_REPO:-openclaw/openclaw}"
-          if ! printf '%s' "$target_repo" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'; then
-            echo "Invalid target_repo: $target_repo" >&2
+          if [[ ! "$target_repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "::error::Invalid target_repo: expected owner/repository." >&2
             exit 1
           fi
           {
             echo "target_repo=$target_repo"
             echo "target_repo_owner=${target_repo%%/*}"
             echo "target_repo_name=${target_repo#*/}"
+            echo "target_slug=$(printf '%s' "$target_repo" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9_.-]+/-/g')"
+            item_number="${ITEM_NUMBERS:-}"
+            if [[ "$item_number" =~ ^[1-9][0-9]*$ ]] &&
+              (( ${#item_number} < 16 ||
+              ( ${#item_number} == 16 && 10#$item_number < 9007199254740992 ) )); then
+              echo "records_item_number=$item_number"
+            fi
           } >> "$GITHUB_OUTPUT"
 
       - name: Create target GitHub App token
@@ -135,10 +145,11 @@ jobs:
           private-key: ${{ secrets.CLAWSWEEPER_APP_PRIVATE_KEY }}
           owner: ${{ steps.target.outputs.target_repo_owner }}
           repositories: ${{ steps.target.outputs.target_repo_name }}
-          permission-actions: write
-          permission-contents: write
+          permission-checks: read
+          permission-contents: read
           permission-issues: write
           permission-pull-requests: write
+          permission-statuses: read
 
       - name: Create central dispatch token
         id: dispatch-token
@@ -148,8 +159,8 @@ jobs:
           private-key: ${{ secrets.CLAWSWEEPER_APP_PRIVATE_KEY }}
           owner: openclaw
           repositories: clawsweeper
-          permission-actions: write
-          permission-contents: write
+          # The router enqueues through Worker HMAC; this legacy env token is unused.
+          permission-metadata: read
 
       - name: Create state token
         id: state-token
@@ -157,11 +168,16 @@ jobs:
         with:
           client-id: ${{ env.CLAWSWEEPER_APP_CLIENT_ID }}
           private-key: ${{ secrets.CLAWSWEEPER_APP_PRIVATE_KEY }}
+          actions-permission: ""
 
       - uses: ./.github/actions/setup-state
         with:
-          coordinator-enabled: ${{ vars.CLAWSWEEPER_STATE_COORDINATOR_ENABLED || 'false' }}
           coordinator-url: ${{ vars.CLAWSWEEPER_EXACT_REVIEW_QUEUE_URL || 'https://clawsweeper.openclaw.ai' }}
+          records-url: ${{ vars.CLAWSWEEPER_EXACT_REVIEW_QUEUE_URL || 'https://clawsweeper.openclaw.ai' }}
+          records-secret: ${{ secrets.CLAWSWEEPER_WEBHOOK_SECRET }}
+          records-repo-slugs: ${{ steps.target.outputs.target_slug }}
+          records-item-number: ${{ steps.target.outputs.records_item_number || '' }}
+          hydrate-state-blobs: "false"
           token: ${{ steps.state-token.outputs.token }}
           fetch-depth: 1
 
@@ -170,55 +186,101 @@ jobs:
       - uses: ./.github/actions/setup-pnpm
         id: setup-pnpm
         with:
-          build-script: build:repair
+          # This job publishes the action ledger with dist/clawsweeper.js, which
+          # only the main build emits, so build both Node bundles and skip the
+          # dashboard leg the job never runs.
+          build-script: build:node
 
       - name: Route ClawSweeper comments
         id: route-comments
         env:
           GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          CLAWSWEEPER_PUBLIC_GH_TOKEN: ${{ github.token }}
           CLAWSWEEPER_DISPATCH_TOKEN: ${{ steps.dispatch-token.outputs.token }}
           CLAWSWEEPER_MUTATION_TOKEN_SOURCE: clawsweeper-app
-          CLAWSWEEPER_ALLOW_MERGE: ${{ vars.CLAWSWEEPER_ALLOW_MERGE || '0' }}
-          CLAWSWEEPER_STATUS_INGEST_TOKEN: ${{ secrets.CLAWSWEEPER_STATUS_INGEST_TOKEN }}
           CLAWSWEEPER_ACTION_LEDGER_INVOCATION: initial
+          CLAWSWEEPER_WEBHOOK_SECRET: ${{ secrets.CLAWSWEEPER_WEBHOOK_SECRET }}
+          CLAWSWEEPER_TARGET_INSTALLATION_ID: ${{ steps.app_token.outputs.installation-id }}
+          QUEUE_URL: ${{ vars.CLAWSWEEPER_EXACT_REVIEW_QUEUE_URL || 'https://clawsweeper.openclaw.ai' }}
+          INPUT_TARGET_REPO: ${{ github.event_name == 'workflow_dispatch' && inputs.target_repo || vars.CLAWSWEEPER_TARGET_REPO || 'openclaw/openclaw' }}
+          INPUT_TARGET_BRANCH: ${{ github.event_name == 'workflow_dispatch' && inputs.target_branch || '' }}
+          INPUT_LOOKBACK_MINUTES: ${{ github.event_name == 'workflow_dispatch' && inputs.lookback_minutes || vars.CLAWSWEEPER_COMMENT_LOOKBACK_MINUTES || '180' }}
+          INPUT_SINCE: ${{ github.event_name == 'workflow_dispatch' && inputs.since || '' }}
+          INPUT_MAX_COMMENTS: ${{ github.event_name == 'workflow_dispatch' && inputs.max_comments || vars.CLAWSWEEPER_COMMENT_MAX_COMMENTS || '100' }}
+          INPUT_ITEM_NUMBERS: ${{ github.event_name == 'workflow_dispatch' && inputs.item_numbers || '' }}
+          INPUT_COMMENT_IDS: ${{ github.event_name == 'workflow_dispatch' && inputs.comment_ids || '' }}
+          INPUT_FORCE_REPROCESS: ${{ github.event_name == 'workflow_dispatch' && inputs.force_reprocess || 'false' }}
+          INPUT_ATTEMPT_ID: ${{ github.event_name == 'workflow_dispatch' && inputs.attempt_id || '' }}
+          EVENT_NAME: ${{ github.event_name }}
+          DISPATCH_TARGET_REPO: ${{ github.event.client_payload.target_repo || 'openclaw/openclaw' }}
+          DISPATCH_TARGET_BRANCH: ${{ github.event.client_payload.target_branch || '' }}
+          DISPATCH_LOOKBACK_MINUTES: ${{ github.event.client_payload.lookback_minutes || vars.CLAWSWEEPER_COMMENT_LOOKBACK_MINUTES || '180' }}
+          DISPATCH_MAX_COMMENTS: ${{ github.event.client_payload.max_comments || '1' }}
+          DISPATCH_ITEM_NUMBER: ${{ github.event.client_payload.item_number || '' }}
+          DISPATCH_COMMENT_ID: ${{ github.event.client_payload.comment_id || '' }}
+          DISPATCH_STATUS_COMMENT_ID: ${{ github.event.client_payload.status_comment_id || '' }}
+          DISPATCH_SOURCE_DELIVERY_ID: ${{ github.event.client_payload.source_delivery_id || '' }}
+          DISPATCH_SOURCE_EVENT: ${{ github.event.client_payload.source_event || 'issue_comment' }}
+          DISPATCH_SOURCE_ACTION: ${{ github.event.client_payload.source_action || '' }}
+          DISPATCH_COMMENT_EVENT_AUTH: ${{ github.event.client_payload.comment_event_auth || '' }}
+          DISPATCH_COMMENT_UPDATED_AT: ${{ github.event.client_payload.comment_updated_at || '' }}
+          DISPATCH_COMMENT_BODY_SHA256: ${{ github.event.client_payload.comment_body_sha256 || '' }}
+          DISPATCH_FORCE_REPROCESS: ${{ github.event.client_payload.force_reprocess || 'false' }}
+          DISPATCH_ATTEMPT_ID: ${{ github.event.client_payload.attempt_id || '' }}
+          INPUTS_EXECUTE: ${{ inputs.execute }}
+          VARS_CLAWSWEEPER_COMMENT_ROUTER_EXECUTE: ${{ vars.CLAWSWEEPER_COMMENT_ROUTER_EXECUTE || '0' }}
         run: |
           set -euo pipefail
-          target_repo="${{ github.event_name == 'workflow_dispatch' && inputs.target_repo || vars.CLAWSWEEPER_TARGET_REPO || 'openclaw/openclaw' }}"
-          target_branch="${{ github.event_name == 'workflow_dispatch' && inputs.target_branch || '' }}"
-          lookback_minutes="${{ github.event_name == 'workflow_dispatch' && inputs.lookback_minutes || vars.CLAWSWEEPER_COMMENT_LOOKBACK_MINUTES || '180' }}"
-          since="${{ github.event_name == 'workflow_dispatch' && inputs.since || '' }}"
-          max_comments="${{ github.event_name == 'workflow_dispatch' && inputs.max_comments || vars.CLAWSWEEPER_COMMENT_MAX_COMMENTS || '100' }}"
-          item_numbers="${{ github.event_name == 'workflow_dispatch' && inputs.item_numbers || '' }}"
-          comment_ids="${{ github.event_name == 'workflow_dispatch' && inputs.comment_ids || '' }}"
-          runner="${{ github.event_name == 'workflow_dispatch' && inputs.runner || vars.CLAWSWEEPER_WORKER_RUNNER || 'blacksmith-4vcpu-ubuntu-2404' }}"
-          execution_runner="${{ github.event_name == 'workflow_dispatch' && inputs.execution_runner || vars.CLAWSWEEPER_EXECUTION_RUNNER || 'blacksmith-16vcpu-ubuntu-2404' }}"
-          force_reprocess="${{ github.event_name == 'workflow_dispatch' && inputs.force_reprocess || 'false' }}"
-          attempt_id="${{ github.event_name == 'workflow_dispatch' && inputs.attempt_id || '' }}"
-          if [ "${{ github.event_name }}" = "repository_dispatch" ]; then
-            target_repo="${{ github.event.client_payload.target_repo || 'openclaw/openclaw' }}"
-            target_branch="${{ github.event.client_payload.target_branch || '' }}"
-            lookback_minutes="${{ github.event.client_payload.lookback_minutes || vars.CLAWSWEEPER_COMMENT_LOOKBACK_MINUTES || '180' }}"
+          target_repo="${INPUT_TARGET_REPO}"
+          target_branch="${INPUT_TARGET_BRANCH}"
+          lookback_minutes="${INPUT_LOOKBACK_MINUTES}"
+          since="${INPUT_SINCE}"
+          max_comments="${INPUT_MAX_COMMENTS}"
+          item_numbers="${INPUT_ITEM_NUMBERS}"
+          comment_ids="${INPUT_COMMENT_IDS}"
+          force_reprocess="${INPUT_FORCE_REPROCESS}"
+          attempt_id="${INPUT_ATTEMPT_ID}"
+          if [ "${EVENT_NAME}" = "repository_dispatch" ]; then
+            for numeric_field in DISPATCH_ITEM_NUMBER DISPATCH_COMMENT_ID DISPATCH_STATUS_COMMENT_ID; do
+              if [ -n "${!numeric_field}" ] && [[ ! "${!numeric_field}" =~ ^[0-9]+$ ]]; then
+                echo "::error::Invalid ${numeric_field#DISPATCH_}: expected digits only."
+                exit 1
+              fi
+            done
+            target_repo="${DISPATCH_TARGET_REPO}"
+            target_branch="${DISPATCH_TARGET_BRANCH}"
+            lookback_minutes="${DISPATCH_LOOKBACK_MINUTES}"
             since=""
-            max_comments="${{ github.event.client_payload.max_comments || '1' }}"
-            item_numbers="${{ github.event.client_payload.item_number || '' }}"
-            comment_ids="${{ github.event.client_payload.comment_id || '' }}"
-            status_comment_id="${{ github.event.client_payload.status_comment_id || '' }}"
-            source_event="${{ github.event.client_payload.source_event || '' }}"
-            source_action="${{ github.event.client_payload.source_action || '' }}"
-            dispatch_actor="${{ github.actor }}"
-            comment_event_auth="${{ github.event.client_payload.comment_event_auth || '' }}"
-            comment_updated_at="${{ github.event.client_payload.comment_updated_at || '' }}"
-            comment_body_sha256="${{ github.event.client_payload.comment_body_sha256 || '' }}"
-            force_reprocess="${{ github.event.client_payload.force_reprocess || 'false' }}"
-            attempt_id="${{ github.event.client_payload.attempt_id || '' }}"
+            max_comments="${DISPATCH_MAX_COMMENTS}"
+            item_numbers="${DISPATCH_ITEM_NUMBER}"
+            comment_ids="${DISPATCH_COMMENT_ID}"
+            status_comment_id="${DISPATCH_STATUS_COMMENT_ID}"
+            source_delivery_id="${DISPATCH_SOURCE_DELIVERY_ID}"
+            source_event="${DISPATCH_SOURCE_EVENT}"
+            source_action="${DISPATCH_SOURCE_ACTION}"
+            dispatch_actor="${GITHUB_ACTOR}"
+            comment_event_auth="${DISPATCH_COMMENT_EVENT_AUTH}"
+            comment_updated_at="${DISPATCH_COMMENT_UPDATED_AT}"
+            comment_body_sha256="${DISPATCH_COMMENT_BODY_SHA256}"
+            force_reprocess="${DISPATCH_FORCE_REPROCESS}"
+            attempt_id="${DISPATCH_ATTEMPT_ID}"
           else
             status_comment_id=""
+            source_delivery_id=""
             source_event=""
             source_action=""
             dispatch_actor=""
             comment_event_auth=""
             comment_updated_at=""
             comment_body_sha256=""
+          fi
+          if [[ ! "$target_repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "::error::Invalid target_repo: expected owner/repository."
+            exit 1
+          fi
+          if [ -n "$target_branch" ] && [[ ! "$target_branch" =~ ^[A-Za-z0-9_./-]+$ ]]; then
+            echo "::error::Invalid target_branch: expected letters, digits, underscore, dot, slash, or hyphen."
+            exit 1
           fi
           if [ "$force_reprocess" = "true" ] && [ -z "$attempt_id" ]; then
             attempt_id="forced-replay-${GITHUB_RUN_ID}"
@@ -233,9 +295,6 @@ jobs:
             --repo "$target_repo"
             --lookback-minutes "$lookback_minutes"
             --max-comments "$max_comments"
-            --runner "$runner"
-            --execution-runner "$execution_runner"
-            --wait-for-capacity
           )
           if [ -n "$target_branch" ]; then
             args+=(--target-branch "$target_branch")
@@ -251,6 +310,9 @@ jobs:
           fi
           if [ -n "$status_comment_id" ]; then
             args+=(--status-comment-id "$status_comment_id")
+          fi
+          if [ -n "$source_delivery_id" ]; then
+            args+=(--source-delivery-id "$source_delivery_id")
           fi
           if [ -n "$source_event" ]; then
             args+=(--source-event "$source_event")
@@ -274,9 +336,9 @@ jobs:
             args+=(--force-reprocess)
             args+=(--attempt-id "$attempt_id")
           fi
-          if { [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.execute }}" = "true" ]; } ||
-             { [ "${{ github.event_name }}" = "repository_dispatch" ]; } ||
-             { [ "${{ github.event_name }}" = "schedule" ] && [ "${{ vars.CLAWSWEEPER_COMMENT_ROUTER_EXECUTE || '0' }}" = "1" ]; }; then
+          if { [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${INPUTS_EXECUTE}" = "true" ]; } ||
+             { [ "${EVENT_NAME}" = "repository_dispatch" ]; } ||
+             { [ "${EVENT_NAME}" = "schedule" ] && [ "${VARS_CLAWSWEEPER_COMMENT_ROUTER_EXECUTE}" = "1" ]; }; then
             args+=(--execute)
           fi
           pnpm run repair:comment-router -- "${args[@]}"
@@ -284,163 +346,42 @@ jobs:
       - name: Commit comment router ledger
         if: always()
         env:
-          CLAWSWEEPER_STATE_APPEND_ENABLED: "1"
           CLAWSWEEPER_WEBHOOK_SECRET: ${{ secrets.CLAWSWEEPER_WEBHOOK_SECRET }}
           QUEUE_URL: ${{ vars.CLAWSWEEPER_EXACT_REVIEW_QUEUE_URL || 'https://clawsweeper.openclaw.ai' }}
+          STEPS_TARGET_OUTPUTS_TARGET_SLUG: ${{ steps.target.outputs.target_slug }}
         run: |
           if jq -e '.short_circuited == true' results/comment-router-latest.json >/dev/null 2>&1; then
             echo "Exact terminal comment version already recorded; skipping state publication."
             exit 0
           fi
-          pnpm run repair:publish-main -- \
+          cursor_changed="$(jq -r '.routing_cursor_changed == true' results/comment-router-latest.json 2>/dev/null || true)"
+          if [ "$cursor_changed" != "true" ] &&
+             jq -e '((.ledger_claimed // 0) + (.ledger_changed // 0)) == 0' results/comment-router-latest.json >/dev/null 2>&1; then
+            echo "No durable router state changed; skipping state publication."
+            exit 0
+          fi
+          publish_args=(
             --message "chore: record ClawSweeper comment routing" \
             --path results/comment-router.json \
-            --path results/comment-router-latest.json \
-            --path jobs \
             --rebase-strategy theirs
-
-      - name: Detect waiting repair dispatches
-        id: waiting-repair-dispatches
-        if: ${{ success() }}
-        run: |
-          set -euo pipefail
-          count="0"
-          if [ -f results/comment-router-latest.json ]; then
-            count="$(pnpm run --silent workflow -- count-command-actions --report results/comment-router-latest.json --action dispatch_repair --status waiting,active)"
-          fi
-          echo "count=$count" >> "$GITHUB_OUTPUT"
-
-      - name: Retry waiting repair dispatches
-        if: ${{ steps.waiting-repair-dispatches.outputs.count != '' && steps.waiting-repair-dispatches.outputs.count != '0' }}
-        env:
-          GH_TOKEN: ${{ steps.app_token.outputs.token }}
-          CLAWSWEEPER_DISPATCH_TOKEN: ${{ steps.dispatch-token.outputs.token }}
-          CLAWSWEEPER_MUTATION_TOKEN_SOURCE: clawsweeper-app
-          CLAWSWEEPER_ALLOW_MERGE: ${{ vars.CLAWSWEEPER_ALLOW_MERGE || '0' }}
-          CLAWSWEEPER_STATUS_INGEST_TOKEN: ${{ secrets.CLAWSWEEPER_STATUS_INGEST_TOKEN }}
-          CLAWSWEEPER_ACTION_LEDGER_INVOCATION: retry
-        run: |
-          set -euo pipefail
-          target_repo="${{ github.event_name == 'workflow_dispatch' && inputs.target_repo || vars.CLAWSWEEPER_TARGET_REPO || 'openclaw/openclaw' }}"
-          target_branch="${{ github.event_name == 'workflow_dispatch' && inputs.target_branch || '' }}"
-          lookback_minutes="${{ github.event_name == 'workflow_dispatch' && inputs.lookback_minutes || vars.CLAWSWEEPER_COMMENT_LOOKBACK_MINUTES || '180' }}"
-          since="${{ github.event_name == 'workflow_dispatch' && inputs.since || '' }}"
-          max_comments="${{ github.event_name == 'workflow_dispatch' && inputs.max_comments || vars.CLAWSWEEPER_COMMENT_MAX_COMMENTS || '100' }}"
-          item_numbers="${{ github.event_name == 'workflow_dispatch' && inputs.item_numbers || '' }}"
-          comment_ids="${{ github.event_name == 'workflow_dispatch' && inputs.comment_ids || '' }}"
-          runner="${{ github.event_name == 'workflow_dispatch' && inputs.runner || vars.CLAWSWEEPER_WORKER_RUNNER || 'blacksmith-4vcpu-ubuntu-2404' }}"
-          execution_runner="${{ github.event_name == 'workflow_dispatch' && inputs.execution_runner || vars.CLAWSWEEPER_EXECUTION_RUNNER || 'blacksmith-16vcpu-ubuntu-2404' }}"
-          force_reprocess="${{ github.event_name == 'workflow_dispatch' && inputs.force_reprocess || 'false' }}"
-          attempt_id="${{ github.event_name == 'workflow_dispatch' && inputs.attempt_id || '' }}"
-          if [ "${{ github.event_name }}" = "repository_dispatch" ]; then
-            target_repo="${{ github.event.client_payload.target_repo || 'openclaw/openclaw' }}"
-            target_branch="${{ github.event.client_payload.target_branch || '' }}"
-            lookback_minutes="${{ github.event.client_payload.lookback_minutes || vars.CLAWSWEEPER_COMMENT_LOOKBACK_MINUTES || '180' }}"
-            since=""
-            max_comments="${{ github.event.client_payload.max_comments || '1' }}"
-            item_numbers="${{ github.event.client_payload.item_number || '' }}"
-            comment_ids="${{ github.event.client_payload.comment_id || '' }}"
-            status_comment_id="${{ github.event.client_payload.status_comment_id || '' }}"
-            source_event="${{ github.event.client_payload.source_event || '' }}"
-            source_action="${{ github.event.client_payload.source_action || '' }}"
-            dispatch_actor="${{ github.actor }}"
-            comment_event_auth="${{ github.event.client_payload.comment_event_auth || '' }}"
-            comment_updated_at="${{ github.event.client_payload.comment_updated_at || '' }}"
-            comment_body_sha256="${{ github.event.client_payload.comment_body_sha256 || '' }}"
-            force_reprocess="${{ github.event.client_payload.force_reprocess || 'false' }}"
-            attempt_id="${{ github.event.client_payload.attempt_id || '' }}"
-          else
-            status_comment_id=""
-            source_event=""
-            source_action=""
-            dispatch_actor=""
-            comment_event_auth=""
-            comment_updated_at=""
-            comment_body_sha256=""
-          fi
-          if [ "$force_reprocess" = "true" ] && [ -z "$attempt_id" ]; then
-            attempt_id="forced-replay-${GITHUB_RUN_ID}"
-          fi
-          if [ "$force_reprocess" != "true" ] && [ -n "$attempt_id" ]; then
-            echo "attempt_id requires force_reprocess=true" >&2
-            exit 1
-          fi
-
-          args=(
-            --write-report
-            --repo "$target_repo"
-            --lookback-minutes "$lookback_minutes"
-            --max-comments "$max_comments"
-            --runner "$runner"
-            --execution-runner "$execution_runner"
-            --wait-for-capacity
           )
-          if [ -n "$target_branch" ]; then
-            args+=(--target-branch "$target_branch")
+          if [ "$cursor_changed" = "true" ]; then
+            publish_args+=(--path "results/comment-router-cursors/${STEPS_TARGET_OUTPUTS_TARGET_SLUG}.json")
           fi
-          if [ -n "$since" ]; then
-            args+=(--since "$since")
-          fi
-          if [ -n "$item_numbers" ]; then
-            args+=(--item-numbers "$item_numbers")
-          fi
-          if [ -n "$comment_ids" ]; then
-            args+=(--comment-ids "$comment_ids")
-          fi
-          if [ -n "$status_comment_id" ]; then
-            args+=(--status-comment-id "$status_comment_id")
-          fi
-          if [ -n "$source_event" ]; then
-            args+=(--source-event "$source_event")
-          fi
-          if [ -n "$source_action" ]; then
-            args+=(--source-action "$source_action")
-          fi
-          if [ -n "$dispatch_actor" ]; then
-            args+=(--dispatch-actor "$dispatch_actor")
-          fi
-          if [ -n "$comment_event_auth" ]; then
-            args+=(--comment-event-auth "$comment_event_auth")
-          fi
-          if [ -n "$comment_updated_at" ]; then
-            args+=(--comment-updated-at "$comment_updated_at")
-          fi
-          if [ -n "$comment_body_sha256" ]; then
-            args+=(--comment-body-sha256 "$comment_body_sha256")
-          fi
-          if [ "$force_reprocess" = "true" ]; then
-            args+=(--force-reprocess)
-            args+=(--attempt-id "$attempt_id")
-          fi
-          args+=(--execute)
-
-          echo "Retrying ${{ steps.waiting-repair-dispatches.outputs.count }} waiting repair dispatch(es) after publishing router state."
-          pnpm run repair:comment-router -- "${args[@]}"
-
-      - name: Commit comment router retry ledger
-        if: ${{ always() && steps.waiting-repair-dispatches.outputs.count != '' && steps.waiting-repair-dispatches.outputs.count != '0' }}
-        env:
-          CLAWSWEEPER_STATE_APPEND_ENABLED: "1"
-          CLAWSWEEPER_WEBHOOK_SECRET: ${{ secrets.CLAWSWEEPER_WEBHOOK_SECRET }}
-          QUEUE_URL: ${{ vars.CLAWSWEEPER_EXACT_REVIEW_QUEUE_URL || 'https://clawsweeper.openclaw.ai' }}
-        run: |
-          pnpm run repair:publish-main -- \
-            --message "chore: record ClawSweeper repair dispatch retry" \
-            --path results/comment-router.json \
-            --path results/comment-router-latest.json \
-            --path jobs \
-            --rebase-strategy theirs
+          pnpm run repair:publish-main -- "${publish_args[@]}"
 
       - name: Finalize command action ledger
         id: finalize-command-action-ledger
         if: ${{ always() && steps.setup-pnpm.outcome == 'success' }}
+        env:
+          STEPS_ROUTE_COMMENTS_OUTCOME: ${{ steps.route-comments.outcome }}
         run: |
           set -euo pipefail
           : "${CLAWSWEEPER_ACTION_LEDGER_OUTPUT_ROOT:?setup-action-ledger output root is required}"
           mkdir -p .artifacts
           allow_empty_args=()
           # Empty is valid only when this run's report proves no command lifecycle started.
-          if [ "${{ steps.route-comments.outcome }}" = "success" ] &&
+          if [ "${STEPS_ROUTE_COMMENTS_OUTCOME}" = "success" ] &&
              jq -e '.commands_seen == 0' results/comment-router-latest.json >/dev/null 2>&1; then
             allow_empty_args+=(--allow-empty)
           fi
@@ -458,12 +399,10 @@ jobs:
       - name: Publish immutable command action ledger
         if: ${{ always() && steps.setup-pnpm.outcome == 'success' && steps.finalize-command-action-ledger.outputs.publish == 'true' }}
         env:
-          CLAWSWEEPER_STATE_APPEND_ENABLED: "1"
           CLAWSWEEPER_WEBHOOK_SECRET: ${{ secrets.CLAWSWEEPER_WEBHOOK_SECRET }}
           QUEUE_URL: ${{ vars.CLAWSWEEPER_EXACT_REVIEW_QUEUE_URL || 'https://clawsweeper.openclaw.ai' }}
         run: |
           set -euo pipefail
-          test -n "${CLAWSWEEPER_STATE_DIR:-}"
           source_root="${CLAWSWEEPER_ACTION_LEDGER_OUTPUT_ROOT:?setup-action-ledger output root is required}"
           manifest_file=".artifacts/comment-router-command-action-ledger-manifest.json"
           test -s "$manifest_file"
@@ -473,7 +412,7 @@ jobs:
             --lane comment-router \
             --manifest "$manifest_file" \
             --source-root "$source_root" \
-            --state-root "$CLAWSWEEPER_STATE_DIR" > "$import_result_file"
+            --state-root . > "$import_result_file"
           if ! jq -e --slurpfile manifest "$manifest_file" \
             '.eventPaths == $manifest[0].event_paths' \
             "$import_result_file" >/dev/null; then
@@ -486,15 +425,5 @@ jobs:
             echo "Command action event shards existed but no paths were imported." >&2
             exit 1
           fi
-          action_ledger_args=()
-          while IFS= read -r event_path; do
-            durable_event_path="$CLAWSWEEPER_STATE_DIR/$event_path"
-            test -f "$durable_event_path"
-            mkdir -p "$(dirname "$event_path")"
-            cp "$durable_event_path" "$event_path"
-            action_ledger_args+=(--path "$event_path")
-          done < "$event_paths_file"
-          pnpm run repair:publish-main -- \
-            --message "chore: append command action ledger" \
-            "${action_ledger_args[@]}" \
-            --rebase-strategy normal
+          node dist/clawsweeper.js publish-action-event-paths \
+            --paths-file "$event_paths_file"

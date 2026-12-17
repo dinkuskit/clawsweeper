@@ -1,0 +1,101 @@
+import type { ItemContext, ReviewMetric } from "./clawsweeper-types.js";
+import {
+  buildOpenClawPrSurfaceStats,
+  countOpenClawAddedTestFiles,
+  renderOpenClawPrSurfaceSummary,
+  renderOpenClawPrSurfaceTable,
+  type PrSurfaceFile,
+} from "./pr-surface-stats.js";
+import { normalizeRepo } from "./repository-profiles.js";
+import { asRecord } from "./value-coerce.js";
+import { frontMatterBoolean, frontMatterValue } from "./report-front-matter.js";
+import { markdownRepository } from "./clawsweeper-repository-paths.js";
+import { collapsedDetailsBlock, publicTableCell } from "./clawsweeper-report-helpers.js";
+import { sentence } from "./clawsweeper-review-presentation.js";
+
+export function prSurfaceFilesFromContext(context: ItemContext): PrSurfaceFile[] | null {
+  const entries = context.pullFiles ?? [];
+  if (
+    context.counts?.pullFilesTruncated ||
+    [context.counts?.pullFiles, context.counts?.pullFilesHydrated].some(
+      (count) => count !== undefined && nonNegativeInteger(count) !== entries.length,
+    )
+  ) {
+    return null;
+  }
+  return prSurfaceFilesFromEntries(entries, "filename");
+}
+
+function nonNegativeInteger(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function prSurfaceFilesFromEntries(
+  entries: unknown[],
+  pathKey: "filename" | "path",
+): PrSurfaceFile[] | null {
+  const files: PrSurfaceFile[] = [];
+  for (const entry of entries) {
+    const file = asRecord(entry);
+    const path = file[pathKey];
+    if (typeof path !== "string" || !path || "omitted" in file) return null;
+    files.push({
+      path,
+      additions: nonNegativeInteger(file.additions),
+      deletions: nonNegativeInteger(file.deletions),
+      ...(typeof file.status === "string" ? { status: file.status } : {}),
+    });
+  }
+  return files;
+}
+
+export function prSurfaceFilesFromReport(markdown: string): PrSurfaceFile[] | null {
+  if (frontMatterBoolean(markdown, "pr_surface_files_truncated")) return null;
+  const raw = frontMatterValue(markdown, "pr_surface_files");
+  if (!raw) return [];
+  try {
+    const entries: unknown = JSON.parse(raw);
+    return Array.isArray(entries) ? prSurfaceFilesFromEntries(entries, "path") : null;
+  } catch {
+    return null;
+  }
+}
+
+function shouldRenderOpenClawPrSurface(markdown: string): boolean {
+  return (
+    frontMatterValue(markdown, "type") === "pull_request" &&
+    normalizeRepo(markdownRepository(markdown)) === "openclaw/openclaw"
+  );
+}
+
+export function renderOpenClawPrSurfaceFromReport(markdown: string): string {
+  if (!shouldRenderOpenClawPrSurface(markdown)) return "";
+  const files = prSurfaceFilesFromReport(markdown);
+  if (files === null) return "PR surface statistics unavailable: the file list is incomplete.";
+  if (files.length === 0) return "";
+  const stats = buildOpenClawPrSurfaceStats(files);
+  if (stats === null) {
+    return "PR surface statistics unavailable: complete line counts are not available for every file.";
+  }
+  const summary = renderOpenClawPrSurfaceSummary(stats);
+  if (!summary) return "";
+  const addedTestFiles = countOpenClawAddedTestFiles(files);
+  const summaryLine =
+    addedTestFiles === null ? summary : `${summary} Added test files: ${addedTestFiles}.`;
+  const details = collapsedDetailsBlock("View PR surface stats", [
+    renderOpenClawPrSurfaceTable(stats),
+  ]);
+  return details ? `${summaryLine}\n\n${details}` : summaryLine;
+}
+
+export function renderReviewMetricsDigest(metrics: readonly ReviewMetric[]): string {
+  if (metrics.length === 0) return "None.";
+  return [
+    "| Metric | Value | Why it matters |",
+    "|---|---|---|",
+    ...metrics.map(
+      (metric) =>
+        `| **${publicTableCell(metric.label)}** | ${publicTableCell(metric.value)} | ${publicTableCell(sentence(metric.reason))} |`,
+    ),
+  ].join("\n");
+}

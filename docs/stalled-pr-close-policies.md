@@ -8,7 +8,12 @@ and apply re-checks live GitHub state immediately before any mutation.
 Both reasons are for non-maintainer pull requests only. Maintainer-authored
 PRs, protected labels, and the standard exemption labels
 (`clawsweeper:human-review`, `clawsweeper:manual-only`, `clawsweeper:autofix`,
-`clawsweeper:automerge`) always block them.
+`clawsweeper:automerge`) block them. On `openclaw/openclaw`, the descriptive
+`merge-risk: 🚨 security-boundary` label alone does not block either reason.
+If the same PR would be closed without that label, apply closes it automatically;
+there is no additional maintainer approval. A current-head security finding,
+independent protected label, or ordinary stale-policy hold still keeps it open.
+This exception grants no merge or repair permission.
 
 ## `stalled_unproven_pr`
 
@@ -31,18 +36,20 @@ Apply additionally verifies live state:
   targeting the current head also resets the clock; missing source-activity
   data keeps the PR open;
 - a dated proof request is visible on the PR — a needs-proof label timeline
-  event or a proof-nudge comment — and that request is at least 14 days old,
+  event or a proof-nudge comment — and the latest dated request is at least 14 days old,
   so the contributor had a real window to respond. The durable review comment
   is edited in place and cannot date the ask, so it does not count;
 - the PR is not a draft (drafts route to `abandoned_pr` instead);
 - no `proof: sufficient` or `proof: override` label is present;
-- no human engagement: no assignee, requested reviewer/team, or
-  maintainer comment/review/inline comment.
+- no assignee, requested reviewer/team, or maintainer comment/review/inline
+  comment, and no ordinary human comment, review, inline-comment edit, or PR
+  body edit within the same 14-day inactivity window. Bot chatter does not
+  reset that window; unreadable identity or dates keep the PR open.
 
 The close comment names the missing proof kind and invites reopening with a
-live run, logs, or a reproducible validation transcript. The
-[proof-nudge lane](proof-nudges.md) remains the polite warning step and still
-never closes anything itself.
+live run, logs, or a reproducible validation transcript. Historical proof-nudge
+comments still count as dated proof requests; the proof-nudge lane itself was
+retired in July 2026.
 
 ## `abandoned_pr`
 
@@ -63,7 +70,7 @@ Apply additionally verifies live state:
   to conflicts on its current head
   (combined status failure/error, or a check run concluding
   `failure`/`timed_out`) on its current head;
-- no human engagement, same checks as above.
+- no human engagement, same checks as above using the 30-day window.
 
 The close comment acknowledges the useful part of the work, states the
 observed inactivity window and stalled state, and invites a rebased reopen or

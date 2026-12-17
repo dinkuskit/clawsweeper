@@ -3,17 +3,33 @@ import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import {
   cpSync,
+  closeSync,
   existsSync,
-  lstatSync,
+  appendFileSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
+import { requiredRawEnv as env } from "../dist/required-env.js";
+import {
+  appendLegacyAvoidedGithubEgressMember,
+  recordGithubEgressMember,
+} from "../dist/github-egress-observer.js";
+import { eventRecordPaths } from "../dist/repair/event-record-store.js";
+import { assertRepo } from "../dist/repair/comment-router-utils.js";
+import { requirePositiveInteger } from "../dist/value-coerce.js";
+import {
+  exactReviewArtifactReceiptTuple,
+  publishExactReviewArtifact,
+  restoreExactReviewArtifact,
+} from "./exact-review-artifact-cache.mjs";
+import { materializeWorkerItems } from "./worker-records.ts";
 
 const DEFAULT_CONCURRENCY = 4;
 const MAX_CONCURRENCY = 4;
@@ -21,10 +37,6 @@ const MAX_ITEMS = 32;
 const DEFAULT_ITEM_TIMEOUT_MS = 8 * 60_000;
 const DEFAULT_TOTAL_TIMEOUT_MS = 20 * 60_000;
 const DEFAULT_ARTIFACT_BYTES = 64 * 1024 * 1024;
-const MAX_MUTATION_FILES = 512;
-const MAX_MUTATION_FILE_BYTES = 2 * 1024 * 1024;
-const MAX_MUTATION_TOTAL_BYTES = 16 * 1024 * 1024;
-const MAX_OUTCOME_BYTES = 2 * 1024 * 1024;
 
 export async function runBoundedPool(items, concurrency, worker) {
   if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > MAX_CONCURRENCY) {
@@ -51,116 +63,6 @@ export async function runBoundedPool(items, concurrency, worker) {
   return { results, peak };
 }
 
-export async function createIsolatedStateClone({ stateRoot, destination, baselineSha, timeoutMs }) {
-  const remoteUrl = (await capture("git", ["-C", stateRoot, "remote", "get-url", "origin"])).trim();
-  if (!remoteUrl) throw new Error("state origin URL is required");
-  await runChecked("git", ["clone", "--shared", "--no-checkout", stateRoot, destination], {
-    timeoutMs,
-  });
-  await runChecked("git", ["-C", destination, "remote", "set-url", "origin", remoteUrl], {
-    timeoutMs,
-  });
-  const config = await capture("git", ["-C", stateRoot, "config", "--local", "--null", "--list"]);
-  for (const entry of workerGitConfigEntries(config)) {
-    await runChecked(
-      "git",
-      ["-C", destination, "config", "--local", "--add", entry.key, entry.value],
-      {
-        timeoutMs,
-      },
-    );
-  }
-  await runChecked("git", ["-C", destination, "checkout", "--detach", baselineSha], {
-    timeoutMs,
-  });
-}
-
-export async function importPreparedMutationObjects({
-  stateRoot,
-  stateClone,
-  outcomePath,
-  timeoutMs,
-}) {
-  if (!existsSync(outcomePath)) return;
-  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) {
-    throw new Error("prepared mutation object import deadline expired");
-  }
-  const outcomeStat = lstatSync(outcomePath);
-  if (!outcomeStat.isFile()) throw new Error("prepared mutation outcome must be a regular file");
-  if (outcomeStat.size > MAX_OUTCOME_BYTES) {
-    throw new Error("prepared mutation outcome exceeds the byte limit");
-  }
-  const deadline = Date.now() + timeoutMs;
-  const outcome = JSON.parse(readFileSync(outcomePath, "utf8"));
-  if (outcome.kind !== "eligible") return;
-  const operations = Array.isArray(outcome.plan?.operations) ? outcome.plan.operations : [];
-  if (operations.length > MAX_MUTATION_FILES) {
-    throw new Error("prepared mutation exceeds the file limit");
-  }
-  const bytesByOid = new Map();
-  let totalBytes = 0;
-  for (const operation of operations) {
-    const targetOid = operation?.targetOid;
-    if (targetOid === null) continue;
-    if (typeof targetOid !== "string" || !/^[a-f0-9]{40,64}$/.test(targetOid)) {
-      throw new Error("prepared mutation contains an invalid target object id");
-    }
-    const bytes = Number(operation?.bytes);
-    if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > MAX_MUTATION_FILE_BYTES) {
-      throw new Error(`prepared mutation contains an invalid byte count for ${targetOid}`);
-    }
-    totalBytes += bytes;
-    if (totalBytes > MAX_MUTATION_TOTAL_BYTES) {
-      throw new Error("prepared mutation exceeds the total byte limit");
-    }
-    const existingBytes = bytesByOid.get(targetOid);
-    if (existingBytes !== undefined) {
-      if (existingBytes !== bytes) {
-        throw new Error(`prepared mutation repeats ${targetOid} with a different byte count`);
-      }
-      continue;
-    }
-    bytesByOid.set(targetOid, bytes);
-  }
-  if (outcome.plan?.totalBytes !== totalBytes) {
-    throw new Error("prepared mutation total does not match its operations");
-  }
-  const targetOids = [...bytesByOid.keys()];
-  if (!targetOids.length) return;
-  await validateMutationObjects({
-    root: stateClone,
-    bytesByOid,
-    deadline,
-    boundary: "source",
-  });
-  await transferGitObjects({
-    sourceRoot: stateClone,
-    destinationRoot: stateRoot,
-    oids: targetOids,
-    timeoutMs: importTimeout(deadline),
-  });
-  await validateMutationObjects({
-    root: stateRoot,
-    bytesByOid,
-    deadline,
-    boundary: "destination",
-  });
-}
-
-function workerGitConfigEntries(config) {
-  const allowed =
-    /^(?:http\..*\.extraheader|credential\..*|core\.sshcommand|user\.(?:name|email))$/i;
-  return config
-    .split("\0")
-    .filter(Boolean)
-    .flatMap((entry) => {
-      const separator = entry.indexOf("\n");
-      if (separator < 1) return [];
-      const key = entry.slice(0, separator);
-      return allowed.test(key) ? [{ key, value: entry.slice(separator + 1) }] : [];
-    });
-}
-
 async function controller() {
   const startedAt = Date.now();
   const workspace = resolve(process.env.GITHUB_WORKSPACE || process.cwd());
@@ -182,69 +84,85 @@ async function controller() {
     DEFAULT_TOTAL_TIMEOUT_MS,
   );
   const deadline = startedAt + totalTimeoutMs;
-  const stateRoot = resolve(env("CLAWSWEEPER_STATE_DIR"));
-  const baselineSha = (await capture("git", ["-C", stateRoot, "rev-parse", "HEAD"])).trim();
   const workersRoot = resolve(workspace, ".artifacts/exact-review-batch/workers");
   const heartbeatFailurePath = resolve(
     workspace,
     process.env.EXACT_REVIEW_BATCH_HEARTBEAT_FAILURE_PATH ||
       ".artifacts/exact-review-batch/heartbeat-failed",
   );
+  const rateLimitObservationPath = resolve(
+    workspace,
+    process.env.CLAWSWEEPER_GITHUB_RATE_LIMIT_OBSERVATION_PATH ||
+      ".artifacts/exact-review-batch/github-rate-limits.jsonl",
+  );
+  const requestMetricsPath = resolve(
+    workspace,
+    process.env.CLAWSWEEPER_GITHUB_REQUEST_METRICS_PATH ||
+      ".artifacts/exact-review-batch/github-request-metrics.jsonl",
+  );
   rmSync(workersRoot, { recursive: true, force: true });
   mkdirSync(workersRoot, { recursive: true });
+  mkdirSync(dirname(rateLimitObservationPath), { recursive: true });
+  rmSync(rateLimitObservationPath, { force: true });
+  rmSync(`${rateLimitObservationPath}.lookup-repository_actions.lock`, { force: true });
+  rmSync(`${rateLimitObservationPath}.lookup-target_app.lock`, { force: true });
+  rmSync(`${rateLimitObservationPath}.fallback-target_app.lock`, { force: true });
+  rmSync(requestMetricsPath, { force: true });
   let cleanupFailures = 0;
   const durations = [];
   let timeouts = 0;
   let admitted = 0;
-
+  let collapsed = 0;
+  let cacheHits = 0;
+  let cacheFallbacks = 0;
+  let githubArtifactRequests = 0;
   const { peak } = await runBoundedPool(items, concurrency, async (item, index) => {
     const outcomePath = checkedOutcomePath(workspace, item.outcomePath);
     if (existsSync(heartbeatFailurePath) || Date.now() >= deadline) {
+      recordGithubEgressMember({
+        env: { ...process.env, TARGET_REPO: String(item.decision?.targetRepo || "") },
+        poolClass: "repository_actions",
+        stage: "publication_prepare",
+        sourceAction: item.decision?.publication?.producerDecision?.sourceAction,
+        claimGeneration: item.claimGeneration,
+        repeatRevision: item.repeatRevision === true,
+        attempted: false,
+        outcome: "pre_wire_failure",
+      });
       writeFailure(outcomePath, "retryable_failure", "unknown_failure");
       return { kind: "not_admitted", durationMs: 0 };
     }
-    admitted += 1;
     const identity = createHash("sha256")
       .update(`${item.itemKey}:${item.revision}:${item.claimGeneration}`)
       .digest("hex")
       .slice(0, 16);
     const root = join(workersRoot, `${String(index).padStart(2, "0")}-${identity}`);
-    const stateClone = join(root, "state");
     const itemPath = join(root, "item.json");
     mkdirSync(root, { recursive: true });
     writeFileSync(itemPath, `${JSON.stringify(item)}\n`, "utf8");
     const workerStartedAt = Date.now();
-    const itemDeadline = Math.min(deadline, workerStartedAt + itemTimeoutMs);
     let timedOut = false;
     try {
-      await createIsolatedStateClone({
-        stateRoot,
-        destination: stateClone,
-        baselineSha,
-        timeoutMs: remainingTimeout(deadline),
-      });
       const status = await run(
         process.execPath,
-        [process.argv[1], "worker", itemPath, root, stateClone, workspace],
-        { timeoutMs: Math.min(itemTimeoutMs, remainingTimeout(deadline)) },
+        [process.argv[1], "worker", itemPath, root, workspace],
+        {
+          timeoutMs: Math.min(itemTimeoutMs, remainingTimeout(deadline)),
+          env: {
+            ...process.env,
+            EXACT_REVIEW_BATCH_ID: manifest.batchId,
+            EXACT_REVIEW_BATCH_LEASE_OWNER: manifest.leaseOwner,
+          },
+        },
       );
+      const acquisition = readWorkerAcquisition(root);
+      if (acquisition.cacheHit) cacheHits += 1;
+      if (acquisition.cacheFallback) cacheFallbacks += 1;
+      githubArtifactRequests += acquisition.githubArtifactRequests;
+      if (acquisition.circuitDeferred) collapsed += 1;
+      else admitted += 1;
       timedOut = status.timedOut;
       if (timedOut) timeouts += 1;
-      if (existsSync(outcomePath)) {
-        try {
-          await importPreparedMutationObjects({
-            stateRoot,
-            stateClone,
-            outcomePath,
-            timeoutMs: importTimeout(itemDeadline),
-          });
-        } catch (error) {
-          writeFailure(outcomePath, "retryable_failure", "unknown_failure");
-          console.error(
-            `Failed to import prepared mutation objects: ${error instanceof Error ? error.message : String(error)}`,
-          );
-        }
-      }
       if ((status.code !== 0 || timedOut) && !existsSync(outcomePath)) {
         writeFailure(outcomePath, "retryable_failure", "unknown_failure");
       }
@@ -252,6 +170,7 @@ async function controller() {
       if (!existsSync(outcomePath)) {
         writeFailure(outcomePath, "retryable_failure", "unknown_failure");
       }
+      console.error(`Failed to prepare batch member ${item.itemKey}`);
     } finally {
       durations.push(Date.now() - workerStartedAt);
       try {
@@ -267,11 +186,14 @@ async function controller() {
   const telemetry = {
     configuredConcurrency: concurrency,
     observedPeakWorkers: peak,
-    baselineSha,
     prepareDurationMs: Date.now() - startedAt,
     workerMaximumMs: sortedDurations.at(-1) || 0,
     workerP95Ms: percentile(sortedDurations, 0.95),
     admitted,
+    collapsed,
+    cacheHits,
+    cacheFallbacks,
+    githubArtifactRequests,
     completedOutcomes: items.filter((item) =>
       existsSync(checkedOutcomePath(workspace, item.outcomePath)),
     ).length,
@@ -296,47 +218,278 @@ async function controller() {
   if (telemetry.heartbeatFailed || cleanupFailures > 0) process.exitCode = 1;
 }
 
-async function worker(itemPath, root, stateClone, workspace) {
+async function worker(itemPath, root, workspace) {
   const item = JSON.parse(readFileSync(itemPath, "utf8"));
   const decision = item.decision;
   const publication = decision.publication;
   const producer = publication.producerDecision;
-  const itemNumber = String(decision.itemNumber);
+  const itemNumber = String(requirePositiveInteger(decision.itemNumber, "itemNumber"));
   const targetRepo = String(decision.targetRepo);
+  assertRepo(targetRepo, "targetRepo");
+  if (targetRepo.split("/").some((part) => part === "." || part === "..")) {
+    throw new Error("invalid canonical record identity");
+  }
   const outcomePath = checkedOutcomePath(workspace, item.outcomePath);
+  const paths = eventRecordPaths({
+    targetRepo,
+    itemNumber,
+    snapshotDir: join(root, ".artifacts/event-record-snapshot"),
+  });
+  // Hydration belongs inside the timed, heartbeating preparation phase. Each
+  // isolated worker needs only its leased tuple, never a repository snapshot.
+  await materializeWorkerItems({
+    worktreeRoot: root,
+    baseUrl: env("EXACT_REVIEW_QUEUE_URL"),
+    webhookSecret: env("CLAWSWEEPER_WEBHOOK_SECRET"),
+    repoSlug: paths.targetSlug,
+    itemNumbers: [Number(itemNumber)],
+  });
   const bundleDir = join(root, "bundles", itemNumber);
   const eventArtifacts = join(root, "artifacts/event");
   mkdirSync(bundleDir, { recursive: true });
   mkdirSync(eventArtifacts, { recursive: true });
   mkdirSync(dirname(outcomePath), { recursive: true });
 
-  let result = await run(
-    "gh",
-    [
-      "run",
-      "download",
-      String(publication.producerRunId),
-      "--repo",
-      env("GITHUB_REPOSITORY"),
-      "--name",
-      String(publication.artifactName),
-      "--dir",
-      bundleDir,
-    ],
-    { env: { ...process.env, GH_TOKEN: env("REPO_TOKEN") } },
+  const rateLimitObservationPath = resolve(
+    workspace,
+    process.env.CLAWSWEEPER_GITHUB_RATE_LIMIT_OBSERVATION_PATH ||
+      ".artifacts/exact-review-batch/github-rate-limits.jsonl",
   );
-  if (result.code !== 0)
-    return writeFailure(outcomePath, "retryable_failure", "artifact_unavailable");
-  const artifactBytes = directoryBytes(bundleDir);
+  const requestMetricsPath = resolve(
+    workspace,
+    process.env.CLAWSWEEPER_GITHUB_REQUEST_METRICS_PATH ||
+      ".artifacts/exact-review-batch/github-request-metrics.jsonl",
+  );
+  const itemEgressEnv = {
+    TARGET_REPO: targetRepo,
+    CLAWSWEEPER_GITHUB_POOL_CLASS: "repository_actions",
+    CLAWSWEEPER_GITHUB_STAGE: "publication_prepare",
+    CLAWSWEEPER_GITHUB_SOURCE_ACTION: String(producer.sourceAction || ""),
+    CLAWSWEEPER_GITHUB_CLAIM_GENERATION: String(item.claimGeneration),
+    CLAWSWEEPER_GITHUB_REQUEST_REPEAT: String(item.repeatRevision === true),
+  };
   const maxArtifactBytes = positiveInteger(
     process.env.EXACT_REVIEW_BATCH_MAX_ARTIFACT_BYTES,
     DEFAULT_ARTIFACT_BYTES,
   );
-  if (artifactBytes > maxArtifactBytes) {
-    return writeFailure(outcomePath, "retryable_failure", "artifact_unavailable");
+  const maxArchiveBytes = maxArtifactBytes + 2 * 1024 * 1024;
+  const acquisitionPath = join(root, "artifact-acquisition.json");
+  const acquisition = {
+    cacheHit: false,
+    cacheFallback: false,
+    circuitDeferred: false,
+    githubArtifactRequests: 0,
+  };
+  const cacheOptions = exactReviewArtifactCacheOptions(item, bundleDir, maxArchiveBytes);
+  let bundleReady = false;
+  if (cacheOptions) {
+    try {
+      const restored = await restoreExactReviewArtifact(cacheOptions);
+      if (restored.hit) {
+        const validation = await validateExactReviewBundle({
+          bundleDir,
+          workspace,
+          item,
+          decision,
+          publication,
+          producer,
+          itemNumber,
+          targetRepo,
+        });
+        if (!validation.valid) throw new Error("cached bundle validation failed");
+        acquisition.cacheHit = true;
+        bundleReady = true;
+      } else {
+        acquisition.cacheFallback = true;
+      }
+    } catch {
+      acquisition.cacheFallback = true;
+      rmSync(bundleDir, { recursive: true, force: true });
+      mkdirSync(bundleDir, { recursive: true });
+      console.warn(
+        `Exact-review artifact cache miss or mismatch for ${item.itemKey}; using GitHub`,
+      );
+    }
   }
 
-  result = await run(
+  if (!bundleReady) {
+    const activeCircuit = latestActiveRateLimitObservation(rateLimitObservationPath);
+    if (activeCircuit) {
+      acquisition.circuitDeferred = true;
+      writeWorkerAcquisition(acquisitionPath, acquisition);
+      appendRequestMetric(requestMetricsPath, {
+        scope: activeCircuit.scope,
+        category: "artifact_download",
+        mode: "read",
+        outcome: "skipped_by_circuit",
+        repeat_revision: item.repeatRevision === true,
+        count: 1,
+      });
+      appendLegacyAvoidedGithubEgressMember({
+        env: { ...process.env, TARGET_REPO: targetRepo },
+        poolClass:
+          activeCircuit.scope === "repository_actions" ? "repository_actions" : "target_app",
+        stage: "publication_prepare",
+        sourceAction: producer.sourceAction,
+        operation: "artifact_download",
+        claimGeneration: item.claimGeneration,
+        repeatRevision: item.repeatRevision === true,
+      });
+      return writeFailure(outcomePath, "retryable_failure", "github_rate_limit", {
+        retryAt: activeCircuit.retry_at,
+        rateLimitScope: activeCircuit.scope,
+        rateLimitProvenance: activeCircuit.provenance,
+        rateLimitAuthoritative: activeCircuit.authoritative === true,
+        attempted: false,
+      });
+    }
+    recordGithubEgressMember({
+      env: { ...process.env, TARGET_REPO: targetRepo },
+      poolClass: "repository_actions",
+      stage: "publication_prepare",
+      sourceAction: producer.sourceAction,
+      claimGeneration: item.claimGeneration,
+      repeatRevision: item.repeatRevision === true,
+      attempted: true,
+      outcome: "attempted",
+    });
+    acquisition.githubArtifactRequests = 1;
+    writeWorkerAcquisition(acquisitionPath, acquisition);
+    const repositoryToken = env("REPO_TOKEN");
+    let result = await run(
+      "gh",
+      [
+        "run",
+        "download",
+        String(publication.producerRunId),
+        "--repo",
+        env("GITHUB_REPOSITORY"),
+        "--name",
+        String(publication.artifactName),
+        "--dir",
+        bundleDir,
+      ],
+      {
+        env: {
+          ...process.env,
+          GH_TOKEN: repositoryToken,
+          ...itemEgressEnv,
+        },
+        capture: true,
+      },
+    );
+    const throttled = result.code !== 0 && githubThrottleText(result.stderr);
+    // Close admission before awaiting the reset lookup: a successful sibling
+    // can finish and start another member while that request is in flight.
+    if (throttled) appendJsonLine(rateLimitObservationPath, fallbackRateLimitObservation());
+    appendRequestMetric(requestMetricsPath, {
+      scope: "repository_actions",
+      category: "artifact_download",
+      mode: "read",
+      outcome:
+        result.code === 0 ? "success" : githubThrottleText(result.stderr) ? "throttle" : "error",
+      repeat_revision: item.repeatRevision === true,
+      count: 1,
+    });
+    if (throttled) {
+      const observation = await resolveRateLimitObservation(
+        repositoryToken,
+        requestMetricsPath,
+        rateLimitObservationPath,
+        itemEgressEnv,
+      );
+      appendJsonLine(rateLimitObservationPath, observation);
+      return writeFailure(outcomePath, "retryable_failure", "github_rate_limit", {
+        retryAt: observation.retry_at,
+        rateLimitScope: observation.scope,
+        rateLimitProvenance: observation.provenance,
+        rateLimitAuthoritative: observation.authoritative,
+        attempted: true,
+      });
+    }
+    if (result.code !== 0)
+      return writeFailure(outcomePath, "retryable_failure", "artifact_unavailable");
+    const artifactBytes = directoryBytes(bundleDir);
+    if (artifactBytes > maxArtifactBytes) {
+      return writeFailure(outcomePath, "retryable_failure", "artifact_unavailable");
+    }
+    const validation = await validateExactReviewBundle({
+      bundleDir,
+      workspace,
+      item,
+      decision,
+      publication,
+      producer,
+      itemNumber,
+      targetRepo,
+    });
+    if (!validation.valid) {
+      if (validation.legacyTupleless) {
+        return writeFailure(outcomePath, "permanent_failure", "tuple_protocol_invalid");
+      }
+      return writeFailure(outcomePath, "retryable_failure", "unknown_failure");
+    }
+    bundleReady = true;
+    if (cacheOptions) {
+      await publishExactReviewArtifact(cacheOptions).catch(() => {
+        console.warn(`Exact-review artifact cache population failed for ${item.itemKey}`);
+      });
+    }
+  }
+  writeWorkerAcquisition(acquisitionPath, acquisition);
+  const report = join(bundleDir, "review", `${itemNumber}.md`);
+  if (existsSync(report)) {
+    cpSync(report, join(eventArtifacts, `${itemNumber}.md`));
+    cpSync(report, outcomePath.replace(/\.json$/, ".report.md"));
+  }
+
+  const result = await run(
+    process.execPath,
+    [join(workspace, "dist/repair/publish-event-result.js")],
+    {
+      cwd: root,
+      env: {
+        ...process.env,
+        CLAWSWEEPER_GH_RETRY_ATTEMPTS: "2",
+        CLAWSWEEPER_CODE_ROOT: workspace,
+        EXACT_REVIEW_WORK_ROOT: root,
+        TARGET_REPO: targetRepo,
+        ITEM_NUMBER: itemNumber,
+        EXACT_REVIEW_DECISION: JSON.stringify(producer),
+        MIN_AGE_MINUTES: "0",
+        REVIEW_ONLY: String(
+          Boolean(producer.publicationPolicy) ||
+            producer.sourceAction === "failed_review_shard_recovery",
+        ),
+        EXACT_EVENT_PUBLICATION: "true",
+        EXACT_REVIEW_CLOSE_COVERAGE_DEFERRED: "true",
+        EXACT_REVIEW_BATCH_ITEM_KEY: String(item.itemKey),
+        EXACT_REVIEW_BATCH_REVISION: String(item.revision),
+        EXACT_REVIEW_BATCH_CLAIM_GENERATION: String(item.claimGeneration),
+        EXACT_REVIEW_BATCH_MUTATION_OUTPUT: outcomePath,
+        CLAWSWEEPER_GITHUB_RATE_LIMIT_OBSERVATION_PATH: rateLimitObservationPath,
+        CLAWSWEEPER_GITHUB_REQUEST_METRICS_PATH: requestMetricsPath,
+        CLAWSWEEPER_GITHUB_STAGE: "publication_apply",
+        CLAWSWEEPER_GITHUB_SOURCE_ACTION: String(producer.sourceAction || ""),
+        CLAWSWEEPER_GITHUB_REQUEST_REPEAT: String(item.repeatRevision === true),
+      },
+    },
+  );
+  if (result.code !== 0 && !existsSync(outcomePath)) {
+    writeFailure(outcomePath, "retryable_failure", "unknown_failure");
+  }
+}
+
+async function validateExactReviewBundle({
+  bundleDir,
+  workspace,
+  decision,
+  publication,
+  producer,
+  itemNumber,
+  targetRepo,
+}) {
+  const result = await run(
     process.execPath,
     [join(workspace, "dist/repair/exact-review-bundle-cli.js"), "validate"],
     {
@@ -364,34 +517,57 @@ async function worker(itemPath, root, stateClone, workspace) {
       },
     },
   );
-  if (result.code !== 0) return writeFailure(outcomePath, "retryable_failure", "unknown_failure");
   const report = join(bundleDir, "review", `${itemNumber}.md`);
-  if (existsSync(report) && legacyTupleless(readFileSync(report, "utf8"))) {
-    return writeFailure(outcomePath, "permanent_failure", "tuple_protocol_invalid");
-  }
-  if (existsSync(report)) cpSync(report, join(eventArtifacts, `${itemNumber}.md`));
+  const tupleless = existsSync(report) && legacyTupleless(readFileSync(report, "utf8"));
+  return { valid: result.code === 0 && !tupleless, legacyTupleless: tupleless };
+}
 
-  result = await run(process.execPath, [join(workspace, "dist/repair/publish-event-result.js")], {
-    cwd: workspace,
-    env: {
-      ...process.env,
-      CLAWSWEEPER_STATE_DIR: stateClone,
-      EXACT_REVIEW_WORK_ROOT: root,
-      TARGET_REPO: targetRepo,
-      ITEM_NUMBER: itemNumber,
-      CLOSE_REASONS: "implemented_on_main,duplicate_or_superseded,low_signal_unmergeable_pr",
-      MIN_AGE_MINUTES: "0",
-      REVIEW_ONLY: String(producer.sourceAction === "failed_review_shard_recovery"),
-      EXACT_EVENT_PUBLICATION: "true",
-      EXACT_REVIEW_CLOSE_COVERAGE_DEFERRED: "true",
-      EXACT_REVIEW_BATCH_ITEM_KEY: String(item.itemKey),
-      EXACT_REVIEW_BATCH_REVISION: String(item.revision),
-      EXACT_REVIEW_BATCH_CLAIM_GENERATION: String(item.claimGeneration),
-      EXACT_REVIEW_BATCH_MUTATION_OUTPUT: outcomePath,
-    },
-  });
-  if (result.code !== 0 && !existsSync(outcomePath)) {
-    writeFailure(outcomePath, "retryable_failure", "unknown_failure");
+function exactReviewArtifactCacheOptions(item, bundleDir, maxArchiveBytes) {
+  const baseUrl = String(process.env.EXACT_REVIEW_QUEUE_URL || "").trim();
+  const webhookSecret = String(process.env.CLAWSWEEPER_WEBHOOK_SECRET || "");
+  if (!baseUrl || !webhookSecret) return null;
+  try {
+    return {
+      baseUrl,
+      webhookSecret,
+      tuple: exactReviewArtifactReceiptTuple(item),
+      bundleDir,
+      maxArchiveBytes,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeWorkerAcquisition(path, value) {
+  writeFileSync(path, `${JSON.stringify(value)}\n`, "utf8");
+}
+
+function readWorkerAcquisition(root) {
+  const path = join(root, "artifact-acquisition.json");
+  if (!existsSync(path)) {
+    return {
+      cacheHit: false,
+      cacheFallback: false,
+      circuitDeferred: false,
+      githubArtifactRequests: 0,
+    };
+  }
+  try {
+    const value = JSON.parse(readFileSync(path, "utf8"));
+    return {
+      cacheHit: value.cacheHit === true,
+      cacheFallback: value.cacheFallback === true,
+      circuitDeferred: value.circuitDeferred === true,
+      githubArtifactRequests: Number(value.githubArtifactRequests) === 1 ? 1 : 0,
+    };
+  } catch {
+    return {
+      cacheHit: false,
+      cacheFallback: false,
+      circuitDeferred: false,
+      githubArtifactRequests: 0,
+    };
   }
 }
 
@@ -404,9 +580,102 @@ function checkedOutcomePath(workspace, path) {
   return candidate;
 }
 
-function writeFailure(path, kind, reasonCode) {
+function writeFailure(path, kind, reasonCode, details = {}) {
   mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, `${JSON.stringify({ kind, reasonCode })}\n`, "utf8");
+  writeFileSync(path, `${JSON.stringify({ kind, reasonCode, ...details })}\n`, "utf8");
+}
+
+function githubThrottleText(value) {
+  return /api rate limit exceeded|secondary rate limit|abuse detection|http\s*429|rate limited|was submitted too quickly/i.test(
+    String(value || ""),
+  );
+}
+
+async function resolveRateLimitObservation(
+  token,
+  requestMetricsPath,
+  observationPath,
+  telemetryEnv,
+) {
+  const now = Date.now();
+  try {
+    closeSync(openSync(`${observationPath}.lookup-repository_actions.lock`, "wx"));
+  } catch {
+    return fallbackRateLimitObservation(now);
+  }
+  const status = await run(
+    "gh",
+    [
+      "api",
+      "rate_limit",
+      "--jq",
+      "{remaining:.resources.core.remaining,reset:.resources.core.reset}",
+    ],
+    { env: { ...process.env, GH_TOKEN: token, ...telemetryEnv }, capture: true, timeoutMs: 30_000 },
+  );
+  appendRequestMetric(requestMetricsPath, {
+    scope: "repository_actions",
+    category: "rate_status",
+    mode: "read",
+    outcome:
+      status.code === 0 ? "success" : githubThrottleText(status.stderr) ? "throttle" : "error",
+    repeat_revision: false,
+    count: 1,
+  });
+  let resetAt = 0;
+  if (status.code === 0) {
+    try {
+      const parsed = JSON.parse(status.stdout || "null");
+      if (Number(parsed?.remaining) <= 0 && Number.isSafeInteger(Number(parsed?.reset))) {
+        resetAt = Number(parsed.reset) * 1_000;
+      }
+    } catch {
+      // The shared circuit still uses the conservative fallback below.
+    }
+  }
+  return {
+    scope: "repository_actions",
+    observed_at: new Date(now).toISOString(),
+    retry_at: new Date(Math.max(now + 60_000, resetAt)).toISOString(),
+    provenance: resetAt ? "rate_limit_status" : "fallback",
+    authoritative: resetAt > 0,
+  };
+}
+
+function fallbackRateLimitObservation(now = Date.now()) {
+  return {
+    scope: "repository_actions",
+    observed_at: new Date(now).toISOString(),
+    retry_at: new Date(now + 60_000).toISOString(),
+    provenance: "fallback",
+    authoritative: false,
+  };
+}
+
+function appendJsonLine(path, value) {
+  mkdirSync(dirname(path), { recursive: true });
+  appendFileSync(path, `${JSON.stringify(value)}\n`, "utf8");
+}
+
+function appendRequestMetric(path, value) {
+  appendJsonLine(path, value);
+}
+
+function latestActiveRateLimitObservation(path) {
+  if (!existsSync(path)) return null;
+  let latest = null;
+  for (const line of readFileSync(path, "utf8").split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    try {
+      const value = JSON.parse(line);
+      const retryAt = Date.parse(String(value.retry_at || ""));
+      if (retryAt > Date.now() && (!latest || retryAt > Date.parse(latest.retry_at)))
+        latest = value;
+    } catch {
+      // A partial observation cannot open a circuit; the publisher outcome remains authoritative.
+    }
+  }
+  return latest;
 }
 
 function legacyTupleless(markdown) {
@@ -447,20 +716,27 @@ function positiveInteger(value, fallback) {
   return parsed;
 }
 
-function env(name) {
-  const value = process.env[name];
-  if (!value) throw new Error(`${name} is required`);
-  return value;
-}
-
 export function run(command, args, options = {}) {
   return new Promise((resolvePromise, reject) => {
     const child = spawn(command, args, {
       cwd: options.cwd,
       detached: Boolean(options.timeoutMs),
       env: options.env || process.env,
-      stdio: "inherit",
+      stdio: options.capture ? ["ignore", "pipe", "pipe"] : "inherit",
     });
+    let stdout = "";
+    let stderr = "";
+    if (options.capture) {
+      child.stdout?.setEncoding("utf8");
+      child.stderr?.setEncoding("utf8");
+      child.stdout?.on("data", (chunk) => {
+        stdout += chunk;
+      });
+      child.stderr?.on("data", (chunk) => {
+        stderr += chunk;
+        process.stderr.write(chunk);
+      });
+    }
     let timedOut = false;
     let forceTimer = null;
     const terminate = (signal) => {
@@ -481,7 +757,7 @@ export function run(command, args, options = {}) {
     child.once("exit", (code, signal) => {
       if (timer) clearTimeout(timer);
       if (forceTimer) clearTimeout(forceTimer);
-      resolvePromise({ code: code ?? 1, signal, timedOut });
+      resolvePromise({ code: code ?? 1, signal, timedOut, stdout, stderr });
     });
   });
 }
@@ -490,170 +766,9 @@ function remainingTimeout(deadline) {
   return Math.max(1, deadline - Date.now());
 }
 
-function importTimeout(deadline) {
-  const timeoutMs = deadline - Date.now();
-  if (timeoutMs < 1) throw new Error("prepared mutation object import deadline expired");
-  return timeoutMs;
-}
-
-async function runChecked(command, args, options = {}) {
-  const result = await run(command, args, options);
-  if (result.code !== 0 || result.timedOut) {
-    throw new Error(`${basename(command)} exited ${result.code}`);
-  }
-  return result;
-}
-
-async function transferGitObjects({ sourceRoot, destinationRoot, oids, timeoutMs }) {
-  await new Promise((resolvePromise, reject) => {
-    const pack = spawn(
-      "git",
-      ["-C", sourceRoot, "pack-objects", "--stdout", "--revs", "--no-reuse-object"],
-      {
-        detached: true,
-        stdio: ["pipe", "pipe", "pipe"],
-      },
-    );
-    const unpack = spawn("git", ["-C", destinationRoot, "unpack-objects", "-r"], {
-      detached: true,
-      stdio: ["pipe", "ignore", "pipe"],
-    });
-    let packError = "";
-    let unpackError = "";
-    let packCode = null;
-    let unpackCode = null;
-    let timedOut = false;
-    let forceTimer = null;
-    const terminate = (child, signal) => {
-      try {
-        if (child.pid) process.kill(-child.pid, signal);
-      } catch {
-        // The process group may already have exited between the timer and signal.
-      }
-    };
-    const fail = (error) => {
-      terminate(pack, "SIGTERM");
-      terminate(unpack, "SIGTERM");
-      reject(error);
-    };
-    pack.once("error", fail);
-    unpack.once("error", fail);
-    pack.stderr.setEncoding("utf8");
-    pack.stderr.on("data", (chunk) => (packError += chunk));
-    unpack.stderr.setEncoding("utf8");
-    unpack.stderr.on("data", (chunk) => (unpackError += chunk));
-    pack.stdout.pipe(unpack.stdin);
-    unpack.stdin.on("error", () => {
-      // A failed unpack closes the pipe; process exit status supplies the useful error.
-    });
-    pack.stdin.end(`${oids.join("\n")}\n`);
-    const timer = setTimeout(() => {
-      timedOut = true;
-      terminate(pack, "SIGTERM");
-      terminate(unpack, "SIGTERM");
-      forceTimer = setTimeout(() => {
-        terminate(pack, "SIGKILL");
-        terminate(unpack, "SIGKILL");
-      }, 5_000);
-    }, timeoutMs);
-    const complete = () => {
-      if (packCode === null || unpackCode === null) return;
-      clearTimeout(timer);
-      if (forceTimer) clearTimeout(forceTimer);
-      if (timedOut) return reject(new Error("prepared mutation object import timed out"));
-      if (packCode !== 0 || unpackCode !== 0) {
-        return reject(
-          new Error(
-            (
-              unpackError ||
-              packError ||
-              `Git object transfer exited ${packCode}/${unpackCode}`
-            ).trim(),
-          ),
-        );
-      }
-      resolvePromise();
-    };
-    pack.once("exit", (code) => {
-      packCode = code ?? 1;
-      complete();
-    });
-    unpack.once("exit", (code) => {
-      unpackCode = code ?? 1;
-      complete();
-    });
-  });
-}
-
-async function validateMutationObjects({ root, bytesByOid, deadline, boundary }) {
-  const targetOids = [...bytesByOid.keys()];
-  const output = await capture(
-    "git",
-    ["-C", root, "cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)"],
-    {
-      input: `${targetOids.join("\n")}\n`,
-      timeoutMs: importTimeout(deadline),
-    },
-  );
-  const lines = output.trim().split("\n");
-  if (lines.length !== targetOids.length) {
-    throw new Error(`Git returned incomplete ${boundary} mutation metadata`);
-  }
-  for (let index = 0; index < targetOids.length; index += 1) {
-    const targetOid = targetOids[index];
-    const match = /^([a-f0-9]{40,64}) blob ([0-9]+)$/.exec(lines[index] || "");
-    if (match?.[1] !== targetOid || Number(match[2]) !== bytesByOid.get(targetOid)) {
-      throw new Error(`prepared mutation ${boundary} object does not match ${targetOid}`);
-    }
-  }
-}
-
-async function capture(command, args, options = {}) {
-  return await new Promise((resolvePromise, reject) => {
-    let stdout = "";
-    let stderr = "";
-    let timedOut = false;
-    let forceTimer = null;
-    const child = spawn(command, args, {
-      detached: Boolean(options.timeoutMs),
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    child.stdout.setEncoding("utf8");
-    child.stdout.on("data", (chunk) => (stdout += chunk));
-    child.stderr.setEncoding("utf8");
-    child.stderr.on("data", (chunk) => (stderr += chunk));
-    child.once("error", reject);
-    const terminate = (signal) => {
-      try {
-        if (child.pid) process.kill(-child.pid, signal);
-      } catch {
-        // The process group may already have exited between the timer and signal.
-      }
-    };
-    const timer = options.timeoutMs
-      ? setTimeout(() => {
-          timedOut = true;
-          terminate("SIGTERM");
-          forceTimer = setTimeout(() => terminate("SIGKILL"), 5_000);
-        }, options.timeoutMs)
-      : null;
-    if (options.input === undefined) child.stdin.end();
-    else child.stdin.end(options.input);
-    child.once("exit", (code) => {
-      if (timer) clearTimeout(timer);
-      if (forceTimer) clearTimeout(forceTimer);
-      if (timedOut) return reject(new Error(`${basename(command)} timed out`));
-      if (code !== 0) {
-        return reject(new Error((stderr || `${basename(command)} exited ${code}`).trim()));
-      }
-      resolvePromise(stdout);
-    });
-  });
-}
-
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   if (process.argv[2] === "worker") {
-    await worker(process.argv[3], process.argv[4], process.argv[5], process.argv[6]);
+    await worker(process.argv[3], process.argv[4], process.argv[5]);
   } else {
     await controller();
   }

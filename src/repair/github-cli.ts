@@ -1,11 +1,18 @@
 import type { JsonValue } from "./json-types.js";
 import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
-import { stripAnsi } from "./comment-router-utils.js";
-import { ghCliEnv } from "./process-env.js";
+import { stripAnsi } from "./text-utils.js";
+import { ghCliEnv as ghEnv } from "./process-env.js";
 import { repoRoot } from "./paths.js";
-import { ghRetryKind, ghRetryWaitMs } from "../github-retry.js";
+import {
+  GitHubRateLimitError,
+  githubCredentialScopeForToken,
+  ghRetryKind,
+  ghRetryWaitMs,
+  type GitHubCredentialScope,
+} from "../github-retry.js";
 import { parseGhJsonWithRetry, parseGhJsonWithRetryAsync } from "../github-json.js";
+import { isPublicOpenClawReadOnlyRequest } from "../github-public-read.js";
 import { resolveCommand } from "../command.js";
 
 const execFileAsync = promisify(execFile);
@@ -14,11 +21,23 @@ export type GhRunOptions = {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   input?: string;
+  timeoutMs?: number;
 };
 
 export type GhRetryOptions = GhRunOptions & {
   attempts?: number;
 };
+
+type PublicReadFallback = {
+  appToken: string;
+  options: GhRunOptions;
+};
+
+const claimedPublicReadFallbackTokens = new Set<string>();
+
+// Preserve the dispatched credential without changing native errors or retaining tokens.
+// A later call may use a different token, and async callers can change process.env.
+const failedCommandScopes = new WeakMap<object, GitHubCredentialScope>();
 
 export function ghJson<T = JsonValue>(ghArgs: string[], options: GhRunOptions = {}): T {
   return JSON.parse(ghText(ghArgs, options) || "null") as T;
@@ -143,6 +162,7 @@ export function ghPagedLimitWithRetry<T = JsonValue>(
     } catch (error) {
       lastError = error;
       const retryKind = ghRetryKind(error);
+      if (retryKind === "throttle") throw commandRateLimitError(error);
       if (attempt >= attempts || retryKind === "none") throw error;
       sleepMs(ghRetryWaitMs(retryKind, attempt - 1));
     }
@@ -151,29 +171,56 @@ export function ghPagedLimitWithRetry<T = JsonValue>(
 }
 
 export function ghText(ghArgs: string[], options: GhRunOptions = {}): string {
-  const env = ghEnv(options.env);
+  const env = ghCommandEnv(ghArgs, options);
   const command = ghCommand(ghArgs, env);
-  const text = execFileSync(command.command, command.args, {
-    cwd: options.cwd ?? repoRoot(),
-    env,
-    encoding: "utf8",
-    input: options.input,
-    maxBuffer: 64 * 1024 * 1024,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  return stripAnsi(text).trim();
+  const scope = commandCredentialScope(ghArgs, env);
+  try {
+    const text = execFileSync(command.command, command.args, {
+      cwd: options.cwd ?? repoRoot(),
+      timeout: ghRunTimeoutMs(options, env),
+      env,
+      encoding: "utf8",
+      input: options.input,
+      maxBuffer: 64 * 1024 * 1024,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    return stripAnsi(text).trim();
+  } catch (error) {
+    if (scope && error !== null && typeof error === "object") failedCommandScopes.set(error, scope);
+    throw error;
+  }
 }
 
 export function ghTextWithRetry(ghArgs: string[], options: GhRetryOptions | number = {}): string {
   const resolved = resolveRetryOptions(options);
   const attempts = Math.max(1, resolved.attempts ?? 6);
+  let activeOptions: GhRunOptions = resolved;
+  const publicReadFallback = publicReadFallbackOptions(ghArgs, resolved);
   let lastError: unknown;
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     try {
-      return ghText(ghArgs, resolved);
+      return ghText(ghArgs, activeOptions);
     } catch (error) {
       lastError = error;
       const retryKind = ghRetryKind(error);
+      const fallback =
+        retryKind === "throttle" ? claimPublicReadFallback(publicReadFallback) : null;
+      if (retryKind === "throttle" && fallback) {
+        activeOptions = fallback;
+        try {
+          return ghText(ghArgs, fallback);
+        } catch (fallbackError) {
+          lastError = fallbackError;
+          const fallbackRetryKind = ghRetryKind(fallbackError);
+          if (fallbackRetryKind === "throttle") {
+            throw commandRateLimitError(fallbackError);
+          }
+          if (attempt >= attempts || fallbackRetryKind === "none") throw fallbackError;
+          sleepMs(ghRetryWaitMs(fallbackRetryKind, attempt - 1));
+          continue;
+        }
+      }
+      if (retryKind === "throttle") throw commandRateLimitError(error);
       if (attempt >= attempts || retryKind === "none") throw error;
       sleepMs(ghRetryWaitMs(retryKind, attempt - 1));
     }
@@ -187,13 +234,33 @@ export async function ghTextWithRetryAsync(
 ): Promise<string> {
   const resolved = resolveRetryOptions(options);
   const attempts = Math.max(1, resolved.attempts ?? 6);
+  let activeOptions: GhRunOptions = resolved;
+  const publicReadFallback = publicReadFallbackOptions(ghArgs, resolved);
   let lastError: unknown;
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     try {
-      return await ghTextAsync(ghArgs, resolved);
+      return await ghTextAsync(ghArgs, activeOptions);
     } catch (error) {
       lastError = error;
       const retryKind = ghRetryKind(error);
+      const fallback =
+        retryKind === "throttle" ? claimPublicReadFallback(publicReadFallback) : null;
+      if (retryKind === "throttle" && fallback) {
+        activeOptions = fallback;
+        try {
+          return await ghTextAsync(ghArgs, fallback);
+        } catch (fallbackError) {
+          lastError = fallbackError;
+          const fallbackRetryKind = ghRetryKind(fallbackError);
+          if (fallbackRetryKind === "throttle") {
+            throw commandRateLimitError(fallbackError);
+          }
+          if (attempt >= attempts || fallbackRetryKind === "none") throw fallbackError;
+          await sleepAsync(ghRetryWaitMs(fallbackRetryKind, attempt - 1));
+          continue;
+        }
+      }
+      if (retryKind === "throttle") throw commandRateLimitError(error);
       if (attempt >= attempts || retryKind === "none") throw error;
       await sleepAsync(ghRetryWaitMs(retryKind, attempt - 1));
     }
@@ -203,22 +270,21 @@ export async function ghTextWithRetryAsync(
 
 export async function ghTextAsync(ghArgs: string[], options: GhRunOptions = {}): Promise<string> {
   if (options.input !== undefined) return ghText(ghArgs, options);
-  const env = ghEnv(options.env);
+  const env = ghCommandEnv(ghArgs, options);
   const command = ghCommand(ghArgs, env);
-  const { stdout } = await execFileAsync(command.command, command.args, {
-    cwd: options.cwd ?? repoRoot(),
-    env,
-    encoding: "utf8",
-    maxBuffer: 64 * 1024 * 1024,
-  });
-  return stripAnsi(String(stdout)).trim();
-}
-
-export function ghBestEffort(ghArgs: string[], options: GhRunOptions = {}): void {
+  const scope = commandCredentialScope(ghArgs, env);
   try {
-    ghText(ghArgs, options);
-  } catch {
-    // Helpful metadata should not block the primary command path.
+    const { stdout } = await execFileAsync(command.command, command.args, {
+      cwd: options.cwd ?? repoRoot(),
+      timeout: ghRunTimeoutMs(options, env),
+      env,
+      encoding: "utf8",
+      maxBuffer: 64 * 1024 * 1024,
+    });
+    return stripAnsi(String(stdout)).trim();
+  } catch (error) {
+    if (scope && error !== null && typeof error === "object") failedCommandScopes.set(error, scope);
+    throw error;
   }
 }
 
@@ -238,6 +304,7 @@ export function ghSpawn(ghArgs: string[], options: GhRunOptions = {}) {
   const command = ghCommand(ghArgs, env);
   return spawnSync(command.command, command.args, {
     cwd: options.cwd ?? repoRoot(),
+    timeout: ghRunTimeoutMs(options, env),
     encoding: "utf8",
     env,
     input: options.input,
@@ -245,8 +312,81 @@ export function ghSpawn(ghArgs: string[], options: GhRunOptions = {}) {
   });
 }
 
-export function ghEnv(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
-  return ghCliEnv(overrides);
+function commandCredentialScope(
+  ghArgs: readonly string[],
+  env: NodeJS.ProcessEnv,
+): GitHubCredentialScope | undefined {
+  // Native gh resolves alternate hosts and high-level repo commands itself.
+  // Preserve legacy attribution where the GitHub.com token pair is not established.
+  if (
+    ghArgs[0] !== "api" ||
+    (env.GH_HOST && env.GH_HOST.toLowerCase() !== "github.com") ||
+    ghArgs.some(
+      (arg) => arg === "--hostname" || arg.startsWith("--hostname=") || /^https?:\/\//i.test(arg),
+    )
+  ) {
+    return undefined;
+  }
+  return githubCredentialScopeForToken(
+    (env.GH_TOKEN || env.GITHUB_TOKEN || "").trim(),
+    process.env,
+  );
+}
+
+function commandRateLimitError(cause: unknown): GitHubRateLimitError {
+  const scope =
+    cause !== null && typeof cause === "object" ? failedCommandScopes.get(cause) : undefined;
+  return new GitHubRateLimitError(cause, Date.now(), scope ? { scope } : {});
+}
+
+function ghCommandEnv(ghArgs: readonly string[], options: GhRunOptions): NodeJS.ProcessEnv {
+  const overrides = options.env ?? {};
+  const env = ghEnv(overrides);
+  const publicToken = publicReadToken(ghArgs, options, env);
+  if (!publicToken) return env;
+  return ghEnv({ ...overrides, GH_TOKEN: publicToken });
+}
+
+function publicReadToken(
+  ghArgs: readonly string[],
+  options: GhRunOptions,
+  env = ghEnv(options.env ?? {}),
+): string | null {
+  const overrides = options.env ?? {};
+  const publicToken = process.env.CLAWSWEEPER_PUBLIC_GH_TOKEN?.trim();
+  if (
+    !publicToken ||
+    options.input !== undefined ||
+    Object.hasOwn(overrides, "GH_TOKEN") ||
+    Object.hasOwn(overrides, "GITHUB_TOKEN") ||
+    (env.GH_HOST && env.GH_HOST.toLowerCase() !== "github.com") ||
+    !isPublicOpenClawReadOnlyRequest(ghArgs)
+  ) {
+    return null;
+  }
+  return publicToken;
+}
+
+function publicReadFallbackOptions(
+  ghArgs: readonly string[],
+  options: GhRunOptions,
+): PublicReadFallback | null {
+  const overrides = options.env ?? {};
+  const publicToken = publicReadToken(ghArgs, options);
+  const appToken = process.env.GH_TOKEN?.trim();
+  if (!publicToken || !appToken || publicToken === appToken) {
+    return null;
+  }
+  return {
+    appToken,
+    options: { ...options, env: { ...overrides, GH_TOKEN: appToken } },
+  };
+}
+
+function claimPublicReadFallback(fallback: PublicReadFallback | null): GhRunOptions | null {
+  if (!fallback || claimedPublicReadFallbackTokens.has(fallback.appToken)) return null;
+  claimedPublicReadFallbackTokens.add(fallback.appToken);
+  return fallback.options;
 }
 
 export function ghErrorText(error: unknown): string {
@@ -275,6 +415,26 @@ export function ghStdoutFromError(error: unknown): string {
   return stripAnsi(
     bufferLikeToString(commandError.stdout ?? commandError.output?.[1] ?? ""),
   ).trim();
+}
+
+function ghRunTimeoutMs(options: GhRunOptions, env: NodeJS.ProcessEnv): number {
+  if (
+    options.timeoutMs !== undefined &&
+    Number.isFinite(options.timeoutMs) &&
+    options.timeoutMs > 0
+  ) {
+    return Math.max(1, Math.floor(options.timeoutMs));
+  }
+  return githubCommandTimeoutMs(env);
+}
+
+export function githubCommandTimeoutMs(env: NodeJS.ProcessEnv, fallbackMs = 120_000): number {
+  const configured = Number(
+    env.CLAWSWEEPER_GH_COMMAND_TIMEOUT_MS ?? env.CLAWSWEEPER_NETWORK_COMMAND_TIMEOUT_MS,
+  );
+  return Number.isFinite(configured) && configured > 0
+    ? Math.max(30_000, Math.floor(configured))
+    : fallbackMs;
 }
 
 function resolveRetryOptions(options: GhRetryOptions | number): GhRetryOptions {

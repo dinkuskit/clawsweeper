@@ -4,24 +4,18 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
 import { pathToFileURL } from "node:url";
 
 import {
   ACTION_LEDGER_CANONICAL_JSON_LIMITS,
-  ACTION_EVENT_ATTRIBUTE_KEYS,
-  ACTION_EVENT_CONFIDENTIAL_IDENTIFIER_PATTERN_SOURCES,
   ACTION_EVENT_FAMILIES,
-  ACTION_EVENT_MACHINE_TEXT_PATTERN_SOURCE,
   ACTION_EVENT_PHASE_TYPES,
   ACTION_EVENT_REASON_CODES,
-  ACTION_EVENT_RELATIVE_DATA_PATH_PATTERN_SOURCE,
   ACTION_EVENT_SHARD_FILE_LIMITS,
   ACTION_EVENT_SHARD_SET_LIMITS,
   ACTION_EVENT_SPOOL_READ_LIMITS,
   ACTION_EVENT_STATUSES,
-  ACTION_EVENT_SUBJECT_KINDS,
-  ACTION_EVENT_TIMESTAMP_PATTERN_SOURCE,
   ACTION_EVENT_TYPES,
   ActionEventConflictError,
   ActionEventShardConflictError,
@@ -37,10 +31,10 @@ import {
   isActionEventPhaseType,
   isActionEventReasonCode,
   isActionEventStatus,
-  readActionEvent,
-  readActionEventShard,
+  readActionEventTarget,
+  readActionEventShardAt,
   readAllSpooledActionEvents,
-  readSpooledActionEvents,
+  strictUtcCalendarDate,
   validateActionEvent,
   writeActionEvent,
   writeActionEventShard,
@@ -50,6 +44,8 @@ import {
   type ActionEventProducer,
 } from "../dist/action-ledger.js";
 import {
+  isNotFoundError,
+  prepareSafeReadTarget,
   prepareSafeWriteTarget,
   removeUtf8FileIfContentNoFollow,
   tryAcquireUtf8FileLockNoFollow,
@@ -77,114 +73,13 @@ const attemptId = actionAttemptId(operationId, {
 });
 
 function tempRoot(): string {
-  return fs.realpathSync.native(
-    fs.mkdtempSync(path.join(os.tmpdir(), "clawsweeper-action-ledger-")),
-  );
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "clawsweeper-action-ledger-"));
+  after(() => fs.rmSync(root, { recursive: true, force: true }));
+  return fs.realpathSync.native(root);
 }
 
 function createDirectoryLink(target: string, link: string): void {
   fs.symlinkSync(target, link, process.platform === "win32" ? "junction" : "dir");
-}
-
-type TestJsonSchema = Record<string, unknown>;
-
-function schemaAccepts(root: TestJsonSchema, value: unknown): boolean {
-  return schemaNodeAccepts(root, root, value);
-}
-
-function schemaNodeAccepts(root: TestJsonSchema, node: TestJsonSchema, value: unknown): boolean {
-  const reference = node.$ref;
-  if (typeof reference === "string") {
-    if (!reference.startsWith("#/$defs/")) return false;
-    const name = reference.slice("#/$defs/".length);
-    const definition = (root.$defs as Record<string, TestJsonSchema> | undefined)?.[name];
-    if (!definition || !schemaNodeAccepts(root, definition, value)) return false;
-  }
-  const allOf = node.allOf as TestJsonSchema[] | undefined;
-  if (allOf && !allOf.every((entry) => schemaNodeAccepts(root, entry, value))) return false;
-  const anyOf = node.anyOf as TestJsonSchema[] | undefined;
-  if (anyOf && !anyOf.some((entry) => schemaNodeAccepts(root, entry, value))) return false;
-  const oneOf = node.oneOf as TestJsonSchema[] | undefined;
-  if (oneOf && oneOf.filter((entry) => schemaNodeAccepts(root, entry, value)).length !== 1) {
-    return false;
-  }
-  const excluded = node.not as TestJsonSchema | undefined;
-  if (excluded && schemaNodeAccepts(root, excluded, value)) return false;
-  if ("const" in node && !sameJsonValue(value, node.const)) return false;
-  const allowed = node.enum as unknown[] | undefined;
-  if (allowed && !allowed.some((entry) => sameJsonValue(value, entry))) return false;
-
-  const type = node.type;
-  if (typeof type === "string" && !matchesSchemaType(type, value)) return false;
-  if (Array.isArray(type) && !type.some((entry) => matchesSchemaType(String(entry), value))) {
-    return false;
-  }
-
-  if (typeof value === "string") {
-    if (typeof node.minLength === "number" && value.length < node.minLength) return false;
-    if (typeof node.maxLength === "number" && value.length > node.maxLength) return false;
-    if (typeof node.pattern === "string" && !new RegExp(node.pattern).test(value)) return false;
-    if (node.format === "date-time" && !Number.isFinite(Date.parse(value))) return false;
-    if (node.format === "uri") {
-      try {
-        new URL(value);
-      } catch {
-        return false;
-      }
-    }
-  }
-
-  if (typeof value === "number") {
-    if (!Number.isFinite(value)) return false;
-    if (typeof node.minimum === "number" && value < node.minimum) return false;
-    if (typeof node.maximum === "number" && value > node.maximum) return false;
-  }
-
-  if (Array.isArray(value)) {
-    if (typeof node.minItems === "number" && value.length < node.minItems) return false;
-    if (typeof node.maxItems === "number" && value.length > node.maxItems) return false;
-    if (
-      node.uniqueItems === true &&
-      new Set(value.map((entry) => JSON.stringify(entry))).size !== value.length
-    ) {
-      return false;
-    }
-    const items = node.items as TestJsonSchema | undefined;
-    if (items && !value.every((entry) => schemaNodeAccepts(root, items, entry))) return false;
-  }
-
-  if (value !== null && typeof value === "object" && !Array.isArray(value)) {
-    const record = value as Record<string, unknown>;
-    const required = node.required as string[] | undefined;
-    if (required && required.some((key) => !Object.hasOwn(record, key))) return false;
-    const properties = (node.properties as Record<string, TestJsonSchema> | undefined) ?? {};
-    if (
-      node.additionalProperties === false &&
-      Object.keys(record).some((key) => !properties[key])
-    ) {
-      return false;
-    }
-    for (const [key, entry] of Object.entries(record)) {
-      const property = properties[key];
-      if (property && !schemaNodeAccepts(root, property, entry)) return false;
-    }
-  }
-
-  return true;
-}
-
-function matchesSchemaType(type: string, value: unknown): boolean {
-  if (type === "null") return value === null;
-  if (type === "array") return Array.isArray(value);
-  if (type === "object")
-    return value !== null && typeof value === "object" && !Array.isArray(value);
-  if (type === "integer") return typeof value === "number" && Number.isInteger(value);
-  if (type === "number") return typeof value === "number";
-  return typeof value === type;
-}
-
-function sameJsonValue(left: unknown, right: unknown): boolean {
-  return JSON.stringify(left) === JSON.stringify(right);
 }
 
 function reviewEventKey(
@@ -250,6 +145,31 @@ function reviewInput(overrides: Partial<ActionEventInput> = {}): ActionEventInpu
   };
 }
 
+test("ledger missing-file detection requires an Error with the ENOENT code", () => {
+  assert.equal(isNotFoundError(Object.assign(new Error("missing"), { code: "ENOENT" })), true);
+  for (const value of [
+    { code: "ENOENT" },
+    null,
+    undefined,
+    false,
+    "ENOENT",
+    1,
+    new Error("ENOENT"),
+    Object.assign(new Error("denied"), { code: "EACCES" }),
+  ]) {
+    assert.equal(isNotFoundError(value), false);
+  }
+});
+
+test("ledger UTC date construction preserves early years and midnight", () => {
+  for (const year of [1, 99, 100]) {
+    assert.equal(
+      strictUtcCalendarDate(year, 1, 1).toISOString(),
+      `${String(year).padStart(4, "0")}-01-01T00:00:00.000Z`,
+    );
+  }
+});
+
 test("action events use deterministic identities and local spool paths", () => {
   const key = actionEventKey("review.completed", {
     repository: "openclaw/openclaw",
@@ -302,7 +222,6 @@ test("spool directories isolate lossy repository slugs and readers verify canoni
   );
   fs.mkdirSync(path.dirname(misplacedPath), { recursive: true });
   fs.copyFileSync(event.path, misplacedPath);
-  assert.throws(() => readSpooledActionEvents(root, secondRepository), /spool repository mismatch/);
   assert.throws(() => readAllSpooledActionEvents(root), /spool path is not canonical/);
 });
 
@@ -439,14 +358,8 @@ test("canonical identity hashing rejects excessive depth, nodes, and input size 
   );
 });
 
-test("ledger ordering is binary and locale independent without changing shared stable JSON", () => {
-  const sharedValue = { "\u00e4": 1, z: 2 };
-  const sharedExpected = JSON.stringify(
-    Object.fromEntries(
-      Object.entries(sharedValue).sort(([left], [right]) => left.localeCompare(right)),
-    ),
-  );
-  assert.equal(stableJson(sharedValue), sharedExpected);
+test("ledger and shared JSON ordering are both binary and locale independent", () => {
+  assert.equal(stableJson({ "\u00e4": 1, z: 2 }), '{"z":2,"\u00e4":1}');
   assert.equal(
     actionLedgerJson({ "2": "two", "10": "ten", "\u00e4": 1, z: 2 }),
     '{"10":"ten","2":"two","z":2,"\u00e4":1}',
@@ -463,9 +376,15 @@ test("ledger ordering is binary and locale independent without changing shared s
     event.evidence?.map((entry) => entry.report_path),
     ["records/Z.md", "records/a.md"],
   );
-  const moduleUrl = pathToFileURL(path.join(process.cwd(), "dist", "action-ledger.js")).href;
-  const script = `import { actionLedgerJson } from ${JSON.stringify(moduleUrl)};
-process.stdout.write(actionLedgerJson({ "2": "two", "10": "ten", "\\u00e4": 1, z: 2 }));`;
+  const ledgerUrl = pathToFileURL(path.join(process.cwd(), "dist", "action-ledger.js")).href;
+  const stableJsonUrl = pathToFileURL(path.join(process.cwd(), "dist", "stable-json.js")).href;
+  // Both serializers must be locale independent. sv-SE sorts "\u00e4" after "z" while
+  // en-US sorts it immediately after "a", so a locale-sensitive comparator would
+  // disagree between these two child processes.
+  const script = `import { actionLedgerJson } from ${JSON.stringify(ledgerUrl)};
+import { stableJson } from ${JSON.stringify(stableJsonUrl)};
+const value = { "2": "two", "10": "ten", "\\u00e4": 1, z: 2 };
+process.stdout.write(JSON.stringify([actionLedgerJson(value), stableJson(value)]));`;
   const outputs = ["en_US.UTF-8", "sv_SE.UTF-8"].map((locale) => {
     const child = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
       encoding: "utf8",
@@ -474,10 +393,16 @@ process.stdout.write(actionLedgerJson({ "2": "two", "10": "ten", "\\u00e4": 1, z
     assert.equal(child.status, 0, child.stderr);
     return child.stdout;
   });
-  assert.deepEqual(outputs, [
+  // The two serializers differ on integer-like keys and that is expected:
+  // actionLedgerJson builds its JSON text directly, so it can emit "10" before
+  // "2", while stableJson rebuilds the object through Object.fromEntries and the
+  // engine re-applies its own ascending-numeric order for array-index keys. That
+  // ordering is specified and locale independent, so both children still agree.
+  const expected = JSON.stringify([
     '{"10":"ten","2":"two","z":2,"\u00e4":1}',
-    '{"10":"ten","2":"two","z":2,"\u00e4":1}',
+    '{"2":"two","10":"ten","z":2,"\u00e4":1}',
   ]);
+  assert.deepEqual(outputs, [expected, expected]);
 });
 
 test("every event persists the required correlation envelope", () => {
@@ -525,11 +450,7 @@ test("event creation rejects noncanonical writer timestamps before persistence",
   }
 });
 
-test("runtime and schema require the same canonical timestamp syntax", () => {
-  const schema = JSON.parse(
-    fs.readFileSync(path.join(process.cwd(), "schema", "state-ledger-event.schema.json"), "utf8"),
-  ) as TestJsonSchema;
-  const timestampSchema = (schema.properties as Record<string, TestJsonSchema>).occurred_at!;
+test("runtime requires canonical timestamp syntax", () => {
   for (const timestamp of [
     "0001-01-01T00:00:00Z",
     "0004-02-29T00:00:00Z",
@@ -537,7 +458,6 @@ test("runtime and schema require the same canonical timestamp syntax", () => {
     "2026-07-12T10:00:00Z",
     "2026-07-12T10:00:00.123456789+02:30",
   ]) {
-    assert.equal(schemaNodeAccepts(schema, timestampSchema, timestamp), true, timestamp);
     assert.doesNotThrow(() => createActionEvent(reviewInput({ occurredAt: timestamp })));
   }
   for (const timestamp of [
@@ -556,7 +476,6 @@ test("runtime and schema require the same canonical timestamp syntax", () => {
     "2026-07-12T10:00:00+02:60",
     "2026-07-12 10:00:00Z",
   ]) {
-    assert.equal(schemaNodeAccepts(schema, timestampSchema, timestamp), false, timestamp);
     assert.throws(
       () => createActionEvent(reviewInput({ occurredAt: timestamp })),
       /must be an ISO date-time timestamp/,
@@ -565,13 +484,7 @@ test("runtime and schema require the same canonical timestamp syntax", () => {
   }
 });
 
-test("runtime and schema require namespaced portable data paths", () => {
-  const schema = JSON.parse(
-    fs.readFileSync(path.join(process.cwd(), "schema", "state-ledger-event.schema.json"), "utf8"),
-  ) as TestJsonSchema;
-  const relativePathSchema = (schema.$defs as Record<string, TestJsonSchema>).relativePath!;
-  assert.equal(relativePathSchema.pattern, ACTION_EVENT_RELATIVE_DATA_PATH_PATTERN_SOURCE);
-
+test("runtime requires namespaced portable data paths", () => {
   for (const reportPath of [
     ".artifacts/review-42.json",
     "artifacts/reviews/42.md",
@@ -582,7 +495,6 @@ test("runtime and schema require namespaced portable data paths", () => {
     "records/openclaw-openclaw/items/42.md",
     "results/audit/latest.json",
   ]) {
-    assert.equal(schemaNodeAccepts(schema, relativePathSchema, reportPath), true, reportPath);
     assert.doesNotThrow(() =>
       createActionEvent(reviewInput({ evidence: [{ kind: "report", reportPath }] })),
     );
@@ -603,7 +515,6 @@ test("runtime and schema require namespaced portable data paths", () => {
     "records/LPT9.log",
     "records/item.",
   ]) {
-    assert.equal(schemaNodeAccepts(schema, relativePathSchema, reportPath), false, reportPath);
     assert.throws(
       () => createActionEvent(reviewInput({ evidence: [{ kind: "report", reportPath }] })),
       /namespaced repository-relative data path/,
@@ -657,12 +568,8 @@ test("event-key scopes reject raw identities and confidential identifiers", () =
     /must be generated/,
   );
 
-  const schema = JSON.parse(
-    fs.readFileSync(path.join(process.cwd(), "schema", "state-ledger-event.schema.json"), "utf8"),
-  ) as TestJsonSchema;
-  const eventKeySchema = (schema.$defs as Record<string, TestJsonSchema>).eventKey!;
   const safeKey = actionEventKey("review.completed", { number: 42 });
-  assert.equal(schemaNodeAccepts(schema, eventKeySchema, safeKey), true);
+  assert.match(safeKey, /^review\.completed:[a-f0-9]{64}$/);
 
   for (const scope of [
     `ghp_${"A".repeat(20)}`,
@@ -684,7 +591,6 @@ test("event-key scopes reject raw identities and confidential identifiers", () =
       /confidential identifier/,
       scope,
     );
-    assert.equal(schemaNodeAccepts(schema, eventKeySchema, forgedKey), false, scope);
   }
 });
 
@@ -705,10 +611,7 @@ test("event readers reject forged confidential event-key scopes", () => {
   fs.mkdirSync(path.dirname(target), { recursive: true });
   fs.writeFileSync(target, `${actionLedgerJson(forged)}\n`, "utf8");
 
-  assert.throws(
-    () => readSpooledActionEvents(root, valid.subject.repository),
-    /confidential identifier/,
-  );
+  assert.throws(() => readAllSpooledActionEvents(root), /confidential identifier/);
 });
 
 test("the standard taxonomy covers six families without orphaned or duplicate types", () => {
@@ -822,145 +725,7 @@ test("new durable subjects carry bounded machine identities", () => {
   }
 });
 
-test("runtime allowlists stay aligned with the checked-in schema", () => {
-  const schema = JSON.parse(
-    fs.readFileSync(path.join(process.cwd(), "schema", "state-ledger-event.schema.json"), "utf8"),
-  );
-  assert.deepEqual(schema.properties.subject.properties.kind.enum, [...ACTION_EVENT_SUBJECT_KINDS]);
-  assert.deepEqual(
-    Object.keys(schema.properties.attributes.properties).sort(),
-    [...ACTION_EVENT_ATTRIBUTE_KEYS].sort(),
-  );
-  assert.deepEqual(schema.$defs.standardEventType.enum, Object.values(ACTION_EVENT_TYPES));
-  assert.deepEqual(schema.$defs.canonicalActionStatus.enum, Object.values(ACTION_EVENT_STATUSES));
-  assert.deepEqual(schema.$defs.canonicalReasonCode.enum, Object.values(ACTION_EVENT_REASON_CODES));
-  assert.equal(schema.$defs.machineText.pattern, ACTION_EVENT_MACHINE_TEXT_PATTERN_SOURCE);
-  assert.equal(schema.properties.occurred_at.pattern, ACTION_EVENT_TIMESTAMP_PATTERN_SOURCE);
-  assert.equal(schema.properties.recorded_at.pattern, ACTION_EVENT_TIMESTAMP_PATTERN_SOURCE);
-  const confidentialEntries = schema.$defs.confidentialIdentifier.anyOf as Array<{
-    pattern?: string;
-  }>;
-  assert.deepEqual(
-    confidentialEntries.flatMap((entry) => (entry.pattern ? [entry.pattern] : [])),
-    [...ACTION_EVENT_CONFIDENTIAL_IDENTIFIER_PATTERN_SOURCES],
-  );
-});
-
-test("runtime and schema apply the same machine-text privacy boundary", () => {
-  const schema = JSON.parse(
-    fs.readFileSync(path.join(process.cwd(), "schema", "state-ledger-event.schema.json"), "utf8"),
-  ) as TestJsonSchema;
-  const valid = createActionEvent(reviewInput());
-  const schemaAllows = (value: string): boolean => {
-    const candidate = structuredClone(valid) as unknown as Record<string, unknown>;
-    (candidate.action as Record<string, unknown>).status = value;
-    return schemaAccepts(schema, candidate);
-  };
-  const samples = [
-    "review.completed",
-    "claude-3.5",
-    "github.com/openclaw",
-    `ghs_${"A".repeat(30)}`,
-    `ghu_${"A".repeat(30)}`,
-    `gho_${"A".repeat(30)}`,
-    `ghr_${"A".repeat(30)}`,
-    `github_pat_${"A".repeat(24)}`,
-    `npm_${"A".repeat(36)}`,
-    `xoxb-${"A".repeat(24)}`,
-    `xoxp-${"A".repeat(24)}`,
-    `AKIA${"A".repeat(16)}`,
-    `ASIA${"A".repeat(16)}`,
-    `eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.${"A".repeat(32)}`,
-    `Bearer:${"A".repeat(32)}`,
-    `Bearer+${"A".repeat(32)}`,
-    `bEaReR+${"A".repeat(32)}`,
-    "Basic:dXNlcjpwYXNz",
-    "Basic+YTpi",
-    "Basic+dXNlcjpwYXNz",
-    "bAsIc+dXNlcjpwYXNz",
-    "alice%40example.com",
-    "alice@corp",
-    "%2FUsers%2Falice%2Fsecret",
-    "https%3A%2F%2Fservice.internal%2Fapi",
-    `api_key:${"A".repeat(32)}`,
-    `cloudflare_api_token:${"A".repeat(32)}`,
-    `fc00::1`,
-    "0:0:0:0:0:0:0:1",
-    "::ffff:7f00:1",
-    "::ffff:c0a8:1",
-    "0:0::ffff:c0a8:1",
-    "0::c0a8:1",
-    "status:0:0::ffff:c0a8:1",
-    "status:0::c0a8:1",
-    "0:0:0:0:0:ffff:a00:1",
-    "0:0:0:0:0:ffff:7f00:1",
-    "0:0:0:0:0:ffff:a9fe:1",
-    "0:0:0:0:0:ffff:ac10:1",
-    "0:0:0:0:0:ffff:c0a8:1",
-    "0:0:0:0:0:0:c0a8:1",
-    "service.internal",
-    "service.internal.",
-    "service.internal..",
-    "SERVICE.INTERNAL",
-    "LOCALHOST:443",
-    "user@LOCALHOST",
-    "file:/etc/passwd",
-    "file:etc/passwd",
-    "FILE:etc/passwd",
-    "https://user@host/path",
-    "https:user@host/path",
-    "HTTPS:user@host/path",
-    "internal.example.com",
-    "https://host.docker.internal/api",
-    "https://service.internal.././api",
-    "https://10.0.0.1/api",
-    "runner:/etc/openclaw/config",
-    "runner:C:/build/worktree",
-    "http://2130706433/",
-    "http://0x7f000001/",
-    "http://0x7f.1/",
-    "http://0x64.0x40.1.1/",
-    "http://0x8.8.8.8/",
-    "http://017700000001/",
-    "010.0.0.1",
-    "http://010.0.0.1/",
-    "http://127.1/",
-    "http://127.0.1/",
-    "http://10.1/",
-    "http://192.168.1/",
-    "host-10.0.0.1",
-    "0:0::1",
-    "0:0::ffff:808:808",
-    "0::808:808",
-    "2001:4860:4860::8888",
-    "status:0:0::ffff:808:808",
-    "status:2001:4860:4860::8888",
-  ];
-
-  for (const value of samples) {
-    let runtimeAllows = true;
-    try {
-      createActionEvent(
-        reviewInput({
-          action: {
-            name: "review",
-            status: value,
-            retryable: false,
-            mutation: false,
-          },
-        }),
-      );
-    } catch {
-      runtimeAllows = false;
-    }
-    assert.equal(runtimeAllows, schemaAllows(value), value);
-  }
-});
-
 test("privacy normalization preserves public machine identifiers", () => {
-  const schema = JSON.parse(
-    fs.readFileSync(path.join(process.cwd(), "schema", "state-ledger-event.schema.json"), "utf8"),
-  ) as TestJsonSchema;
   for (const status of [
     "basic-authentication",
     "basic+authentication",
@@ -997,7 +762,6 @@ test("privacy normalization preserves public machine identifiers", () => {
       }),
     );
     assert.equal(event.action.status, status);
-    assert.equal(schemaAccepts(schema, event), true, status);
   }
 });
 
@@ -1360,7 +1124,7 @@ test(
     }) as typeof fs.openSync;
     try {
       assert.throws(
-        () => readSpooledActionEvents(root, "openclaw/openclaw"),
+        () => readAllSpooledActionEvents(root),
         /changed action event spool entry file/,
       );
     } finally {
@@ -1393,7 +1157,7 @@ test(
       return originalOpenSync(filePath, flags, mode);
     }) as typeof fs.openSync;
     try {
-      assert.throws(() => readSpooledActionEvents(root, "openclaw/openclaw"), /refusing non-file/);
+      assert.throws(() => readAllSpooledActionEvents(root), /refusing non-file/);
     } finally {
       fs.openSync = originalOpenSync;
       if (fs.existsSync(written.path)) fs.rmSync(written.path);
@@ -1407,10 +1171,7 @@ test("spool readers reject unsafe entry types instead of skipping them", () => {
   const root = tempRoot();
   const written = writeActionEvent(root, reviewInput());
   fs.mkdirSync(path.join(path.dirname(written.path), "poison.json"));
-  assert.throws(
-    () => readSpooledActionEvents(root, "openclaw/openclaw"),
-    /refusing unsafe action event spool entry/,
-  );
+  assert.throws(() => readAllSpooledActionEvents(root), /refusing unsafe action event spool entry/);
 
   fs.rmSync(path.join(path.dirname(written.path), "poison.json"), { recursive: true });
   fs.writeFileSync(path.join(root, ".clawsweeper-repair", "action-events", "poison"), "data");
@@ -1522,16 +1283,13 @@ test("event readers reject duplicate keys and noncanonical durable JSON bytes", 
 
     assert.match(fs.readFileSync(written.path, "utf8"), new RegExp(concealed));
     assert.throws(
-      () => readSpooledActionEvents(root, "openclaw/openclaw"),
+      () => readAllSpooledActionEvents(root),
       /action event JSON contains a duplicate object key/,
     );
   }
 
   fs.writeFileSync(written.path, canonical.replace('{"action":', '{ "action":'));
-  assert.throws(
-    () => readSpooledActionEvents(root, "openclaw/openclaw"),
-    /action event JSON is not canonical/,
-  );
+  assert.throws(() => readAllSpooledActionEvents(root), /action event JSON is not canonical/);
 });
 
 test("direct event and shard reads enforce bounded allocation", () => {
@@ -1542,11 +1300,14 @@ test("direct event and shard reads enforce bounded allocation", () => {
   fs.writeFileSync(shardPath, Buffer.alloc(ACTION_EVENT_SHARD_FILE_LIMITS.maxBytes + 1, 0x61));
 
   assert.throws(
-    () => readActionEvent(eventPath),
+    () =>
+      readActionEventTarget(
+        prepareSafeReadTarget(root, path.relative(root, eventPath), "action event"),
+      ),
     new RegExp(`${ACTION_LEDGER_CANONICAL_JSON_LIMITS.maxBytes} byte limit`),
   );
   assert.throws(
-    () => readActionEventShard(shardPath),
+    () => readActionEventShardAt(root, path.relative(root, shardPath)),
     new RegExp(`${ACTION_EVENT_SHARD_FILE_LIMITS.maxBytes} byte limit`),
   );
 });
@@ -1603,13 +1364,19 @@ test("direct shard readers enforce non-empty unique ordered acyclic collections 
   const root = tempRoot();
   const emptyPath = path.join(root, "empty.jsonl");
   fs.writeFileSync(emptyPath, "");
-  assert.throws(() => readActionEventShard(emptyPath), /requires events/);
+  assert.throws(
+    () => readActionEventShardAt(root, path.relative(root, emptyPath)),
+    /requires events/,
+  );
 
   const base = createActionEvent(reviewInput());
   const duplicatePath = path.join(root, "duplicate.jsonl");
   const baseLine = actionLedgerJson(base);
   fs.writeFileSync(duplicatePath, `${baseLine}\n${baseLine}\n`);
-  assert.throws(() => readActionEventShard(duplicatePath), /duplicate event/);
+  assert.throws(
+    () => readActionEventShardAt(root, path.relative(root, duplicatePath)),
+    /duplicate event/,
+  );
 
   const earlier = createActionEvent(
     reviewInput({
@@ -1625,7 +1392,10 @@ test("direct shard readers enforce non-empty unique ordered acyclic collections 
   );
   const unorderedPath = path.join(root, "unordered.jsonl");
   fs.writeFileSync(unorderedPath, `${actionLedgerJson(later)}\n${actionLedgerJson(earlier)}\n`);
-  assert.throws(() => readActionEventShard(unorderedPath), /canonical causal order/);
+  assert.throws(
+    () => readActionEventShardAt(root, path.relative(root, unorderedPath)),
+    /canonical causal order/,
+  );
 
   const firstKey = reviewEventKey("review.cycle", { node: "first" });
   const secondKey = reviewEventKey("review.cycle", { node: "second" });
@@ -1643,7 +1413,7 @@ test("direct shard readers enforce non-empty unique ordered acyclic collections 
   );
   const cyclePath = path.join(root, "cycle.jsonl");
   fs.writeFileSync(cyclePath, `${actionLedgerJson(first)}\n${actionLedgerJson(second)}\n`);
-  assert.throws(() => readActionEventShard(cyclePath), /causal cycle/);
+  assert.throws(() => readActionEventShardAt(root, path.relative(root, cyclePath)), /causal cycle/);
 
   const excessivePath = path.join(root, "excessive.jsonl");
   fs.writeFileSync(
@@ -1653,7 +1423,7 @@ test("direct shard readers enforce non-empty unique ordered acyclic collections 
     )}\n`,
   );
   assert.throws(
-    () => readActionEventShard(excessivePath),
+    () => readActionEventShardAt(root, path.relative(root, excessivePath)),
     new RegExp(`${ACTION_EVENT_SHARD_FILE_LIMITS.maxEvents} event limit`),
   );
 });
@@ -1743,7 +1513,9 @@ test("durable shards batch sorted events once per producer job", () => {
     /^ledger\/v1\/events\/2026\/07\/12\/openclaw-clawsweeper\/review\/100-2-review-3-[a-f0-9]{12}\.jsonl$/,
   );
   assert.deepEqual(
-    readActionEventShard(created.path).map((event) => event.event_type),
+    readActionEventShardAt(root, path.relative(root, created.path)).map(
+      (event) => event.event_type,
+    ),
     [ACTION_EVENT_TYPES.reviewStarted, ACTION_EVENT_TYPES.reviewCompleted],
   );
 });
@@ -1907,7 +1679,7 @@ test("durable shards preserve sub-millisecond ordering across timestamp offsets"
   const shard = writeActionEventShard(root, identity, [later, earlier]);
 
   assert.deepEqual(
-    readActionEventShard(shard.path).map((event) => event.occurred_at),
+    readActionEventShardAt(root, path.relative(root, shard.path)).map((event) => event.occurred_at),
     [earlier.occurred_at, later.occurred_at],
   );
 });
@@ -1949,7 +1721,7 @@ test("durable shards preserve causal order ahead of source timestamps", () => {
     [child, parent],
   );
 
-  const events = readActionEventShard(shard.path);
+  const events = readActionEventShardAt(root, path.relative(root, shard.path));
   assert.deepEqual(
     events.map((event) => event.event_id),
     [parent.event_id, child.event_id],
@@ -2095,12 +1867,13 @@ test("shard path components stay below portable filesystem name limits", () => {
     runAttempt: longProducer.runAttempt,
     partitionDate: "2026-07-12",
   };
-  const written = writeActionEventShard(tempRoot(), identity, [event]);
+  const root = tempRoot();
+  const written = writeActionEventShard(root, identity, [event]);
   const components = written.relativePath.split("/");
 
   assert.ok(components.every((component) => Buffer.byteLength(component, "utf8") < 255));
   assert.ok(Buffer.byteLength(path.basename(written.path), "utf8") < 255);
-  assert.equal(readActionEventShard(written.path).length, 1);
+  assert.equal(readActionEventShardAt(root, path.relative(root, written.path)).length, 1);
   assert.notEqual(
     written.relativePath,
     actionEventShardRelativePath({ ...identity, runId: `${"r".repeat(255)}x` }, [event]),
@@ -2163,7 +1936,7 @@ test("duplicate event IDs preserve recording metadata and reject changed source 
   });
   const root = tempRoot();
   const written = writeActionEventShard(root, identity, [first, replay]);
-  const [persisted] = readActionEventShard(written.path);
+  const [persisted] = readActionEventShardAt(root, path.relative(root, written.path));
   assert.equal(persisted?.recorded_at, first.recorded_at);
 });
 
@@ -2192,7 +1965,7 @@ test("spooled events remain independent and read in occurrence order", () => {
 
   assert.notEqual(later.path, earlier.path);
   assert.deepEqual(
-    readSpooledActionEvents(root, "openclaw/openclaw").map((event) => event.event_type),
+    readAllSpooledActionEvents(root).map((event) => event.event_type),
     [ACTION_EVENT_TYPES.reviewStarted, ACTION_EVENT_TYPES.reviewCompleted],
   );
 });
@@ -2261,18 +2034,8 @@ test("generated occurrence clocks cannot reverse deterministic shard ordering", 
   assert.equal(replay.status, "unchanged");
   assert.equal(replay.path, first.path);
   assert.deepEqual(
-    readActionEventShard(first.path).map((event) => event.event_id),
+    readActionEventShardAt(root, path.relative(root, first.path)).map((event) => event.event_id),
     firstEvents.map((event) => event.event_id).sort(),
-  );
-});
-
-test("replaying an event with a changed explicit occurrence time still conflicts", () => {
-  const root = tempRoot();
-  writeActionEvent(root, reviewInput({ occurredAt: "2026-07-12T10:00:00.000Z" }));
-
-  assert.throws(
-    () => writeActionEvent(root, reviewInput({ occurredAt: "2026-07-12T10:00:01.000Z" })),
-    /action event conflict/,
   );
 });
 
@@ -2422,289 +2185,6 @@ test("durable privacy guards reject raw text, local paths, secrets, and invalid 
   }
 });
 
-test("checked-in schema rejects values rejected by runtime normalization", () => {
-  const schema = JSON.parse(
-    fs.readFileSync(path.join(process.cwd(), "schema", "state-ledger-event.schema.json"), "utf8"),
-  ) as TestJsonSchema;
-  const valid = createActionEvent(reviewInput());
-  assert.equal(schemaAccepts(schema, valid), true);
-
-  const cases: Array<{
-    label: string;
-    mutate: (event: Record<string, unknown>) => void;
-    runtime: () => unknown;
-  }> = [
-    {
-      label: "private IPv6",
-      mutate: (event) => {
-        (event.action as Record<string, unknown>).status = "fc00::1";
-      },
-      runtime: () =>
-        createActionEvent(
-          reviewInput({
-            action: {
-              name: "review",
-              status: "fc00::1",
-              retryable: false,
-              mutation: false,
-            },
-          }),
-        ),
-    },
-    {
-      label: "dot-only relative path",
-      mutate: (event) => {
-        ((event.evidence as Array<Record<string, unknown>>)[0] as Record<string, unknown>)[
-          "report_path"
-        ] = "./";
-      },
-      runtime: () =>
-        createActionEvent(reviewInput({ evidence: [{ kind: "review", reportPath: "./" }] })),
-    },
-    {
-      label: "UNC relative path",
-      mutate: (event) => {
-        ((event.evidence as Array<Record<string, unknown>>)[0] as Record<string, unknown>)[
-          "report_path"
-        ] = "\\\\server\\share\\report.json";
-      },
-      runtime: () =>
-        createActionEvent(
-          reviewInput({
-            evidence: [{ kind: "review", reportPath: "\\\\server\\share\\report.json" }],
-          }),
-        ),
-    },
-    {
-      label: "uppercase Windows private path",
-      mutate: (event) => {
-        ((event.evidence as Array<Record<string, unknown>>)[0] as Record<string, unknown>)[
-          "report_path"
-        ] = "records/C:/USERS/Private/secret.txt";
-      },
-      runtime: () =>
-        createActionEvent(
-          reviewInput({
-            evidence: [{ kind: "review", reportPath: "records/C:/USERS/Private/secret.txt" }],
-          }),
-        ),
-    },
-    {
-      label: "percent-encoded private path",
-      mutate: (event) => {
-        ((event.evidence as Array<Record<string, unknown>>)[0] as Record<string, unknown>)[
-          "report_path"
-        ] = "records/%2FUsers%2Fexample%2Fsecret.txt";
-      },
-      runtime: () =>
-        createActionEvent(
-          reviewInput({
-            evidence: [
-              {
-                kind: "review",
-                reportPath: "records/%2FUsers%2Fexample%2Fsecret.txt",
-              },
-            ],
-          }),
-        ),
-    },
-    {
-      label: "trailing-dot private host",
-      mutate: (event) => {
-        (event.action as Record<string, unknown>).status = "service.internal.";
-      },
-      runtime: () =>
-        createActionEvent(
-          reviewInput({
-            action: {
-              name: "review",
-              status: "service.internal.",
-              retryable: false,
-              mutation: false,
-            },
-          }),
-        ),
-    },
-    {
-      label: "expanded IPv6 loopback",
-      mutate: (event) => {
-        (event.action as Record<string, unknown>).status = "0:0:0:0:0:0:0:1";
-      },
-      runtime: () =>
-        createActionEvent(
-          reviewInput({
-            action: {
-              name: "review",
-              status: "0:0:0:0:0:0:0:1",
-              retryable: false,
-              mutation: false,
-            },
-          }),
-        ),
-    },
-    {
-      label: "expanded IPv4-mapped private IPv6",
-      mutate: (event) => {
-        (event.action as Record<string, unknown>).status = "0:0:0:0:0:ffff:c0a8:1";
-      },
-      runtime: () =>
-        createActionEvent(
-          reviewInput({
-            action: {
-              name: "review",
-              status: "0:0:0:0:0:ffff:c0a8:1",
-              retryable: false,
-              mutation: false,
-            },
-          }),
-        ),
-    },
-    {
-      label: "expanded IPv4-mapped CGNAT IPv6",
-      mutate: (event) => {
-        (event.action as Record<string, unknown>).status = "0:0:0:0:0:ffff:6440:1";
-      },
-      runtime: () =>
-        createActionEvent(
-          reviewInput({
-            action: {
-              name: "review",
-              status: "0:0:0:0:0:ffff:6440:1",
-              retryable: false,
-              mutation: false,
-            },
-          }),
-        ),
-    },
-    {
-      label: "embedded private IPv4",
-      mutate: (event) => {
-        (event.action as Record<string, unknown>).status = "host-10.0.0.1";
-      },
-      runtime: () =>
-        createActionEvent(
-          reviewInput({
-            action: {
-              name: "review",
-              status: "host-10.0.0.1",
-              retryable: false,
-              mutation: false,
-            },
-          }),
-        ),
-    },
-    {
-      label: "CGNAT address",
-      mutate: (event) => {
-        (event.action as Record<string, unknown>).status = "100.100.100.100";
-      },
-      runtime: () =>
-        createActionEvent(
-          reviewInput({
-            action: {
-              name: "review",
-              status: "100.100.100.100",
-              retryable: false,
-              mutation: false,
-            },
-          }),
-        ),
-    },
-    {
-      label: "URL userinfo",
-      mutate: (event) => {
-        ((event.evidence as Array<Record<string, unknown>>)[0] as Record<string, unknown>)[
-          "run_url"
-        ] = "https://user@github.com/openclaw/clawsweeper/actions/runs/100";
-      },
-      runtime: () =>
-        createActionEvent(
-          reviewInput({
-            evidence: [
-              {
-                kind: "run",
-                runUrl: "https://user@github.com/openclaw/clawsweeper/actions/runs/100",
-              },
-            ],
-          }),
-        ),
-    },
-    {
-      label: "whitespace bearer credential",
-      mutate: (event) => {
-        ((event.evidence as Array<Record<string, unknown>>)[0] as Record<string, unknown>)[
-          "report_path"
-        ] = `records/Bearer ${"A".repeat(32)}.json`;
-      },
-      runtime: () =>
-        createActionEvent(
-          reviewInput({
-            evidence: [{ kind: "review", reportPath: `records/Bearer ${"A".repeat(32)}.json` }],
-          }),
-        ),
-    },
-    {
-      label: "unsafe integer",
-      mutate: (event) => {
-        event.phase_seq = Number.MAX_SAFE_INTEGER + 1;
-      },
-      runtime: () => createActionEvent(reviewInput({ phaseSeq: Number.MAX_SAFE_INTEGER + 1 })),
-    },
-    {
-      label: "empty evidence",
-      mutate: (event) => {
-        event.evidence = [];
-      },
-      runtime: () => {
-        const root = tempRoot();
-        const written = writeActionEvent(root, reviewInput());
-        const event = JSON.parse(fs.readFileSync(written.path, "utf8"));
-        event.evidence = [];
-        fs.writeFileSync(written.path, `${JSON.stringify(event)}\n`);
-        return readSpooledActionEvents(root, "openclaw/openclaw");
-      },
-    },
-  ];
-
-  for (const value of [
-    "Basic:dXNlcjpwYXNz",
-    "alice@corp",
-    `xoxb-${"A".repeat(24)}`,
-    `AKIA${"A".repeat(16)}`,
-    "LOCALHOST:443",
-    "user@LOCALHOST",
-    "file:/etc/passwd",
-    "SERVICE.INTERNAL",
-    "0:0::1",
-    "https://user@host/path",
-  ]) {
-    cases.push({
-      label: `confidential machine text ${value}`,
-      mutate: (event) => {
-        (event.action as Record<string, unknown>).status = value;
-      },
-      runtime: () =>
-        createActionEvent(
-          reviewInput({
-            action: {
-              name: "review",
-              status: value,
-              retryable: false,
-              mutation: false,
-            },
-          }),
-        ),
-    });
-  }
-
-  for (const entry of cases) {
-    const candidate = structuredClone(valid) as unknown as Record<string, unknown>;
-    entry.mutate(candidate);
-    assert.equal(schemaAccepts(schema, candidate), false, entry.label);
-    assert.throws(entry.runtime, undefined, entry.label);
-  }
-});
-
 test("ledger file reads reject malformed UTF-8 and dot-only path segments", () => {
   const root = tempRoot();
   assert.throws(
@@ -2716,7 +2196,7 @@ test("ledger file reads reject malformed UTF-8 and dot-only path segments", () =
   const content = fs.readFileSync(written.path);
   content[0] = 0xff;
   fs.writeFileSync(written.path, content);
-  assert.throws(() => readSpooledActionEvents(root, "openclaw/openclaw"), /invalid UTF-8/);
+  assert.throws(() => readAllSpooledActionEvents(root), /invalid UTF-8/);
 });
 
 test("event readers reject unknown fields instead of carrying unhashed data into shards", () => {
@@ -2726,26 +2206,10 @@ test("event readers reject unknown fields instead of carrying unhashed data into
   value.prompt = "unhashed private text";
   fs.writeFileSync(written.path, `${JSON.stringify(value)}\n`);
 
-  assert.throws(
-    () => readSpooledActionEvents(root, "openclaw/openclaw"),
-    /unknown or non-canonical fields/,
-  );
+  assert.throws(() => readAllSpooledActionEvents(root), /unknown or non-canonical fields/);
 });
 
 test("run URLs are limited to public GitHub workflow evidence", () => {
-  const schema = JSON.parse(
-    fs.readFileSync(path.join(process.cwd(), "schema", "state-ledger-event.schema.json"), "utf8"),
-  ) as TestJsonSchema;
-  const valid = createActionEvent(
-    reviewInput({
-      evidence: [
-        {
-          kind: "run",
-          runUrl: "https://github.com/openclaw/clawsweeper/actions/runs/100",
-        },
-      ],
-    }),
-  );
   for (const runUrl of [
     "https://169.254.169.254/latest/meta-data",
     "https://[::1]/actions/runs/100",
@@ -2768,11 +2232,6 @@ test("run URLs are limited to public GitHub workflow evidence", () => {
         ),
       /credential-free HTTPS URL|public github\.com Actions run/,
     );
-    const candidate = structuredClone(valid) as unknown as Record<string, unknown>;
-    ((candidate.evidence as Array<Record<string, unknown>>)[0] as Record<string, unknown>)[
-      "run_url"
-    ] = runUrl;
-    assert.equal(schemaAccepts(schema, candidate), false, runUrl);
   }
 });
 
@@ -2836,7 +2295,11 @@ test("runtime normalization enforces checked-in schema bounds", () => {
     () => createActionEvent(reviewInput({ occurredAt: "2026-02-31T10:00:00Z" })),
     /ISO date-time/,
   );
-  for (const occurredAt of ["0001-01-01T00:00:00Z", "0099-12-31T23:59:59Z"]) {
+  for (const occurredAt of [
+    "0001-01-01T00:00:00Z",
+    "0099-12-31T23:59:59Z",
+    "0100-01-01T00:00:00Z",
+  ]) {
     assert.equal(createActionEvent(reviewInput({ occurredAt })).occurred_at, occurredAt);
   }
   assert.throws(

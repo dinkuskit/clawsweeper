@@ -48,7 +48,7 @@ on:
       - completed
 
 permissions:
-  contents: write
+  contents: read
   actions: read
   issues: read
   pull-requests: read
@@ -66,6 +66,7 @@ jobs:
     if: >-
       ${{
         github.repository == 'openclaw/clawsweeper' &&
+        (github.event_name != 'workflow_run' || (github.event.workflow_run.head_repository.full_name == github.repository && contains(fromJSON('["schedule","workflow_dispatch","repository_dispatch","push"]'), github.event.workflow_run.event))) &&
         !(github.event_name == 'pull_request_target' && github.event.action == 'synchronize') &&
         !(github.event_name == 'repository_dispatch' && github.event.client_payload.activity.type == 'pull_request_target' && github.event.client_payload.activity.action == 'synchronize') &&
         !(github.event_name == 'workflow_run' && contains(fromJSON('["success","neutral","skipped"]'), github.event.workflow_run.conclusion))
@@ -99,66 +100,23 @@ jobs:
           filter: blob:none
           persist-credentials: false
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         if: steps.core-budget.outputs.skip != 'true'
         with:
-          node-version: "24"
+          node-version: "24.22.1"
 
-      - name: Enable pinned pnpm
+      - name: Classify activity before package setup
+        id: activity
         if: steps.core-budget.outputs.skip != 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          corepack enable
-          for attempt in 1 2 3; do
-            if corepack prepare "pnpm@11.10.0" --activate; then
-              exit 0
-            fi
-            sleep "$((attempt * 10))"
-          done
-          corepack prepare "pnpm@11.10.0" --activate
+        run: node src/repair/github-activity-admission.ts
 
-      - name: Resolve pnpm store
-        id: pnpm-store
-        if: steps.core-budget.outputs.skip != 'true'
-        shell: bash
-        run: echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
-
-      - uses: actions/cache@v6
-        if: steps.core-budget.outputs.skip != 'true'
+      - uses: ./.github/actions/setup-pnpm
+        if: steps.activity.outputs.admitted == 'true'
         with:
-          path: ${{ steps.pnpm-store.outputs.path }}
-          key: ${{ runner.os }}-pnpm-11.10.0-${{ hashFiles('pnpm-lock.yaml') }}
-          restore-keys: |
-            ${{ runner.os }}-pnpm-11.10.0-
-            ${{ runner.os }}-pnpm-
-
-      - name: Install dependencies
-        if: steps.core-budget.outputs.skip != 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          for attempt in 1 2 3; do
-            if pnpm install --frozen-lockfile; then
-              break
-            fi
-            if [ "$attempt" -eq 3 ]; then
-              exit 1
-            fi
-            sleep "$((attempt * 10))"
-          done
-          pnpm run build:repair
-
-      - name: Dispatch spam scan candidate
-        if: steps.core-budget.outputs.skip != 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          pnpm run repair:spam-comment-intake -- --write-report
+          build-script: build:repair
 
       - name: Feed activity to OpenClaw
-        if: steps.core-budget.outputs.skip != 'true'
+        if: steps.activity.outputs.admitted == 'true'
         env:
           CLAWSWEEPER_OPENCLAW_HOOK_URL: ${{ secrets.CLAWSWEEPER_OPENCLAW_HOOK_URL }}
           CLAWSWEEPER_OPENCLAW_HOOK_TOKEN: ${{ secrets.CLAWSWEEPER_OPENCLAW_HOOK_TOKEN }}

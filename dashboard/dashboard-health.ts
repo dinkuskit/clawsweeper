@@ -38,13 +38,30 @@ export function summarizeDashboardHealth(snapshot: Record<string, unknown>): Das
     );
     if (openDeadLetters > 0) raise("amber", "publication_dlq_open");
 
-    const reviewTelemetry = objectValue(queue.review_telemetry_health);
-    const reviewTelemetryStatus = String(reviewTelemetry.status || "");
-    if (reviewTelemetryStatus === "critical") raise("red", "orphan_review_status");
-    else if (reviewTelemetryStatus === "degraded") raise("amber", "slow_review_status");
-    else if (reviewTelemetryStatus !== "healthy") {
-      raise("amber", "review_telemetry_unavailable");
+    const reviewFailureStatus = String(objectValue(queue.review_failure_health).status || "");
+    const rawReviewFailureReasons = objectValue(queue.review_failure_health).reasons;
+    const reviewFailureReasons = Array.isArray(rawReviewFailureReasons)
+      ? rawReviewFailureReasons.map(String)
+      : [];
+    if (reviewFailureReasons.includes("terminal_status_delivery_failed")) {
+      raise("red", "review_status_delivery_failed");
+    } else if (reviewFailureStatus === "critical") raise("red", "review_failures_repeated");
+    else if (reviewFailureStatus === "degraded") raise("amber", "review_failures_recent");
+    else if (reviewFailureStatus !== "healthy") {
+      raise("amber", "review_failure_telemetry_unavailable");
     }
+
+    const reviewParkedReasons = objectValue(
+      objectValue(objectValue(queue.lanes).review).parked_reasons,
+    );
+    if (nonNegativeNumber(reviewParkedReasons.review_retry_exhausted) > 0) {
+      raise("red", "review_retries_exhausted");
+    }
+
+    // Optional: snapshots from before the runaway alert carry no field.
+    const runawayStatus = String(objectValue(queue.review_runaway_health).status || "");
+    if (runawayStatus === "degraded") raise("amber", "review_runaway");
+    else if (runawayStatus === "unknown") raise("amber", "review_runaway_telemetry_unavailable");
   }
 
   const operationalStatus = String(objectValue(snapshot.operational_health).status || "");

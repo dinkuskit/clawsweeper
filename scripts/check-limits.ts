@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 import path from "node:path";
+import { escapeRegExp } from "../src/clawsweeper-markdown.ts";
 
 type WorkerConfig = {
+  audit: { max_parallel_targets: number };
   workers: {
     max: number;
     reserve_for_interactive: number;
@@ -13,17 +15,16 @@ type WorkerConfig = {
     exact_review: {
       max_concurrent: number;
       target_max_concurrent: number;
+      actions_budget: number;
     };
     assist: {
       max: number;
-    };
-    repair: {
-      cluster_max_live_runs: number;
     };
   };
 };
 
 type AutomationLimits = {
+  audit: { max_parallel_targets: number };
   exact_review: {
     concurrent_max: number;
     target_concurrent_max: number;
@@ -38,20 +39,6 @@ type AutomationLimits = {
     exact_item_default: number;
     hard_cap: number;
   };
-  commit_review: {
-    page_size_default: number;
-    page_size_hard_cap: number;
-  };
-  repair_live_runs: {
-    default: number;
-    hard_cap: number;
-    automerge_default: number;
-    issue_implementation_default: number;
-    cluster_default: number;
-  };
-  issue_implementation: {
-    dispatches_per_sweep_default: number;
-  };
 };
 
 const root = process.cwd();
@@ -62,16 +49,21 @@ const limits = deriveAutomationLimits(config);
 
 const expectations: { file: string; label: string; pattern: RegExp }[] = [
   {
-    file: ".github/workflows/sweep.yml",
-    label: "manual workflow_dispatch shard_count default",
-    pattern: new RegExp(
-      `shard_count:[\\s\\S]{0,180}default: "${limits.review_shards.normal_default}"`,
-    ),
+    file: "docs/scheduler.md",
+    label: "audit parallel target bound",
+    pattern: new RegExp(`at most ${limits.audit.max_parallel_targets} target audits in flight`),
   },
   {
     file: "dashboard/wrangler.toml",
-    label: "dashboard worker budget",
+    label: "dashboard Codex worker budget",
     pattern: new RegExp(`WORKER_BUDGET = "${config.workers.max}"`),
+  },
+  {
+    file: "dashboard/wrangler.toml",
+    label: "exact review Actions budget",
+    pattern: new RegExp(
+      `EXACT_REVIEW_ACTIONS_BUDGET = "${config.lanes.exact_review.actions_budget}"`,
+    ),
   },
   {
     file: "dashboard/wrangler.toml",
@@ -89,37 +81,15 @@ const expectations: { file: string; label: string; pattern: RegExp }[] = [
   },
   {
     file: "dashboard/exact-review-queue.ts",
-    label: "dashboard worker budget fallback",
-    pattern: new RegExp(`numberFrom\\(env\\.WORKER_BUDGET, ${config.workers.max}\\)`),
+    label: "exact review Actions budget fallback",
+    pattern: new RegExp(
+      `DEFAULT_EXACT_REVIEW_ACTIONS_BUDGET = ${config.lanes.exact_review.actions_budget}`,
+    ),
   },
   {
     file: "README.md",
     label: "manual plan shard-count example",
     pattern: new RegExp(`--shard-count ${limits.review_shards.normal_default}\\b`),
-  },
-  {
-    file: "docs/commit-dispatcher.md",
-    label: "commit review page size env example",
-    pattern: new RegExp(
-      `CLAWSWEEPER_COMMIT_REVIEW_PAGE_SIZE=${limits.commit_review.page_size_default}\\b`,
-    ),
-  },
-  {
-    file: "docs/commit-sweeper.md",
-    label: "commit review page size default",
-    pattern: new RegExp(`defaults to ${limits.commit_review.page_size_default}\\b`),
-  },
-  {
-    file: "docs/repair/README.md",
-    label: "normal repair live run default",
-    pattern: new RegExp(`CLAWSWEEPER_MAX_LIVE_WORKERS=${limits.repair_live_runs.default}\\b`),
-  },
-  {
-    file: "docs/repair/README.md",
-    label: "imported cluster repair live run example",
-    pattern: new RegExp(
-      `CLAWSWEEPER_MAX_LIVE_WORKERS=${limits.repair_live_runs.cluster_default}\\b`,
-    ),
   },
   {
     file: "docs/scheduler.md",
@@ -130,13 +100,6 @@ const expectations: { file: string; label: string; pattern: RegExp }[] = [
     file: "docs/scheduler.md",
     label: "normal active shard floor",
     pattern: new RegExp(`fewer than ${limits.review_shards.normal_active_floor} items are due`),
-  },
-  {
-    file: "docs/scheduler.md",
-    label: "hot intake shard default",
-    pattern: new RegExp(
-      `broad hot intake: up to ${limits.review_shards.hot_intake_default} shards`,
-    ),
   },
   {
     file: "docs/limits.md",
@@ -230,8 +193,8 @@ function flattenLimits(value: unknown, prefix = ""): Record<string, number> {
 
 function deriveAutomationLimits(workerConfig: WorkerConfig): AutomationLimits {
   const max = workerConfig.workers.max;
-  const clusterRepairMax = Math.min(workerConfig.lanes.repair.cluster_max_live_runs, max);
   return {
+    audit: { max_parallel_targets: workerConfig.audit.max_parallel_targets },
     exact_review: {
       concurrent_max: Math.min(workerConfig.lanes.exact_review.max_concurrent, max),
       target_concurrent_max: Math.min(
@@ -250,20 +213,6 @@ function deriveAutomationLimits(workerConfig: WorkerConfig): AutomationLimits {
       exact_item_default: 1,
       hard_cap: max,
     },
-    commit_review: {
-      page_size_default: percent(max, 5),
-      page_size_hard_cap: max,
-    },
-    repair_live_runs: {
-      default: percent(max, 40),
-      hard_cap: max,
-      automerge_default: percent(max, 40),
-      issue_implementation_default: percent(max, 40),
-      cluster_default: clusterRepairMax,
-    },
-    issue_implementation: {
-      dispatches_per_sweep_default: percent(max, 4),
-    },
   };
 }
 
@@ -273,10 +222,6 @@ function percent(max: number, value: number): number {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 function limitTableValuePattern(limitPath: string, value: number): RegExp {

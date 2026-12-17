@@ -1,4 +1,10 @@
-import { createHash } from "node:crypto";
+import { requireRecord as record } from "../value-coerce.js";
+import { sha256 } from "../content-hash.js";
+import {
+  assertReportPublicationPolicy,
+  type PublicationPolicy,
+} from "../manual-publication-policy.js";
+
 import fs from "node:fs";
 import path from "node:path";
 
@@ -6,21 +12,26 @@ export const EXACT_REVIEW_BUNDLE_SCHEMA_VERSION = 1 as const;
 export const EXACT_REVIEW_BUNDLE_MAX_FILES = 512;
 export const EXACT_REVIEW_BUNDLE_MAX_FILE_BYTES = 2 * 1024 * 1024;
 export const EXACT_REVIEW_BUNDLE_MAX_TOTAL_BYTES = 16 * 1024 * 1024;
+export const EXACT_REVIEW_BUNDLE_MAX_ARTIFACT_BYTES = 64 * 1024 * 1024;
 
 const REPO_PATTERN = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
 const BRANCH_PATTERN = /^[A-Za-z0-9_./-]{1,255}$/;
 const SHA_PATTERN = /^[0-9a-f]{40}$/;
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 const ITEM_KEY_PATTERN = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}#[1-9]\d*$/;
-const FILE_PATH_PATTERN = /^(?:review\/[1-9]\d*\.md|action-ledger\/ledger\/[A-Za-z0-9_./-]+)$/;
+const FILE_PATH_PATTERN =
+  /^(?:review\/[1-9]\d*\.md|action-ledger\/ledger\/[A-Za-z0-9_./-]+|live-proof\/[1-9]\d*\/(?:live-verification\.json|live-proof-manifest\.json|live-proof\.mp4|poster\.jpg))$/;
 
 export interface ExactReviewBundleContext {
+  publicationPolicy?: PublicationPolicy;
   repository: string;
   sourceSha: string;
   runId: string;
   runAttempt: number;
   producerJob: string;
   decisionSha256: string;
+  // Read compatibility for manifests written without the retired delivery ID.
+  normalizedDecisionSha256?: string;
   targetRepo: string;
   targetBranch: string;
   itemNumber: number;
@@ -83,13 +94,25 @@ export interface CreateExactReviewBundleOptions {
 }
 
 export function exactReviewDecisionSha256(decisionJson: string): string {
+  return exactReviewDecisionDigests(decisionJson).decisionSha256;
+}
+
+export function exactReviewDecisionDigests(
+  decisionJson: string,
+): Pick<ExactReviewBundleContext, "decisionSha256" | "normalizedDecisionSha256"> {
   let value: unknown;
   try {
     value = JSON.parse(decisionJson);
   } catch {
     throw new Error("exact review decision is not valid JSON");
   }
-  return sha256(canonicalJson(value));
+  // A rolled-back v1 publisher hashes the entire decision it fetched from the queue.
+  const decisionSha256 = sha256(canonicalJson(value));
+  if (value && typeof value === "object" && Object.hasOwn(value, "bayJourneyDeliveryId")) {
+    Reflect.deleteProperty(value, "bayJourneyDeliveryId");
+    return { decisionSha256, normalizedDecisionSha256: sha256(canonicalJson(value)) };
+  }
+  return { decisionSha256 };
 }
 
 export function createExactReviewBundle(
@@ -102,6 +125,10 @@ export function createExactReviewBundle(
 
   let artifactPresent = false;
   if (options.reviewPath && fs.existsSync(options.reviewPath)) {
+    assertReportPublicationPolicy(
+      fs.readFileSync(options.reviewPath, "utf8"),
+      context.publicationPolicy,
+    );
     const reviewDestination = path.join(bundleDir, "review", `${context.itemNumber}.md`);
     copyRegularFile(options.reviewPath, reviewDestination);
     artifactPresent = true;
@@ -109,7 +136,6 @@ export function createExactReviewBundle(
   if (options.actionLedgerRoot && fs.existsSync(options.actionLedgerRoot)) {
     copyTree(options.actionLedgerRoot, path.join(bundleDir, "action-ledger"));
   }
-
   const files = collectBundleFiles(bundleDir);
   if (context.liveProceeded && !artifactPresent) {
     throw new Error("a proceeded exact review bundle requires a review artifact");
@@ -186,6 +212,11 @@ export function validateExactReviewBundle(
   }
   const expectedReviewPath = `review/${context.itemNumber}.md`;
   const hasReview = actualFiles.some((file) => file.path === expectedReviewPath);
+  if (hasReview)
+    assertReportPublicationPolicy(
+      fs.readFileSync(path.join(bundleDir, expectedReviewPath), "utf8"),
+      context.publicationPolicy,
+    );
   if (hasReview !== manifest.review.artifact_present) {
     throw new Error("exact review bundle review artifact presence does not match its manifest");
   }
@@ -216,7 +247,11 @@ function assertExpectedManifest(
     liveTerminalMissing: manifest.review.live_terminal_missing,
     liveGuardedOpen: manifest.review.live_guarded_open,
   } satisfies ExactReviewBundleContext;
-  if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+  const { publicationPolicy: _policy, normalizedDecisionSha256, ...boundContext } = expected;
+  if (manifest.review.decision_sha256 === normalizedDecisionSha256) {
+    boundContext.decisionSha256 = normalizedDecisionSha256;
+  }
+  if (JSON.stringify(actual) !== JSON.stringify(boundContext)) {
     throw new Error("exact review bundle does not match the trusted workflow context");
   }
 }
@@ -273,7 +308,7 @@ function validateContext(value: ExactReviewBundleContext): ExactReviewBundleCont
   return { ...value };
 }
 
-function validateManifest(value: unknown): ExactReviewBundleManifest {
+export function validateManifest(value: unknown): ExactReviewBundleManifest {
   const manifest = record(value, "manifest");
   exactKeys(manifest, [
     "schema_version",
@@ -342,7 +377,7 @@ function validateManifest(value: unknown): ExactReviewBundleManifest {
       throw new Error(`files[${index}].path is invalid`);
     }
     const bytes = numberValue(file.bytes, `files[${index}].bytes`);
-    if (!Number.isInteger(bytes) || bytes < 0 || bytes > EXACT_REVIEW_BUNDLE_MAX_FILE_BYTES) {
+    if (!Number.isInteger(bytes) || bytes < 0 || bytes > exactReviewBundleFileLimit(relativePath)) {
       throw new Error(`files[${index}].bytes is invalid`);
     }
     const digest = stringValue(file.sha256, `files[${index}].sha256`);
@@ -350,7 +385,7 @@ function validateManifest(value: unknown): ExactReviewBundleManifest {
     totalBytes += bytes;
     return { path: relativePath, bytes, sha256: digest };
   });
-  if (totalBytes > EXACT_REVIEW_BUNDLE_MAX_TOTAL_BYTES) {
+  if (totalBytes > EXACT_REVIEW_BUNDLE_MAX_ARTIFACT_BYTES) {
     throw new Error("exact review bundle exceeds its total byte limit");
   }
   const sorted = [...files].sort((left, right) => left.path.localeCompare(right.path));
@@ -413,11 +448,11 @@ function collectBundleFiles(root: string): ExactReviewBundleFile[] {
         throw new Error(`exact review bundle contains an unexpected path: ${relative}`);
       }
       const stat = fs.statSync(absolute);
-      if (stat.size > EXACT_REVIEW_BUNDLE_MAX_FILE_BYTES) {
+      if (stat.size > exactReviewBundleFileLimit(relative)) {
         throw new Error(`exact review bundle file is too large: ${relative}`);
       }
       totalBytes += stat.size;
-      if (totalBytes > EXACT_REVIEW_BUNDLE_MAX_TOTAL_BYTES) {
+      if (totalBytes > EXACT_REVIEW_BUNDLE_MAX_ARTIFACT_BYTES) {
         throw new Error("exact review bundle exceeds its total byte limit");
       }
       files.push({
@@ -449,13 +484,27 @@ function copyTree(sourceRoot: string, destinationRoot: string): void {
   }
 }
 
-function copyRegularFile(source: string, destination: string): void {
+function copyRegularFile(
+  source: string,
+  destination: string,
+  maxBytes = EXACT_REVIEW_BUNDLE_MAX_FILE_BYTES,
+): void {
   const stat = fs.lstatSync(source);
   if (!stat.isFile() || stat.isSymbolicLink())
     throw new Error("bundle source must be a regular file");
-  if (stat.size > EXACT_REVIEW_BUNDLE_MAX_FILE_BYTES) throw new Error("bundle source is too large");
+  if (stat.size > maxBytes) throw new Error("bundle source is too large");
   fs.mkdirSync(path.dirname(destination), { recursive: true });
   fs.copyFileSync(source, destination, fs.constants.COPYFILE_EXCL);
+}
+
+function exactReviewBundleFileLimit(relativePath: string): number {
+  if (relativePath.endsWith("/live-proof.mp4") || relativePath === "live-proof.mp4") {
+    return 50 * 1024 * 1024;
+  }
+  if (relativePath.endsWith("/poster.jpg") || relativePath === "poster.jpg") {
+    return 10 * 1024 * 1024;
+  }
+  return EXACT_REVIEW_BUNDLE_MAX_FILE_BYTES;
 }
 
 function canonicalJson(value: unknown): string {
@@ -488,13 +537,6 @@ function canonicalTimestamp(value: string): string {
   return value;
 }
 
-function record(value: unknown, label: string): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error(`${label} must be an object`);
-  }
-  return value as Record<string, unknown>;
-}
-
 function exactKeys(value: Record<string, unknown>, expected: readonly string[]): void {
   const actual = Object.keys(value).sort();
   const sortedExpected = [...expected].sort();
@@ -503,6 +545,7 @@ function exactKeys(value: Record<string, unknown>, expected: readonly string[]):
   }
 }
 
+// Bundle strings reject empty text but preserve whitespace.
 function stringValue(value: unknown, label: string): string {
   if (typeof value !== "string" || !value) throw new Error(`${label} must be a string`);
   return value;
@@ -529,8 +572,4 @@ function positiveInteger(value: number, label: string): void {
 
 function nullablePositiveInteger(value: number | null, label: string): void {
   if (value !== null) positiveInteger(value, label);
-}
-
-function sha256(value: string | Buffer): string {
-  return createHash("sha256").update(value).digest("hex");
 }

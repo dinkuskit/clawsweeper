@@ -1,0 +1,520 @@
+import { reviewBodyWithoutPreflight } from "./review-preflight-body.js";
+import { hiddenPayloadSecurityReview } from "./repair/security-signals.js";
+import { sha256 } from "./content-hash.js";
+import type { ContextHydration, Item, ItemContext } from "./clawsweeper-types.js";
+import {
+  completeActivityContextSymbol,
+  labelOnlyActivityContextSymbol,
+} from "./clawsweeper-types.js";
+import { createReviewedPrActivityCursorV2 } from "./review-activity-cursor.js";
+import { stableJson } from "./stable-json.js";
+import { compactPrimaryBody } from "./clawsweeper-primary-body.js";
+import {
+  generationReadKey,
+  type LiveReadGeneration,
+  type LiveReadOptions,
+} from "./live-read-generation.js";
+import { asRecord, login, nonBlankStringOrUndefined } from "./value-coerce.js";
+import { isAutomationReportAuthor } from "./clawsweeper-item-policy.js";
+import {
+  closingPullRequestsForIssue,
+  compactComment,
+  compactIssue,
+  compactMappedSlice,
+  compactMappedWindow,
+  compactPullCommit,
+  compactPullFile,
+  compactPullRequest,
+  compactTimelineEvent,
+  extractLatestClawSweeperReviewFromHydration,
+  filterReviewContextComments,
+  goodFirstIssueHumanLabelState,
+  pullChecksContext,
+  hydratePullRequestReviewSource,
+} from "./clawsweeper-context-hydration.js";
+import {
+  fetchReviewedPrActivityCursor,
+  ghPaged,
+  ghPagedContextWindow,
+  ghPagedLinkHeaderContextWindow,
+} from "./clawsweeper-github-context.js";
+import { ghJson } from "./clawsweeper-github-execution.js";
+import {
+  hydratedReviewStructuralItemStateDigest,
+  itemSourceRevisionSha256,
+  pullCommitContentRevision,
+  reviewCommentContentRevision,
+  reviewTimelineDigestParts,
+} from "./clawsweeper-source-revision.js";
+import { targetProfile, targetRepo } from "./repository-profiles.js";
+import { linkedDocsPages } from "./clawsweeper-links.js";
+
+const emptyGraphqlReviewActivity = createReviewedPrActivityCursorV2({
+  reviews: [],
+  inlineComments: [],
+  reviewThreads: [],
+});
+
+export interface ItemContextRelations {
+  relatedItemsContext: (options: {
+    item: Item;
+    issue: unknown;
+    comments: unknown[];
+    timeline: unknown[];
+    pullRequest?: unknown;
+    pullReviewComments?: unknown[];
+  }) => unknown[];
+  referencingMergedPullRequestsForIssue: (number: number) => unknown[];
+}
+
+export function createItemContext(relatedContext: ItemContextRelations) {
+  const { relatedItemsContext, referencingMergedPullRequestsForIssue } = relatedContext;
+
+  function collectItemContext(
+    item: Item,
+    options: {
+      pullRequestPayload?: unknown;
+      fullTimelineForRelations?: boolean;
+      reviewCacheDigest?: boolean;
+      reviewCacheGitDir?: string;
+      liveReadGeneration?: LiveReadGeneration;
+      bypassGenerationCache?: boolean;
+    } = {},
+  ): ItemContext {
+    const generationOptions: LiveReadOptions = options.bypassGenerationCache
+      ? { bypassGenerationCache: true }
+      : {};
+    const readJson = <T>(args: string[], readOptions = generationOptions): T =>
+      options.liveReadGeneration
+        ? options.liveReadGeneration.read(
+            generationReadKey("json", args),
+            () => ghJson<T>(args),
+            readOptions,
+          )
+        : ghJson<T>(args);
+    const readPaged = <T>(path: string): T[] =>
+      options.liveReadGeneration
+        ? options.liveReadGeneration.read(
+            generationReadKey("paged", [path]),
+            () => ghPaged<T>(path),
+            generationOptions,
+          )
+        : ghPaged<T>(path);
+    const readContextWindow = <T>(path: string, total: unknown, limit: number) =>
+      options.liveReadGeneration
+        ? options.liveReadGeneration.read(
+            generationReadKey("context-window", [path, total, limit]),
+            () => ghPagedContextWindow<T>(path, total, limit, { paged: readPaged }),
+            generationOptions,
+          )
+        : ghPagedContextWindow<T>(path, total, limit);
+    const readLinkHeaderContextWindow = <T>(
+      path: string,
+      limit: number,
+      requireComplete: boolean,
+    ) => {
+      const read = () => {
+        let complete: T[] | undefined;
+        const window = ghPagedLinkHeaderContextWindow<T>(path, limit, {
+          paged: readPaged,
+          ...(requireComplete
+            ? {
+                complete: (items: T[]) => {
+                  complete = items;
+                },
+              }
+            : {}),
+        });
+        return { window, complete };
+      };
+      return options.liveReadGeneration
+        ? options.liveReadGeneration.read(
+            generationReadKey("link-context-window", [path, limit, requireComplete]),
+            read,
+            generationOptions,
+          )
+        : read();
+    };
+
+    const issue = readJson<unknown>(["api", `repos/${targetRepo()}/issues/${item.number}`]);
+    const issueRecord = asRecord(issue);
+    const commentsPath = `repos/${targetRepo()}/issues/${item.number}/comments`;
+    let completeComments: unknown[] | undefined;
+    const readCompleteComments = () => (completeComments ??= readPaged<unknown>(commentsPath));
+    // Source revision needs the whole thread anyway. Derive the prompt window
+    // locally so its first/tail pages and later generation reads are not fetched twice.
+    const commentsWindow = ghPagedContextWindow<unknown>(commentsPath, issueRecord.comments, 24, {
+      page: (_path, page) => readCompleteComments().slice((page - 1) * 100, page * 100),
+      paged: readCompleteComments,
+    });
+    const comments = commentsWindow.items;
+    const sourceRevisionComments = completeComments ?? comments;
+    const filteredComments = filterReviewContextComments(comments, item.number);
+    const previousClawSweeperReview = extractLatestClawSweeperReviewFromHydration(
+      commentsWindow,
+      sourceRevisionComments,
+      item.number,
+    );
+    const timelineRead = readLinkHeaderContextWindow<unknown>(
+      `repos/${targetRepo()}/issues/${item.number}/timeline`,
+      80,
+      Boolean(options.fullTimelineForRelations || options.reviewCacheDigest),
+    );
+    const timelineWindow = timelineRead.window;
+    const timeline = timelineWindow.items;
+    const fullTimeline = timelineRead.complete ?? null;
+    const profile = item.kind === "issue" ? targetProfile() : undefined;
+    const context: ItemContext = {
+      ...(profile?.docsUrl ? { linkedDocsPages: linkedDocsPages(issueRecord.body, profile) } : {}),
+      issue: {
+        ...asRecord(compactIssue(issue)),
+        ...compactPrimaryBody(
+          item.kind === "pull_request" && typeof issueRecord.body === "string"
+            ? reviewBodyWithoutPreflight(issueRecord.body)
+            : issueRecord.body,
+        ),
+      },
+      sourceRevision: itemSourceRevisionSha256(issue, sourceRevisionComments, item.kind),
+      comments: compactMappedWindow(
+        filteredComments.included,
+        filteredComments.included.length,
+        24,
+        compactComment,
+      ),
+      timeline: compactMappedWindow(timeline, timelineWindow.total, 80, compactTimelineEvent),
+      goodFirstIssueHumanLabelState: goodFirstIssueHumanLabelState(fullTimeline ?? timeline),
+      counts: {
+        comments: commentsWindow.total,
+        commentsHydrated: commentsWindow.hydrated,
+        commentsTruncated: commentsWindow.truncated,
+        commentsIncluded: filteredComments.included.length,
+        commentsFiltered: filteredComments.filtered,
+        timeline: timelineWindow.total,
+        timelineHydrated: timelineWindow.hydrated,
+        timelineTruncated: timelineWindow.truncated,
+      },
+    };
+    const securityReview = hiddenPayloadSecurityReview(issueRecord.body, sourceRevisionComments);
+    if (securityReview) context.securityReview = securityReview;
+    const structuralItemStateDigest = hydratedReviewStructuralItemStateDigest(
+      issue,
+      sourceRevisionComments,
+      item.kind,
+    );
+    if (structuralItemStateDigest) {
+      context.structuralItemStateDigest = structuralItemStateDigest;
+    }
+    if (options.reviewCacheDigest) {
+      const timelineEvents = (fullTimeline ?? timeline).map(compactTimelineEvent);
+      context.timelineRevision = sha256(stableJson(reviewTimelineDigestParts(timelineEvents)));
+      // Another bot editing its comment mid-review must not block review labels
+      // (steipete/CodexBar#5093); human activity still does.
+      const human = (author: unknown) =>
+        !isAutomationReportAuthor(typeof author === "string" ? author : undefined);
+      context.humanActivityRevision = sha256(
+        stableJson({
+          source: itemSourceRevisionSha256(
+            issue,
+            sourceRevisionComments.filter((comment) => human(login(asRecord(comment).user))),
+            item.kind,
+          ),
+          timeline: reviewTimelineDigestParts(
+            timelineEvents.filter((event) => human(asRecord(event).actor)),
+          ),
+        }),
+      );
+    }
+    if (previousClawSweeperReview) context.previousClawSweeperReview = previousClawSweeperReview;
+    let pullRequest: unknown = null;
+    let pullReviewComments: unknown[] | null = null;
+    let filteredPullReviewComments: { included: unknown[]; filtered: number } | null = null;
+    let digestPullReviewComments: { included: unknown[]; filtered: number } | null = null;
+    let completePullReviewComments: { included: unknown[]; filtered: number } | null = null;
+    let activityScope:
+      | typeof completeActivityContextSymbol
+      | typeof labelOnlyActivityContextSymbol
+      | undefined = completeActivityContextSymbol;
+    if (item.kind === "issue") {
+      const closingPullRequests = closingPullRequestsForIssue(item.number);
+      if (closingPullRequests.length > 0) {
+        context.closingPullRequests = compactMappedSlice(
+          closingPullRequests,
+          12,
+          compactPullRequest,
+        );
+        context.counts = {
+          ...context.counts,
+          comments: commentsWindow.total,
+          commentsHydrated: commentsWindow.hydrated,
+          commentsTruncated: commentsWindow.truncated,
+          commentsIncluded: filteredComments.included.length,
+          commentsFiltered: filteredComments.filtered,
+          timeline: timelineWindow.total,
+          timelineHydrated: timelineWindow.hydrated,
+          timelineTruncated: timelineWindow.truncated,
+          closingPullRequests: closingPullRequests.length,
+        };
+      } else {
+        const referencingPRs = referencingMergedPullRequestsForIssue(item.number);
+        if (referencingPRs.length > 0) {
+          context.referencingMergedPullRequests = referencingPRs.slice(0, 10);
+          context.counts = {
+            ...context.counts!,
+            referencingMergedPullRequests: referencingPRs.length,
+          };
+        }
+      }
+    }
+    if (item.kind === "pull_request") {
+      pullRequest =
+        options.pullRequestPayload ??
+        readJson<unknown>(["api", `repos/${targetRepo()}/pulls/${item.number}`]);
+      const pullRecord = asRecord(pullRequest);
+      const reviewCommentsPath = `repos/${targetRepo()}/pulls/${item.number}/comments`;
+      let allReviewComments: unknown[] | undefined;
+      const readCompleteReviewComments = () =>
+        (allReviewComments ??= readPaged<unknown>(reviewCommentsPath));
+      // The prompt window and review digest share one complete thread read.
+      const readReviewCommentsWindow = () =>
+        ghPagedContextWindow<unknown>(reviewCommentsPath, pullRecord.review_comments, 40, {
+          page: (_path, page) => readCompleteReviewComments().slice((page - 1) * 100, page * 100),
+          paged: readCompleteReviewComments,
+        });
+      const hydration = hydratePullRequest({
+        pullRecord,
+        itemNumber: item.number,
+        targetRepo: targetRepo(),
+        ghPagedContextWindow: readContextWindow,
+        readReviewCommentsWindow,
+        readCompleteReviewComments,
+      });
+      const pullFilesWindow = hydration.files;
+      const pullFiles = pullFilesWindow.items;
+      const pullCommitsWindow = hydration.commits;
+      const pullCommits = pullCommitsWindow.items;
+      const pullReviewCommentsWindow = hydration.reviewComments;
+      pullReviewComments = pullReviewCommentsWindow.items;
+      const pullSecurity = hiddenPayloadSecurityReview(pullRecord.body, [
+        ...(allReviewComments ?? pullReviewComments),
+        ...readPaged<unknown>(`repos/${targetRepo()}/pulls/${item.number}/reviews`),
+      ]);
+      if (pullSecurity && !context.securityReview) context.securityReview = pullSecurity;
+      filteredPullReviewComments = filterReviewContextComments(pullReviewComments, item.number);
+      const fullPullReviewComments =
+        options.reviewCacheDigest || options.fullTimelineForRelations
+          ? hydration.completeReviewComments
+          : pullReviewComments;
+      digestPullReviewComments =
+        !options.reviewCacheDigest || fullPullReviewComments === pullReviewComments
+          ? filteredPullReviewComments
+          : filterReviewContextComments(fullPullReviewComments, item.number);
+      completePullReviewComments =
+        fullPullReviewComments === pullReviewComments
+          ? filteredPullReviewComments
+          : filterReviewContextComments(fullPullReviewComments, item.number);
+      // Preflight needs raw patches, but they must never enter persisted reports or prompts.
+      if (Buffer.byteLength(JSON.stringify(pullFiles), "utf8") <= 1024 * 1024) {
+        context.pullFilesRaw = pullFiles;
+      }
+      context.pullRequest = {
+        ...asRecord(compactPullRequest(pullRequest)),
+        ...compactPrimaryBody(
+          typeof pullRecord.body === "string"
+            ? reviewBodyWithoutPreflight(pullRecord.body)
+            : pullRecord.body,
+        ),
+      };
+      context.pullFiles = compactMappedWindow(
+        pullFiles,
+        pullFilesWindow.total,
+        80,
+        compactPullFile,
+      );
+      if (options.reviewCacheGitDir) {
+        hydratePullRequestReviewSource({
+          itemNumber: item.number,
+          pullRequest,
+          targetDir: options.reviewCacheGitDir,
+        });
+      }
+      context.pullCommits = compactMappedWindow(
+        pullCommits,
+        pullCommitsWindow.total,
+        80,
+        compactPullCommit,
+      );
+      if (
+        options.reviewCacheDigest &&
+        !pullCommitsWindow.truncated &&
+        pullCommitsWindow.total === pullCommits.length
+      ) {
+        const pullCommitsRevision = pullCommitContentRevision(pullCommits);
+        if (pullCommitsRevision) context.pullCommitsRevision = pullCommitsRevision;
+      }
+      context.pullReviewComments = compactMappedWindow(
+        filteredPullReviewComments.included,
+        filteredPullReviewComments.included.length,
+        40,
+        compactComment,
+      );
+      if (options.reviewCacheDigest) {
+        context.pullReviewCommentsRevision = reviewCommentContentRevision(
+          digestPullReviewComments.included.map(compactComment),
+        );
+        const pullReviewActivityCursor = fetchReviewedPrActivityCursor(
+          item.number,
+          fullPullReviewComments,
+        );
+        if (pullReviewActivityCursor) context.pullReviewActivityCursor = pullReviewActivityCursor;
+        const headSha = nonBlankStringOrUndefined(asRecord(pullRecord.head).sha);
+        context.pullChecks = headSha
+          ? pullChecksContext(
+              item.number,
+              headSha,
+              nonBlankStringOrUndefined(asRecord(pullRecord.base).ref),
+            )
+          : {
+              complete: false,
+              checkRuns: [],
+              checkRunsTruncated: true,
+              statuses: [],
+              statusesTruncated: true,
+            };
+      }
+      if (fullPullReviewComments.length < pullReviewCommentsWindow.total) {
+        // GitHub can advertise inline comments on an empty PR review history.
+        // The independent GraphQL cursor corroborates the list for labels only.
+        activityScope =
+          fullPullReviewComments.length === 0 &&
+          context.pullReviewActivityCursor === emptyGraphqlReviewActivity
+            ? labelOnlyActivityContextSymbol
+            : undefined;
+      }
+      context.counts = {
+        ...context.counts,
+        comments: commentsWindow.total,
+        commentsHydrated: commentsWindow.hydrated,
+        commentsTruncated: commentsWindow.truncated,
+        commentsIncluded: filteredComments.included.length,
+        commentsFiltered: filteredComments.filtered,
+        timeline: timelineWindow.total,
+        timelineHydrated: timelineWindow.hydrated,
+        timelineTruncated: timelineWindow.truncated,
+        pullFiles: pullFilesWindow.total,
+        pullFilesHydrated: pullFilesWindow.hydrated,
+        pullFilesTruncated: pullFilesWindow.truncated,
+        pullCommits: pullCommitsWindow.total,
+        pullCommitsHydrated: pullCommitsWindow.hydrated,
+        pullCommitsTruncated: pullCommitsWindow.truncated,
+        pullReviewComments: pullReviewCommentsWindow.total,
+        pullReviewCommentsHydrated: pullReviewCommentsWindow.hydrated,
+        pullReviewCommentsTruncated: pullReviewCommentsWindow.truncated,
+        pullReviewCommentsIncluded: filteredPullReviewComments.included.length,
+        pullReviewCommentsFiltered: filteredPullReviewComments.filtered,
+      };
+    }
+    const relationTimeline = fullTimeline ?? timeline;
+    const relatedOptions: Parameters<typeof relatedItemsContext>[0] = {
+      item,
+      issue,
+      comments: filteredComments.included,
+      timeline: relationTimeline,
+    };
+    if (pullRequest) relatedOptions.pullRequest = pullRequest;
+    const relatedPullReviewComments = digestPullReviewComments ?? filteredPullReviewComments;
+    if (relatedPullReviewComments)
+      relatedOptions.pullReviewComments = relatedPullReviewComments.included;
+    const relatedItems = relatedItemsContext(relatedOptions);
+    if (relatedItems.length) {
+      context.relatedItems = relatedItems;
+      const counts: NonNullable<ItemContext["counts"]> = {
+        comments: context.counts?.comments ?? commentsWindow.total,
+        commentsHydrated: context.counts?.commentsHydrated ?? commentsWindow.hydrated,
+        commentsTruncated: context.counts?.commentsTruncated ?? commentsWindow.truncated,
+        commentsIncluded: filteredComments.included.length,
+        commentsFiltered: filteredComments.filtered,
+        timeline: context.counts?.timeline ?? timeline.length,
+        relatedItems: relatedItems.length,
+      };
+      if (context.counts?.timelineHydrated !== undefined)
+        counts.timelineHydrated = context.counts.timelineHydrated;
+      if (context.counts?.timelineTruncated !== undefined)
+        counts.timelineTruncated = context.counts.timelineTruncated;
+      if (context.counts?.pullFiles !== undefined) counts.pullFiles = context.counts.pullFiles;
+      if (context.counts?.pullFilesHydrated !== undefined)
+        counts.pullFilesHydrated = context.counts.pullFilesHydrated;
+      if (context.counts?.pullFilesTruncated !== undefined)
+        counts.pullFilesTruncated = context.counts.pullFilesTruncated;
+      if (context.counts?.pullCommits !== undefined)
+        counts.pullCommits = context.counts.pullCommits;
+      if (context.counts?.pullCommitsHydrated !== undefined)
+        counts.pullCommitsHydrated = context.counts.pullCommitsHydrated;
+      if (context.counts?.pullCommitsTruncated !== undefined)
+        counts.pullCommitsTruncated = context.counts.pullCommitsTruncated;
+      if (context.counts?.pullReviewComments !== undefined)
+        counts.pullReviewComments = context.counts.pullReviewComments;
+      if (context.counts?.pullReviewCommentsHydrated !== undefined)
+        counts.pullReviewCommentsHydrated = context.counts.pullReviewCommentsHydrated;
+      if (context.counts?.pullReviewCommentsTruncated !== undefined)
+        counts.pullReviewCommentsTruncated = context.counts.pullReviewCommentsTruncated;
+      if (context.counts?.pullReviewCommentsIncluded !== undefined)
+        counts.pullReviewCommentsIncluded = context.counts.pullReviewCommentsIncluded;
+      if (context.counts?.pullReviewCommentsFiltered !== undefined)
+        counts.pullReviewCommentsFiltered = context.counts.pullReviewCommentsFiltered;
+      if (context.counts?.closingPullRequests !== undefined)
+        counts.closingPullRequests = context.counts.closingPullRequests;
+      context.counts = counts;
+    }
+    if (
+      options.fullTimelineForRelations &&
+      activityScope &&
+      sourceRevisionComments.length >= commentsWindow.total &&
+      (fullTimeline ?? timeline).length >= timelineWindow.total
+    ) {
+      context[activityScope] = {
+        comments: filterReviewContextComments(sourceRevisionComments, item.number).included.map(
+          compactComment,
+        ),
+        timeline: (fullTimeline ?? timeline).map(compactTimelineEvent),
+        pullReviewComments: (completePullReviewComments?.included ?? []).map(compactComment),
+      };
+    }
+    return context;
+  }
+
+  return { collectItemContext };
+}
+
+function hydratePullRequest(options: {
+  pullRecord: Record<string, unknown>;
+  itemNumber: number;
+  targetRepo: string;
+  readReviewCommentsWindow: () => ContextHydration<unknown>;
+  readCompleteReviewComments: () => unknown[];
+  ghPagedContextWindow: <T>(
+    path: string,
+    totalCount: unknown,
+    promptLimit: number,
+  ) => ContextHydration<T>;
+}) {
+  const files = options.ghPagedContextWindow<unknown>(
+    `repos/${options.targetRepo}/pulls/${options.itemNumber}/files`,
+    options.pullRecord.changed_files,
+    80,
+  );
+  const commits = options.ghPagedContextWindow<unknown>(
+    `repos/${options.targetRepo}/pulls/${options.itemNumber}/commits`,
+    options.pullRecord.commits,
+    80,
+  );
+  const reviewComments = options.readReviewCommentsWindow();
+  const completeReviewComments = reviewComments.truncated
+    ? options.readCompleteReviewComments()
+    : reviewComments.items;
+  return {
+    files,
+    commits,
+    reviewComments,
+    completeReviewComments,
+  };
+}

@@ -1,67 +1,27 @@
-import { codexLoginConfig, codexModelArgs, internalCodexModel } from "../codex-env.js";
-
-export { codexLoginConfig, codexModelArgs, internalCodexModel };
+import {
+  CLAWSWEEPER_APP_LOGIN,
+  CLAWSWEEPER_APP_NOREPLY_EMAIL,
+  CLAWSWEEPER_APP_SLUG,
+} from "../clawsweeper-bot-identity.js";
 
 export function ghCliEnv(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   return withoutColor({ ...process.env, ...overrides });
 }
 
-export function repairGhEnv(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
-  return ghCliEnv(overrides);
-}
-
-export function codexSubprocessEnv(): NodeJS.ProcessEnv {
-  const env = { ...process.env, ...clawsweeperGitIdentityEnv() };
-  delete env.GH_TOKEN;
-  delete env.GITHUB_TOKEN;
-  delete env.CLAWSWEEPER_CRABFLEET_AGENT_TOKEN;
-  delete env.CLAWSWEEPER_CRABFLEET_SERVICE_TOKEN;
-  delete env.CLAWSWEEPER_CRABFLEET_RUNNER_PTY_URL;
-  delete env.CLAWSWEEPER_CRABFLEET_WORK_STATE_URL;
-  for (const key of Object.keys(env)) {
-    if (/^CLAWSWEEPER_.*GH_TOKEN$/.test(key)) delete env[key];
-  }
-  if (process.env.GITHUB_ACTIONS === "true") {
-    delete env.OPENAI_API_KEY;
-    delete env.CODEX_API_KEY;
-  }
-  delete env.CLAWSWEEPER_INTERNAL_MODEL;
-  return withoutColor(env);
-}
-
-export function repairCodexReasoningEffort(value = process.env.CLAWSWEEPER_CODEX_REASONING_EFFORT) {
-  const effort = String(value ?? "high").trim() || "high";
-  return effort.toLowerCase() === "xhigh" ? "high" : effort;
-}
-
-export function repairCodexServiceTier(value = process.env.CLAWSWEEPER_CODEX_SERVICE_TIER) {
-  return String(value ?? "fast").trim() || "fast";
-}
-
+// Commits authored as the App slug show the App avatar, so the App login and
+// the legacy repair name map to it.
 export function clawsweeperGitUserName(): string {
   const configured = String(process.env.CLAWSWEEPER_GIT_USER_NAME ?? "").trim();
-  if (!configured || configured === "clawsweeper-repair" || configured === "clawsweeper[bot]") {
-    return "clawsweeper";
+  if (!configured || configured === "clawsweeper-repair" || configured === CLAWSWEEPER_APP_LOGIN) {
+    return CLAWSWEEPER_APP_SLUG;
   }
   return configured;
 }
 
 export function clawsweeperGitUserEmail(): string {
   return (
-    String(process.env.CLAWSWEEPER_GIT_USER_EMAIL ?? "").trim() ||
-    "274271284+clawsweeper[bot]@users.noreply.github.com"
+    String(process.env.CLAWSWEEPER_GIT_USER_EMAIL ?? "").trim() || CLAWSWEEPER_APP_NOREPLY_EMAIL
   );
-}
-
-export function clawsweeperGitIdentityEnv(): NodeJS.ProcessEnv {
-  const name = clawsweeperGitUserName();
-  const email = clawsweeperGitUserEmail();
-  return {
-    GIT_AUTHOR_NAME: name,
-    GIT_AUTHOR_EMAIL: email,
-    GIT_COMMITTER_NAME: name,
-    GIT_COMMITTER_EMAIL: email,
-  };
 }
 
 function withoutColor(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {

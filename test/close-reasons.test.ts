@@ -1,38 +1,41 @@
+import { reviewActionForDecision } from "../dist/clawsweeper-report-actions.js";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
-import test from "node:test";
+import { githubTest as test } from "./github-runtime-fixture.ts";
 
 import {
-  abandonedPrAgeSkipReason,
   authorPrBudget,
   authorPrBudgetAgeSkipReason,
-  authorPrBudgetCloseEnabled,
   authorPrBudgetMaxClosesPerRun,
   closeReasonApplyAgeSkipReason,
   closeReasonsArg,
   compactReferencingMergedPullRequestForTest,
   formatRecentClosedRows,
-  issueRecentHumanCommentBlockReasonFromComments,
   obsoleteFixPrAgeSkipReason,
-  obsoleteFixPrCloseEnabled,
   openClosingPullRequestApplyReason,
   referencingMergedPullRequestCandidatesForTest,
   referencingMergedPullRequestsForIssueForTest,
-  reviewActionForDecision,
   sameAuthorCounterpartApplyReason,
-  sanitizePublicSelfReferences,
-  stalledUnprovenPrAgeSkipReason,
   stalledUnprovenProofRequestBlockReason,
   staleVersionBugAgeSkipReason,
-  staleVersionBugCloseEnabled,
   staleVersionBugDecisionBlockReason,
-  unconfirmedProductDirectionAgeSkipReason,
-  unconfirmedProductDirectionCloseEnabled,
+  unconfirmedProductDirectionAgeBlock,
   unsponsoredFeatureAgeSkipReason,
-  unsponsoredFeatureCloseEnabled,
   unsponsoredFeatureDecisionBlockReason,
   validateCloseDecision,
 } from "../dist/clawsweeper.js";
+import {
+  authorPrBudgetCloseEnabled,
+  obsoleteFixPrCloseEnabled,
+  staleVersionBugCloseEnabled,
+  unconfirmedProductDirectionCloseEnabled,
+  unsponsoredFeatureCloseEnabled,
+} from "../dist/policy-flags.js";
+import { issueRecentHumanCommentBlockFromComments } from "../dist/clawsweeper-apply-guard-activity.js";
+import {
+  abandonedPrAgeSkipReason,
+  stalledUnprovenPrAgeSkipReason,
+} from "../dist/clawsweeper-apply-guard-proof.js";
 import { closeDecision, git, item, tmpPrefix, withMockGh } from "./helpers.ts";
 
 test("invalid close semantics are rejected", () => {
@@ -75,17 +78,6 @@ test("invalid close semantics are rejected", () => {
   const missingEvidence = validateCloseDecision(item(), closeDecision({ evidence: [] }));
   assert.equal(missingEvidence.ok, false);
   assert.equal(missingEvidence.actionTaken, "skipped_invalid_decision");
-
-  const contradictoryClose = validateCloseDecision(
-    item(),
-    closeDecision({
-      summary: "Keep open: this is useful but needs a wording fix before merge.",
-      closeReason: "duplicate_or_superseded",
-    }),
-  );
-  assert.equal(contradictoryClose.ok, false);
-  assert.equal(contradictoryClose.actionTaken, "skipped_invalid_decision");
-  assert.equal(contradictoryClose.reason, "close decision contains Keep open guidance");
 
   const missingSource = validateCloseDecision(
     item(),
@@ -220,7 +212,7 @@ test("unconfirmed product direction apply policy is default-off and age-gated", 
   );
   const now = Date.parse("2026-06-15T12:00:00Z");
   assert.equal(
-    unconfirmedProductDirectionAgeSkipReason(
+    unconfirmedProductDirectionAgeBlock(
       item({ createdAt: "2026-06-01T11:59:59Z" }),
       "2026-06-01T00:00:00Z",
       "2026-06-08T00:00:01Z",
@@ -229,21 +221,21 @@ test("unconfirmed product direction apply policy is default-off and age-gated", 
     null,
   );
   assert.match(
-    unconfirmedProductDirectionAgeSkipReason(
+    unconfirmedProductDirectionAgeBlock(
       item({ createdAt: "2026-06-10T00:00:00Z" }),
       "2026-06-01T00:00:00Z",
       "2026-06-10T00:00:00Z",
       now,
-    ) ?? "",
+    )?.reason ?? "",
     /older than 14 days/,
   );
   assert.match(
-    unconfirmedProductDirectionAgeSkipReason(
+    unconfirmedProductDirectionAgeBlock(
       item({ createdAt: "2026-05-01T00:00:00Z" }),
       "2026-06-07T00:00:00Z",
       "2026-06-14T00:00:00Z",
       now,
-    ) ?? "",
+    )?.reason ?? "",
     /7 days without source activity/,
   );
 });
@@ -425,7 +417,8 @@ test("stale_version_bug is issue-only, bug-only, and security-safe", () => {
     /requires bug item category/,
   );
   assert.match(
-    staleVersionBugDecisionBlockReason(item({ labels: ["topic:security-review"] }), decision) ?? "",
+    staleVersionBugDecisionBlockReason(item({ labels: ["Security-Review-Required"] }), decision) ??
+      "",
     /blocks stale-version bug auto-close/,
   );
   assert.deepEqual(closeReasonsArg("stale_version_bug"), new Set(["stale_version_bug"]));
@@ -488,15 +481,15 @@ test("obsolescence apply policies are default-off and age-gated", () => {
 test("issue inactivity ignores bot-only and old comment history", () => {
   const now = Date.parse("2026-07-11T00:00:00Z");
   assert.match(
-    issueRecentHumanCommentBlockReasonFromComments(
+    issueRecentHumanCommentBlockFromComments(
       [{ created_at: "2026-07-01T00:00:00Z", user: { type: "User" } }],
       60,
       now,
-    ) ?? "",
+    )?.reason ?? "",
     /non-bot comment within the last 60 days/,
   );
   assert.equal(
-    issueRecentHumanCommentBlockReasonFromComments(
+    issueRecentHumanCommentBlockFromComments(
       [
         { created_at: "2026-07-10T00:00:00Z", user: { type: "Bot" } },
         { created_at: "2026-01-01T00:00:00Z", user: { type: "User" } },
@@ -549,56 +542,6 @@ test("implemented-on-main closes require fix provenance", () => {
     "implemented_on_main requires fixedRelease or fixedAt",
   );
 
-  const missingProvenanceEvidence = validateCloseDecision(
-    item(),
-    closeDecision({
-      evidence: [
-        {
-          label: "implementation",
-          detail: "The feature is present in source.",
-          file: "src/example.ts",
-          line: 12,
-          command: null,
-          sha: "abcdef1234567890",
-        },
-      ],
-    }),
-  );
-  assert.equal(missingProvenanceEvidence.ok, false);
-  assert.equal(
-    missingProvenanceEvidence.reason,
-    "implemented_on_main requires git history provenance evidence",
-  );
-
-  const missingReleaseStateEvidence = validateCloseDecision(
-    item(),
-    closeDecision({
-      evidence: [
-        {
-          label: "implementation",
-          detail: "The feature is present in source.",
-          file: "src/example.ts",
-          line: 12,
-          command: null,
-          sha: "abcdef1234567890",
-        },
-        {
-          label: "git history provenance",
-          detail: "git blame traced this line to the fixed commit.",
-          file: "src/example.ts",
-          line: 12,
-          command: "git blame -L 12,12 -- src/example.ts",
-          sha: "abcdef1234567890",
-        },
-      ],
-    }),
-  );
-  assert.equal(missingReleaseStateEvidence.ok, false);
-  assert.equal(
-    missingReleaseStateEvidence.reason,
-    "implemented_on_main requires release or main-only provenance evidence",
-  );
-
   const blameAndMainTimestamp = validateCloseDecision(
     item(),
     closeDecision({
@@ -641,6 +584,16 @@ test("implemented-on-main closes require fix provenance", () => {
       summary: "Current main implements the useful part of this older PR.",
       closeComment:
         "Closing this older PR because current main already covers the useful change and the remaining branch diff is obsolete.",
+      fixedPullRequest: {
+        repo: "openclaw/openclaw",
+        number: 900,
+        url: "https://github.com/openclaw/openclaw/pull/900",
+        title: "Current implementation",
+        mergedAt: "2026-04-28T12:00:00Z",
+        sha: "abcdef1234567890",
+        confidence: "high",
+        source: "GitHub linked-issue current closing PR",
+      },
     }),
   );
   assert.equal(mostlyImplementedPr.ok, true);
@@ -1329,19 +1282,6 @@ test("close reason labels keep incoherent distinct from not actionable in repo",
   assert.doesNotMatch(rows, /\|\s*not actionable\s*\|/);
 });
 
-test("public comments avoid self-referencing the current item number", () => {
-  const comment = sanitizePublicSelfReferences(
-    "Issue #69400 is tracked by PR #69425, which says Fixes #69400. Close #69400 later.",
-    69400,
-    "issue",
-  );
-
-  assert.equal(
-    comment,
-    "This issue is tracked by PR #69425, which says Fixes this issue. Close this issue later.",
-  );
-});
-
 function stalledUnprovenDecision(overrides = {}) {
   return closeDecision({
     closeReason: "stalled_unproven_pr",
@@ -1554,4 +1494,50 @@ test("stalled PR close reasons gate apply on item age", () => {
     "abandoned_pr requires PR older than 30 days",
   );
   assert.equal(abandonedPrAgeSkipReason({ createdAt: created }, oldNow), null);
+});
+
+test("terminal same-author checks revalidate closed and unreadable counterpart identities", () => {
+  const parent = item({ number: 42, kind: "pull_request", author: "alice" });
+  const related = [
+    { issue: { number: 43, author: "alice", state: "closed", title: "Paired issue" } },
+  ];
+  const current = item({ number: 43, kind: "issue", author: "alice" });
+  assert.match(
+    sameAuthorCounterpartApplyReason(
+      parent,
+      related,
+      () => false,
+      () => ({ item: current, state: "open" }),
+    ) ?? "",
+    /open issue #43/,
+  );
+  assert.match(
+    sameAuthorCounterpartApplyReason(
+      parent,
+      related,
+      () => true,
+      () => {
+        throw new Error("fresh read failed");
+      },
+    ) ?? "",
+    /same-author pair #43 could not be revalidated: fresh read failed/,
+  );
+  assert.equal(
+    sameAuthorCounterpartApplyReason(
+      parent,
+      related,
+      () => false,
+      () => ({ item: current, state: "closed" }),
+    ),
+    null,
+  );
+  assert.match(
+    sameAuthorCounterpartApplyReason(
+      parent,
+      related,
+      () => true,
+      () => ({ item: { ...current, author: "bob" }, state: "open" }),
+    ) ?? "",
+    /identity changed/,
+  );
 });

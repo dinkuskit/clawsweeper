@@ -1,14 +1,26 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import test from "node:test";
+import { spawnSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { delimiter, dirname, join } from "node:path";
+import { githubTest as test } from "./github-runtime-fixture.ts";
 
+import * as runtime from "../dist/clawsweeper-github-runtime.js";
 import {
   applyRuntimeBudgetForTest,
   main,
   referencingMergedPullRequestsForIssueForTest,
 } from "../dist/clawsweeper.js";
+import { writeFakeScanner } from "./agent-input-scan-helpers.ts";
 import {
+  canonicalPullRequestClusterForTest,
   implementedCloseReport,
   lowSignalCloseReport,
   promotionGhMock,
@@ -17,6 +29,7 @@ import {
   tmpPrefix,
   withMockCodexProof,
   withMockGh,
+  withHangingGh,
 } from "./helpers.ts";
 
 function runtimeBudgetFixture(number: number) {
@@ -27,6 +40,8 @@ function runtimeBudgetFixture(number: number) {
   const reportPath = join(root, "apply-report.json");
   const cursorTracePath = join(root, "apply-cursor-trace.json");
   mkdirSync(itemsDir, { recursive: true });
+  mkdirSync(closedDir, { recursive: true });
+  symlinkSync(join(root, "unavailable-archive.md"), join(closedDir, "999.md"));
   mkdirSync(plansDir, { recursive: true });
   writeFileSync(join(itemsDir, `${number}.md`), implementedCloseReport({ number }), "utf8");
   return { root, itemsDir, closedDir, plansDir, reportPath, cursorTracePath };
@@ -38,15 +53,41 @@ function assertRuntimeYield(
 ) {
   const report = JSON.parse(readFileSync(fixture.reportPath, "utf8"));
   const cursorTrace = JSON.parse(readFileSync(fixture.cursorTracePath, "utf8"));
-  assert.deepEqual(report, [
-    {
-      number: 0,
-      action: "skipped_runtime_budget",
-      reason: report[0]?.reason,
-    },
-  ]);
+  assert.equal(report.length, 2);
+  assert.ok(report[0]?.number > 0);
+  assert.equal(report[0]?.action, "skipped_runtime_budget");
+  assert.deepEqual(report[1], {
+    number: 0,
+    action: "skipped_runtime_budget",
+    reason: report[0]?.reason,
+  });
   assert.match(report[0]?.reason ?? "", new RegExp(`max runtime ${maxRuntimeMs}ms reached`));
   assert.deepEqual(cursorTrace, { schema_version: 1, examined_item_numbers: [] });
+}
+
+const applyRuntimeClockPreload = `
+const { appendFileSync, existsSync, readFileSync } = require("node:fs");
+const { join, resolve } = require("node:path");
+const state = JSON.parse(readFileSync(join(__dirname, "runtime-clock.json"), "utf8"));
+// Concurrent gh dispatches receive absolute deadlines from the apply process.
+// Every process using this fixture must compare them against the same clock.
+Date.now = () => state.laterMs !== undefined && existsSync(state.laterAfterPath)
+  ? state.laterMs
+  : state.startedAtMs;
+if (process.argv[2] === "apply-decisions" &&
+    resolve(process.argv[1] || "") === state.entrypoint) {
+  Atomics.wait = (_array, _index, _value, milliseconds) => {
+    appendFileSync(state.sleepTracePath, JSON.stringify({ event: "wait", milliseconds }) + "\\n");
+    throw new Error("apply attempted an unnecessary synchronous wait");
+  };
+  appendFileSync(state.sleepTracePath, JSON.stringify({ event: "armed" }) + "\\n");
+}
+`;
+
+function writeApplyRuntimeClock(clockHookPath: string, state: Record<string, string | number>) {
+  writeFileSync(clockHookPath, applyRuntimeClockPreload, "utf8");
+  const fixture = { entrypoint: join(process.cwd(), "dist", "clawsweeper.js"), ...state };
+  writeFileSync(join(dirname(clockHookPath), "runtime-clock.json"), JSON.stringify(fixture));
 }
 
 test("apply runtime budget uses the token deadline as an absolute wall clock", () => {
@@ -85,50 +126,96 @@ test("apply runtime budget uses the token deadline as an absolute wall clock", (
   );
 });
 
+test("GitHub command timeouts and close delays share the elapsed runtime and flush reserve", (t) => {
+  let nowMs = 1_000_000;
+  t.mock.method(Date, "now", () => nowMs);
+  const isExpectedYield = (error: unknown): boolean =>
+    error instanceof runtime.GitHubRuntimeBudgetError &&
+    error.reason === "max runtime 15000ms reached before close";
+
+  runtime.withGitHubRuntimeBudget({ startedAtMs: nowMs, maxRuntimeMs: 15_000 }, () => {
+    assert.equal(runtime.githubCommandTimeoutMs(), 14_000);
+    nowMs += 6_000;
+    assert.equal(runtime.githubCommandTimeoutMs(20_000), 8_000);
+    assert.doesNotThrow(() => runtime.ensureRuntimeDelayFits(7_999, "before close"));
+    assert.throws(() => runtime.ensureRuntimeDelayFits(8_000, "before close"), isExpectedYield);
+    assert.throws(() => runtime.githubCommandTimeoutMs(), isExpectedYield);
+  });
+  assert.equal(runtime.githubCommandTimeoutMs(), undefined);
+  assert.doesNotThrow(() => runtime.ensureRuntimeDelayFits(30_000, "before close"));
+});
+
+test("lease cleanup can use the remaining run time after ordinary GitHub work yields", (t) => {
+  const start = 1_000_000;
+  let now = start + 6_000;
+  t.mock.method(Date, "now", () => now);
+  const deadline = { startedAtMs: start, maxRuntimeMs: 10_000 };
+  runtime.withGitHubRuntimeBudget({ ...deadline, leaseCleanupReserveMs: 3_000 }, () => {
+    assert.throws(() => runtime.githubCommandTimeoutMs(), runtime.GitHubRuntimeBudgetError);
+    runtime.withGitHubRuntimeBudget(deadline, () => {
+      assert.equal(runtime.githubCommandTimeoutMs(), 3_000);
+      now += 3_000;
+      assert.throws(() => runtime.githubCommandTimeoutMs(), runtime.GitHubRuntimeBudgetError);
+    });
+    assert.throws(() => runtime.githubCommandTimeoutMs(), runtime.GitHubRuntimeBudgetError);
+  });
+});
+
+test("run state and runtime budgets stay isolated across asynchronous commands", async () => {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  const now = Date.now();
+  const limited = runtime.withGitHubRun(() =>
+    runtime.withGitHubRuntimeBudget({ startedAtMs: now, maxRuntimeMs: 20_000 }, async () => {
+      await promise;
+      assert.ok(runtime.githubCommandTimeoutMs()! > 0);
+      assert.ok(runtime.githubCommandTimeoutMs()! <= 19_000);
+    }),
+  );
+  const unlimited = runtime.withGitHubRun(async () => {
+    assert.equal(runtime.githubCommandTimeoutMs(), undefined);
+    resolve();
+    await limited;
+    assert.equal(runtime.githubCommandTimeoutMs(), undefined);
+  });
+  await Promise.all([limited, unlimited]);
+});
+
 test("apply-decisions exits cleanly at an expired token deadline and retries the same item", () => {
   const fixture = runtimeBudgetFixture(728);
   const invocationLog = join(fixture.root, "gh-invocations.log");
   const originalDeadline = process.env.CLAWSWEEPER_APPLY_TOKEN_DEADLINE_MS;
   try {
-    withMockGh(
-      fixture.root,
-      `
-const { appendFileSync } = require("node:fs");
-appendFileSync(${JSON.stringify(invocationLog)}, "attempted\\n");
-setTimeout(() => {}, 10_000);
-`,
-      () => {
-        process.env.CLAWSWEEPER_APPLY_TOKEN_DEADLINE_MS = String(Date.now() - 1);
-        runApplyDecisionsForTest({
-          ...fixture,
-          extraArgs: ["--cursor-trace", fixture.cursorTracePath],
-        });
-        const stoppedReport = JSON.parse(readFileSync(fixture.reportPath, "utf8"));
-        assert.deepEqual(
-          stoppedReport.map((entry: { number: number; action: string }) => [
-            entry.number,
-            entry.action,
-          ]),
-          [[0, "skipped_runtime_budget"]],
-        );
-        assert.match(stoppedReport[0]?.reason ?? "", /^apply token budget reached/);
-        assert.deepEqual(JSON.parse(readFileSync(fixture.cursorTracePath, "utf8")), {
-          schema_version: 1,
-          examined_item_numbers: [],
-        });
-        assert.equal(existsSync(invocationLog), false, "expired token attempted a GitHub call");
-        assert.equal(existsSync(join(fixture.itemsDir, "728.md")), true);
+    withHangingGh(fixture.root, invocationLog, () => {
+      process.env.CLAWSWEEPER_APPLY_TOKEN_DEADLINE_MS = String(Date.now() - 1);
+      runApplyDecisionsForTest({
+        ...fixture,
+        extraArgs: ["--cursor-trace", fixture.cursorTracePath],
+      });
+      const stoppedReport = JSON.parse(readFileSync(fixture.reportPath, "utf8"));
+      assert.deepEqual(
+        stoppedReport.map((entry: { number: number; action: string }) => [
+          entry.number,
+          entry.action,
+        ]),
+        [[0, "skipped_runtime_budget"]],
+      );
+      assert.match(stoppedReport[0]?.reason ?? "", /^apply token budget reached/);
+      assert.deepEqual(JSON.parse(readFileSync(fixture.cursorTracePath, "utf8")), {
+        schema_version: 1,
+        examined_item_numbers: [],
+      });
+      assert.equal(existsSync(invocationLog), false, "expired token attempted a GitHub call");
+      assert.equal(existsSync(join(fixture.itemsDir, "728.md")), true);
 
-        process.env.CLAWSWEEPER_APPLY_TOKEN_DEADLINE_MS = String(Date.now() + 30_000);
-        runApplyDecisionsForTest({
-          ...fixture,
-          extraArgs: ["--max-runtime-ms", "2200", "--cursor-trace", fixture.cursorTracePath],
-        });
-        assert.match(readFileSync(invocationLog, "utf8"), /attempted/);
-        assertRuntimeYield(fixture, 2_200);
-        assert.equal(existsSync(join(fixture.itemsDir, "728.md")), true);
-      },
-    );
+      process.env.CLAWSWEEPER_APPLY_TOKEN_DEADLINE_MS = String(Date.now() + 30_000);
+      runApplyDecisionsForTest({
+        ...fixture,
+        extraArgs: ["--max-runtime-ms", "2200", "--cursor-trace", fixture.cursorTracePath],
+      });
+      assert.match(readFileSync(invocationLog, "utf8"), /attempted/);
+      assertRuntimeYield(fixture, 2_200);
+      assert.equal(existsSync(join(fixture.itemsDir, "728.md")), true);
+    });
   } finally {
     if (originalDeadline === undefined) delete process.env.CLAWSWEEPER_APPLY_TOKEN_DEADLINE_MS;
     else process.env.CLAWSWEEPER_APPLY_TOKEN_DEADLINE_MS = originalDeadline;
@@ -139,21 +226,49 @@ setTimeout(() => {}, 10_000);
 test("apply-decisions bounds a hung GitHub command and writes a resumable runtime yield", () => {
   const fixture = runtimeBudgetFixture(721);
   const maxRuntimeMs = 2_200;
+  // The hung mock only writes this marker if it outlives its 10s hang.
+  const hungCommandFinished = join(fixture.root, "hung-gh-finished");
+  const hungCommand = `setTimeout(() => require("node:fs").writeFileSync(${JSON.stringify(hungCommandFinished)}, ""), 10_000);`;
   try {
-    const startedAt = Date.now();
-    withMockGh(fixture.root, "setTimeout(() => {}, 10_000);", () => {
-      runApplyDecisionsForTest({
-        ...fixture,
-        extraArgs: [
+    withMockGh(fixture.root, hungCommand, () => {
+      const result = spawnSync(
+        process.execPath,
+        [
+          "dist/clawsweeper.js",
+          "apply-decisions",
+          "--target-repo",
+          "openclaw/clawsweeper",
+          "--items-dir",
+          fixture.itemsDir,
+          "--closed-dir",
+          fixture.closedDir,
+          "--plans-dir",
+          fixture.plansDir,
+          "--report-path",
+          fixture.reportPath,
+          "--limit",
+          "10",
+          "--processed-limit",
+          "1",
+          "--close-delay-ms",
+          "0",
           "--max-runtime-ms",
           String(maxRuntimeMs),
           "--cursor-trace",
           fixture.cursorTracePath,
         ],
-      });
+        // The child's clock starts after boot, so coverage instrumentation only
+        // slows a start this test does not measure.
+        { encoding: "utf8", env: { ...process.env, NODE_V8_COVERAGE: undefined } },
+      );
+      assert.equal(result.status, 0, result.stderr);
+      assert.match(result.stderr, /budget stop, resume next cycle:/);
+      assert.doesNotMatch(result.stderr, /failed apply/);
     });
 
-    assert.ok(Date.now() - startedAt < 4_000, "hung gh command exceeded the apply runtime bound");
+    // Process boot is outside this proof: the budget-derived timeout must stop the
+    // hung command before it finishes, whatever the wall time spent starting up.
+    assert.equal(existsSync(hungCommandFinished), false, "the hung gh command ran to completion");
     assertRuntimeYield(fixture, maxRuntimeMs);
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
@@ -210,59 +325,72 @@ test("concurrent apply invocations do not leak a runtime budget", async () => {
   }
 });
 
-test("apply-decisions yields instead of starting a GitHub retry that cannot fit", () => {
-  const fixture = runtimeBudgetFixture(722);
-  const maxRuntimeMs = 2_500;
-  try {
-    const startedAt = Date.now();
-    withMockGh(fixture.root, 'console.error("service unavailable"); process.exit(1);', () => {
-      runApplyDecisionsForTest({
-        ...fixture,
-        extraArgs: [
-          "--max-runtime-ms",
-          String(maxRuntimeMs),
-          "--cursor-trace",
-          fixture.cursorTracePath,
-        ],
+for (const { name, number, response } of [
+  {
+    name: "apply-decisions yields instead of starting a GitHub retry that cannot fit",
+    number: 722,
+    response: 'console.error("service unavailable"); process.exit(1);',
+  },
+  {
+    name: "apply-decisions yields instead of retrying malformed GitHub JSON past the deadline",
+    number: 726,
+    response: 'process.stdout.write("{");',
+  },
+]) {
+  test(name, () => {
+    const fixture = runtimeBudgetFixture(number);
+    const maxRuntimeMs = 2_500;
+    const invocationLog = join(fixture.root, "gh-invocations.log");
+    const sleepTracePath = join(fixture.root, "sleep-trace.jsonl");
+    const clockHookPath = join(fixture.root, "runtime-clock.cjs");
+    const itemPath = join(fixture.itemsDir, `${number}.md`);
+    const originalMarkdown = readFileSync(itemPath, "utf8");
+    const originalNodeOptions = process.env.NODE_OPTIONS;
+    try {
+      // The 2s retry cannot fit after the 1s flush reserve, even before any
+      // elapsed command time. Host startup must not choose a different yield path.
+      writeApplyRuntimeClock(clockHookPath, {
+        startedAtMs: Date.now(),
+        sleepTracePath,
       });
-    });
+      process.env.NODE_OPTIONS = [originalNodeOptions, `--require=${JSON.stringify(clockHookPath)}`]
+        .filter(Boolean)
+        .join(" ");
+      withMockGh(
+        fixture.root,
+        `require("node:fs").appendFileSync(${JSON.stringify(invocationLog)}, JSON.stringify(process.argv.slice(2)) + "\\n");\n${response}`,
+        () => {
+          runApplyDecisionsForTest({
+            ...fixture,
+            extraArgs: [
+              "--max-runtime-ms",
+              String(maxRuntimeMs),
+              "--cursor-trace",
+              fixture.cursorTracePath,
+            ],
+          });
+        },
+      );
 
-    assert.ok(
-      Date.now() - startedAt < maxRuntimeMs + 500,
-      "GitHub retry sleep ignored the remaining runtime",
-    );
-    assertRuntimeYield(fixture, maxRuntimeMs);
-  } finally {
-    rmSync(fixture.root, { recursive: true, force: true });
-  }
-});
-
-test("apply-decisions yields instead of retrying malformed GitHub JSON past the deadline", () => {
-  const fixture = runtimeBudgetFixture(726);
-  const maxRuntimeMs = 2_500;
-  try {
-    const startedAt = Date.now();
-    withMockGh(fixture.root, 'process.stdout.write("{");', () => {
-      runApplyDecisionsForTest({
-        ...fixture,
-        extraArgs: [
-          "--max-runtime-ms",
-          String(maxRuntimeMs),
-          "--cursor-trace",
-          fixture.cursorTracePath,
-        ],
-      });
-    });
-
-    assert.ok(
-      Date.now() - startedAt < maxRuntimeMs + 500,
-      "malformed JSON retry ignored the runtime bound",
-    );
-    assertRuntimeYield(fixture, maxRuntimeMs);
-  } finally {
-    rmSync(fixture.root, { recursive: true, force: true });
-  }
-});
+      assert.equal(readFileSync(sleepTracePath, "utf8"), '{"event":"armed"}\n');
+      assert.equal(
+        readFileSync(invocationLog, "utf8"),
+        `${JSON.stringify(["api", `repos/openclaw/clawsweeper/issues/${number}`])}\n`,
+        "apply must attempt the item fetch exactly once, without retrying",
+      );
+      assertRuntimeYield(fixture, maxRuntimeMs);
+      const report = JSON.parse(readFileSync(fixture.reportPath, "utf8"));
+      assert.equal(report[0]?.number, number);
+      assert.equal(report[0]?.reason, "max runtime 2500ms reached before GitHub retry");
+      assert.equal(readFileSync(itemPath, "utf8"), originalMarkdown);
+      assert.equal(existsSync(join(fixture.closedDir, `${number}.md`)), false);
+    } finally {
+      if (originalNodeOptions === undefined) delete process.env.NODE_OPTIONS;
+      else process.env.NODE_OPTIONS = originalNodeOptions;
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  });
+}
 
 test("apply-decisions preserves a runtime yield through post-proof freshness handling", () => {
   const fixture = runtimeBudgetFixture(723);
@@ -273,9 +401,9 @@ test("apply-decisions preserves a runtime yield through post-proof freshness han
       number: 723,
       title: "Provider route fallback",
       close_reason: "duplicate_or_superseded",
-      work_cluster_refs: JSON.stringify([
-        "Superseded by https://github.com/openclaw/openclaw/pull/400",
-      ]),
+      root_cause_cluster: canonicalPullRequestClusterForTest(
+        "https://github.com/openclaw/openclaw/pull/400",
+      ),
     }).replace(
       "Closing this PR because the branch is not a useful landing base.",
       "Closing this PR as superseded by https://github.com/openclaw/openclaw/pull/400.",
@@ -396,10 +524,12 @@ if (args[0] === "api" && args[1] === "-i" && /\\/issues\\/724\\/timeline(?:\\?|$
   }
 });
 
-test("apply-decisions yields instead of starting a post-close delay that cannot fit", () => {
+test("apply-decisions yields before closing when its post-close delay cannot fit", () => {
   const fixture = runtimeBudgetFixture(725);
   const maxRuntimeMs = 15_000;
   const proofLogPath = join(fixture.root, "proof.log");
+  const closeCommandLogPath = join(fixture.root, "close-command.log");
+  const sleepTracePath = join(fixture.root, "sleep-trace.jsonl");
   const clockHookPath = join(fixture.root, "runtime-clock.cjs");
   const originalNodeOptions = process.env.NODE_OPTIONS;
   const synced = reportWithSyncedReviewComment(
@@ -407,9 +537,9 @@ test("apply-decisions yields instead of starting a post-close delay that cannot 
       number: 725,
       title: "Provider route fallback",
       close_reason: "duplicate_or_superseded",
-      work_cluster_refs: JSON.stringify([
-        "Superseded by https://github.com/openclaw/openclaw/pull/400",
-      ]),
+      root_cause_cluster: canonicalPullRequestClusterForTest(
+        "https://github.com/openclaw/openclaw/pull/400",
+      ),
     }).replace(
       "Closing this PR because the branch is not a useful landing base.",
       "Closing this PR as superseded by https://github.com/openclaw/openclaw/pull/400.",
@@ -418,18 +548,21 @@ test("apply-decisions yields instead of starting a post-close delay that cannot 
     "duplicate_or_superseded",
   );
   writeFileSync(join(fixture.itemsDir, "725.md"), synced.report, "utf8");
-  writeFileSync(clockHookPath, `Date.now = () => ${Date.now()};\n`, "utf8");
+  writeApplyRuntimeClock(clockHookPath, {
+    startedAtMs: Date.now(),
+    sleepTracePath,
+  });
   process.env.NODE_OPTIONS = [originalNodeOptions, `--require=${JSON.stringify(clockHookPath)}`]
     .filter(Boolean)
     .join(" ");
   try {
-    const startedAt = Date.now();
     withMockGh(
       fixture.root,
       promotionGhMock({
         number: 725,
         title: "Provider route fallback",
         comment: synced.comment,
+        closeCommandLogPath,
         itemUpdatedAtAfterProofLogPath: proofLogPath,
         linkedPulls: {
           400: {
@@ -474,16 +607,117 @@ test("apply-decisions yields instead of starting a post-close delay that cannot 
       },
     );
 
-    assert.ok(
-      Date.now() - startedAt < maxRuntimeMs + 2_000,
-      "post-close delay ignored the remaining runtime",
-    );
+    assert.equal(readFileSync(sleepTracePath, "utf8"), '{"event":"armed"}\n');
+    assert.equal(readFileSync(proofLogPath, "utf8"), "proof\n");
+    assert.equal(existsSync(closeCommandLogPath), false, "budget yield must precede closing");
     assertRuntimeYield(fixture, maxRuntimeMs);
     const report = JSON.parse(readFileSync(fixture.reportPath, "utf8"));
-    assert.match(report[0]?.reason ?? "", /before close$/);
+    assert.equal(report[0]?.number, 725);
+    assert.equal(report[0]?.reason, "max runtime 15000ms reached before close");
+    assert.equal(existsSync(join(fixture.itemsDir, "725.md")), true);
+    assert.equal(existsSync(join(fixture.closedDir, "725.md")), false);
   } finally {
     if (originalNodeOptions === undefined) delete process.env.NODE_OPTIONS;
     else process.env.NODE_OPTIONS = originalNodeOptions;
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("coverage proof timeout uses the runtime left after linked PR hydration", () => {
+  const fixture = runtimeBudgetFixture(729);
+  const maxRuntimeMs = 600_000;
+  const hydratedPath = join(fixture.root, "linked-pull-hydrated");
+  const clockHookPath = join(fixture.root, "runtime-clock.cjs");
+  const binDir = join(fixture.root, "bin");
+  const startedAtMs = Date.now();
+  const original = {
+    NODE_OPTIONS: process.env.NODE_OPTIONS,
+    CODEX_BIN: process.env.CODEX_BIN,
+    PATH: process.env.PATH,
+  };
+  const synced = reportWithSyncedReviewComment(
+    lowSignalCloseReport({
+      number: 729,
+      title: "Provider route fallback",
+      close_reason: "duplicate_or_superseded",
+      root_cause_cluster: canonicalPullRequestClusterForTest(
+        "https://github.com/openclaw/openclaw/pull/400",
+      ),
+    }).replace(
+      "Closing this PR because the branch is not a useful landing base.",
+      "Closing this PR as superseded by https://github.com/openclaw/openclaw/pull/400.",
+    ),
+    729,
+    "duplicate_or_superseded",
+  );
+  writeFileSync(join(fixture.itemsDir, "729.md"), synced.report, "utf8");
+  // The covering PR issue read in proof hydration uses all runtime except the last 4 seconds.
+  writeApplyRuntimeClock(clockHookPath, {
+    startedAtMs,
+    laterMs: startedAtMs + maxRuntimeMs - 4_000,
+    laterAfterPath: hydratedPath,
+    sleepTracePath: join(fixture.root, "sleep-trace.jsonl"),
+  });
+  process.env.NODE_OPTIONS = [original.NODE_OPTIONS, `--require=${JSON.stringify(clockHookPath)}`]
+    .filter(Boolean)
+    .join(" ");
+  // The proof model hangs, so only its timeout can end it.
+  writeFakeScanner(binDir);
+  writeFileSync(
+    join(binDir, "codex"),
+    "#!/usr/bin/env node\nprocess.stdin.resume();\nsetTimeout(() => process.exit(1), 20_000);\n",
+    { mode: 0o755 },
+  );
+  process.env.CODEX_BIN = join(binDir, "codex");
+  process.env.PATH = `${binDir}${delimiter}${original.PATH ?? ""}`;
+  try {
+    withMockGh(
+      fixture.root,
+      `if (process.argv.slice(2).join(" ") === "api repos/openclaw/openclaw/issues/400") require("node:fs").writeFileSync(${JSON.stringify(hydratedPath)}, "");\n${promotionGhMock(
+        {
+          number: 729,
+          title: "Provider route fallback",
+          comment: synced.comment,
+          linkedPulls: {
+            400: {
+              number: 400,
+              title: "Provider cleanup",
+              html_url: "https://github.com/openclaw/openclaw/pull/400",
+              state: "closed",
+              merged_at: "2026-05-02T00:00:00Z",
+              updated_at: "2026-05-01T00:00:00Z",
+              body: "Includes the fallback route behavior from PR 729.",
+              comments: [],
+              labels: [],
+            },
+          },
+        },
+      )}`,
+      () => {
+        runApplyDecisionsForTest({
+          ...fixture,
+          targetRepo: "openclaw/openclaw",
+          extraArgs: [
+            "--apply-kind",
+            "all",
+            "--max-runtime-ms",
+            String(maxRuntimeMs),
+            "--cursor-trace",
+            fixture.cursorTracePath,
+          ],
+        });
+      },
+    );
+
+    const report = JSON.parse(readFileSync(fixture.reportPath, "utf8"));
+    assert.equal(report[0]?.number, 729);
+    assert.equal(report[0]?.action, "retry_pr_close_coverage_proof");
+    assert.match(report[0]?.reason ?? "", /Codex process timed out after 4000ms/);
+  } finally {
+    for (const [key, value] of Object.entries(original)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
     rmSync(fixture.root, { recursive: true, force: true });
   }
 });
@@ -494,6 +728,7 @@ test("apply-decisions records a successful close before yielding after it", () =
   const closeDelayMs = 8_000;
   const proofLogPath = join(fixture.root, "proof.log");
   const closeCommandLogPath = join(fixture.root, "close-command.log");
+  const sleepTracePath = join(fixture.root, "sleep-trace.jsonl");
   const clockHookPath = join(fixture.root, "runtime-clock.cjs");
   const startedAtMs = Date.now();
   const originalNodeOptions = process.env.NODE_OPTIONS;
@@ -501,10 +736,11 @@ test("apply-decisions records a successful close before yielding after it", () =
     lowSignalCloseReport({
       number: 727,
       title: "Provider route fallback",
+      pull_head_sha: "head-sha",
       close_reason: "duplicate_or_superseded",
-      work_cluster_refs: JSON.stringify([
-        "Superseded by https://github.com/openclaw/openclaw/pull/400",
-      ]),
+      root_cause_cluster: canonicalPullRequestClusterForTest(
+        "https://github.com/openclaw/openclaw/pull/400",
+      ),
     }).replace(
       "Closing this PR because the branch is not a useful landing base.",
       "Closing this PR as superseded by https://github.com/openclaw/openclaw/pull/400.",
@@ -513,15 +749,12 @@ test("apply-decisions records a successful close before yielding after it", () =
     "duplicate_or_superseded",
   );
   writeFileSync(join(fixture.itemsDir, "727.md"), synced.report, "utf8");
-  writeFileSync(
-    clockHookPath,
-    `const { existsSync } = require("node:fs");
-Date.now = () => existsSync(${JSON.stringify(closeCommandLogPath)})
-  ? ${startedAtMs + maxRuntimeMs - closeDelayMs}
-  : ${startedAtMs};
-`,
-    "utf8",
-  );
+  writeApplyRuntimeClock(clockHookPath, {
+    startedAtMs,
+    laterMs: startedAtMs + maxRuntimeMs - closeDelayMs,
+    laterAfterPath: closeCommandLogPath,
+    sleepTracePath,
+  });
   process.env.NODE_OPTIONS = [originalNodeOptions, `--require=${JSON.stringify(clockHookPath)}`]
     .filter(Boolean)
     .join(" ");
@@ -577,7 +810,11 @@ Date.now = () => existsSync(${JSON.stringify(closeCommandLogPath)})
       },
     );
 
-    assert.match(readFileSync(closeCommandLogPath, "utf8"), /pr close 727/);
+    assert.equal(readFileSync(sleepTracePath, "utf8"), '{"event":"armed"}\n');
+    assert.equal(readFileSync(proofLogPath, "utf8"), "proof\n");
+    const closeCommands = readFileSync(closeCommandLogPath, "utf8").trim().split("\n");
+    assert.equal(closeCommands.length, 1);
+    assert.match(closeCommands[0] ?? "", /^pr close 727(?: |$)/);
     const report = JSON.parse(readFileSync(fixture.reportPath, "utf8"));
     const cursorTrace = JSON.parse(readFileSync(fixture.cursorTracePath, "utf8"));
     assert.deepEqual(
@@ -587,8 +824,18 @@ Date.now = () => existsSync(${JSON.stringify(closeCommandLogPath)})
         [0, "skipped_runtime_budget"],
       ],
     );
+    assert.deepEqual(report[1], {
+      number: 0,
+      action: "skipped_runtime_budget",
+      reason: "max runtime 25000ms reached before close delay",
+    });
     assert.deepEqual(cursorTrace, { schema_version: 1, examined_item_numbers: [727] });
     assert.equal(existsSync(join(fixture.closedDir, "727.md")), true);
+    assert.match(
+      readFileSync(join(fixture.closedDir, "727.md"), "utf8"),
+      /^action_taken: closed$/m,
+    );
+    assert.equal(existsSync(join(fixture.itemsDir, "727.md")), false);
   } finally {
     if (originalNodeOptions === undefined) delete process.env.NODE_OPTIONS;
     else process.env.NODE_OPTIONS = originalNodeOptions;

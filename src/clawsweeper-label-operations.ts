@@ -1,0 +1,498 @@
+import { nextPrRatingLabels } from "./clawsweeper-rating.js";
+import {
+  FEATURE_SHOWCASE_LABEL,
+  GOOD_FIRST_ISSUE_LABEL,
+  IMPACT_LABEL_NAMES,
+  MATURITY_LABEL_NAMES,
+  MERGE_RISK_LABEL_NAMES,
+  NO_STALE_LABEL,
+  PRIORITY_LABELS,
+  PRIORITY_LABEL_NAMES,
+  PROOF_MEDIA_LABEL_NAMES,
+  PROOF_SUFFICIENT_LABEL,
+  PR_RATING_LABEL_NAMES,
+  PR_STATUS_LABEL_NAMES,
+  STALE_LABEL,
+  type MergeRiskLabelName,
+} from "./clawsweeper-policy.js";
+import type {
+  FeatureShowcase,
+  ImpactLabelName,
+  IssueAdvisoryLabelState,
+  MaturityLabelName,
+  OverallCorrectness,
+  PrRating,
+  PrStatusLabelKind,
+  RealBehaviorProof,
+  SecurityReview,
+  TriagePriority,
+} from "./clawsweeper-types.js";
+import { BULK_FILED_LABEL } from "./repair/exact-review-guard-labels.js";
+import {
+  hasNormalizedLabel,
+  isBulkFilerExemptAuthorAssociation,
+  isBulkFilerExemptRepositoryPermission,
+  normalizeLabelName,
+} from "./clawsweeper-item-policy.js";
+import { nextFeatureShowcaseLabels, nextPrStatusLabels } from "./clawsweeper-label-policy.js";
+import {
+  isIssueAdvisoryLabel,
+  nextImpactLabels,
+  nextIssueAdvisoryLabels,
+  nextMaturityLabels,
+  nextMergeRiskLabels,
+  nextPriorityLabels,
+  nextRealBehaviorProofMediaLabels,
+  nextRealBehaviorProofSufficientLabels,
+} from "./clawsweeper-label-selection.js";
+import { missingLabelError, type LabelMutations } from "./clawsweeper-label-mutations.js";
+
+// Sync operations write through one label mutation instance, so they share its batch.
+export function createLabelSyncOperations(mutations: LabelMutations) {
+  const {
+    removeIssueLabel,
+    ensurePriorityLabel,
+    ensureImpactLabel,
+    ensureBulkFilerLabel,
+    ensureMergeRiskLabel,
+    ensureIssueAdvisorySyncLabel,
+    ensureMaturityLabel,
+    ensurePrRatingLabel,
+    ensureFeatureShowcaseLabel,
+    ensurePrStatusLabel,
+    tryAddOptionalLabel,
+    ensureRealBehaviorProofSufficientLabel,
+    ensureRealBehaviorProofMediaLabel,
+  } = mutations;
+
+  function syncBulkFilerLabel(options: {
+    number: number;
+    labels: readonly string[];
+    bulkFilerDetected: boolean;
+    bulkFilerBelowThreshold?: boolean;
+    authorAssociation: string;
+    repositoryPermission?: string | null;
+    dryRun: boolean;
+    onMutation?: () => void;
+  }): { labels: string[]; changed: boolean } {
+    const hasBulkFilerLabel = hasNormalizedLabel(options.labels, BULK_FILED_LABEL);
+    if (
+      isBulkFilerExemptAuthorAssociation(options.authorAssociation) ||
+      isBulkFilerExemptRepositoryPermission(options.repositoryPermission)
+    ) {
+      if (!hasBulkFilerLabel) return { labels: [...options.labels], changed: false };
+      // This is ClawSweeper policy state, not a human triage label. Remove a
+      // pre-exemption value so owners and members are not still deprioritized.
+      const nextLabels = options.labels.filter(
+        (label) => normalizeLabelName(label) !== normalizeLabelName(BULK_FILED_LABEL),
+      );
+      if (options.dryRun) return { labels: nextLabels, changed: true };
+      removeIssueLabel(options.number, BULK_FILED_LABEL, options.onMutation);
+      return { labels: nextLabels, changed: true };
+    }
+    if (!options.bulkFilerDetected && hasBulkFilerLabel && options.bulkFilerBelowThreshold) {
+      // A confirmed below-threshold count means an earlier review-time count labeled
+      // this issue; a failed search never sets the flag and keeps the label.
+      const nextLabels = options.labels.filter(
+        (label) => normalizeLabelName(label) !== normalizeLabelName(BULK_FILED_LABEL),
+      );
+      if (options.dryRun) return { labels: nextLabels, changed: true };
+      removeIssueLabel(options.number, BULK_FILED_LABEL, options.onMutation);
+      return { labels: nextLabels, changed: true };
+    }
+    if (!options.bulkFilerDetected || hasBulkFilerLabel) {
+      return { labels: [...options.labels], changed: false };
+    }
+    const nextLabels = [...options.labels, BULK_FILED_LABEL];
+    if (options.dryRun) return { labels: nextLabels, changed: true };
+    ensureBulkFilerLabel(options.onMutation);
+    const applied = tryAddOptionalLabel({
+      number: options.number,
+      label: BULK_FILED_LABEL,
+      currentLabels: options.labels,
+      onMutation: options.onMutation,
+    });
+    return { labels: applied ? nextLabels : [...options.labels], changed: applied };
+  }
+  function syncPriorityLabel(options: {
+    number: number;
+    labels: readonly string[];
+    triagePriority: TriagePriority;
+    dryRun: boolean;
+    onMutation?: () => void;
+  }): { labels: string[]; changed: boolean } {
+    const nextLabels = nextPriorityLabels(options.labels, options.triagePriority);
+    const labelsToRemove = options.labels.filter(
+      (label) => PRIORITY_LABEL_NAMES.has(label) && !nextLabels.includes(label),
+    );
+    const labelToAdd = nextLabels.find(
+      (label) => PRIORITY_LABEL_NAMES.has(label) && !options.labels.includes(label),
+    );
+    const changed = labelsToRemove.length > 0 || Boolean(labelToAdd);
+    if (!changed) return { labels: nextLabels, changed };
+    if (options.dryRun) return { labels: nextLabels, changed };
+    if (labelToAdd) {
+      const priorityLabel = PRIORITY_LABELS.find((label) => label.name === labelToAdd);
+      if (priorityLabel) ensurePriorityLabel(priorityLabel, options.onMutation);
+    }
+    for (const label of labelsToRemove) {
+      removeIssueLabel(options.number, label, options.onMutation);
+    }
+    const syncedLabels = options.labels.filter((label) => !labelsToRemove.includes(label));
+    const added =
+      labelToAdd !== undefined &&
+      tryAddOptionalLabel({
+        number: options.number,
+        label: labelToAdd,
+        currentLabels: syncedLabels,
+        onMutation: options.onMutation,
+      });
+    if (added) syncedLabels.push(labelToAdd);
+    return { labels: syncedLabels, changed: labelsToRemove.length > 0 || added };
+  }
+  function syncOwnedLabels<LabelName extends string>(options: {
+    number: number;
+    labels: readonly string[];
+    nextLabels: string[];
+    ownedLabelNames: ReadonlySet<string>;
+    dryRun: boolean;
+    onMutation?: () => void;
+    ensureLabel: (label: LabelName, onMutation?: () => void) => void;
+  }): { labels: string[]; changed: boolean } {
+    const currentLabelKeys = new Set(options.labels.map((label) => label.toLowerCase()));
+    const nextLabelKeys = new Set(options.nextLabels.map((label) => label.toLowerCase()));
+    const labelsToAdd = options.nextLabels.filter(
+      (label): label is LabelName =>
+        options.ownedLabelNames.has(label) && !currentLabelKeys.has(label.toLowerCase()),
+    );
+    const labelsToRemove = options.labels.filter(
+      (label) => options.ownedLabelNames.has(label) && !nextLabelKeys.has(label.toLowerCase()),
+    );
+    const changed = labelsToAdd.length > 0 || labelsToRemove.length > 0;
+    if (!changed) return { labels: options.nextLabels, changed };
+    if (options.dryRun) return { labels: options.nextLabels, changed };
+    for (const label of labelsToRemove) {
+      removeIssueLabel(options.number, label, options.onMutation);
+    }
+    const syncedLabels = options.labels.filter((label) => !labelsToRemove.includes(label));
+    let added = false;
+    for (const label of labelsToAdd) {
+      options.ensureLabel(label, options.onMutation);
+      if (
+        tryAddOptionalLabel({
+          number: options.number,
+          label,
+          currentLabels: syncedLabels,
+          onMutation: options.onMutation,
+        })
+      ) {
+        syncedLabels.push(label);
+        added = true;
+      }
+    }
+    return { labels: syncedLabels, changed: labelsToRemove.length > 0 || added };
+  }
+  function syncImpactLabels(options: {
+    number: number;
+    labels: readonly string[];
+    impactLabels: readonly ImpactLabelName[];
+    dryRun: boolean;
+    onMutation?: () => void;
+  }): { labels: string[]; changed: boolean } {
+    return syncOwnedLabels<ImpactLabelName>({
+      ...options,
+      nextLabels: nextImpactLabels(options.labels, options.impactLabels),
+      ownedLabelNames: IMPACT_LABEL_NAMES,
+      ensureLabel: ensureImpactLabel,
+    });
+  }
+  function syncMaturityLabels(options: {
+    number: number;
+    labels: readonly string[];
+    maturityLabels: readonly MaturityLabelName[];
+    dryRun: boolean;
+    onMutation?: () => void;
+  }): { labels: string[]; changed: boolean } {
+    return syncOwnedLabels<MaturityLabelName>({
+      ...options,
+      nextLabels: nextMaturityLabels(options.labels, options.maturityLabels),
+      ownedLabelNames: MATURITY_LABEL_NAMES,
+      ensureLabel: ensureMaturityLabel,
+    });
+  }
+  function syncMergeRiskLabels(options: {
+    number: number;
+    labels: readonly string[];
+    mergeRiskLabels: readonly MergeRiskLabelName[];
+    dryRun: boolean;
+    onMutation?: () => void;
+  }): { labels: string[]; changed: boolean } {
+    return syncOwnedLabels<MergeRiskLabelName>({
+      ...options,
+      nextLabels: nextMergeRiskLabels(options.labels, options.mergeRiskLabels),
+      ownedLabelNames: MERGE_RISK_LABEL_NAMES,
+      ensureLabel: ensureMergeRiskLabel,
+    });
+  }
+  function syncIssueAdvisoryLabels(options: {
+    number: number;
+    labels: readonly string[];
+    state: IssueAdvisoryLabelState;
+    dryRun: boolean;
+    onMutation?: () => void;
+  }): { labels: string[]; changed: boolean } {
+    const nextLabels = nextIssueAdvisoryLabels(options.labels, options.state);
+    const currentLabelKeys = new Set(options.labels.map((label) => label.toLowerCase()));
+    const nextLabelKeys = new Set(nextLabels.map((label) => label.toLowerCase()));
+    const labelsToAdd = nextLabels.filter(
+      (label) =>
+        (isIssueAdvisoryLabel(label) ||
+          label.toLowerCase() === GOOD_FIRST_ISSUE_LABEL ||
+          label.toLowerCase() === NO_STALE_LABEL) &&
+        !currentLabelKeys.has(label.toLowerCase()),
+    );
+    const labelsToRemove = options.labels.filter(
+      (label) =>
+        (isIssueAdvisoryLabel(label) ||
+          label.toLowerCase() === STALE_LABEL ||
+          label.toLowerCase() === NO_STALE_LABEL) &&
+        !nextLabelKeys.has(label.toLowerCase()),
+    );
+    const changed = labelsToAdd.length > 0 || labelsToRemove.length > 0;
+    if (!changed) return { labels: nextLabels, changed };
+    if (options.dryRun) return { labels: nextLabels, changed };
+    for (const label of labelsToRemove) {
+      removeIssueLabel(options.number, label, options.onMutation);
+    }
+    const syncedLabels = options.labels.filter((label) => !labelsToRemove.includes(label));
+    let added = false;
+    for (const label of labelsToAdd) {
+      ensureIssueAdvisorySyncLabel(label, options.onMutation);
+      if (
+        tryAddOptionalLabel({
+          number: options.number,
+          label,
+          currentLabels: syncedLabels,
+          onMutation: options.onMutation,
+        })
+      ) {
+        syncedLabels.push(label);
+        added = true;
+      }
+    }
+    return { labels: syncedLabels, changed: labelsToRemove.length > 0 || added };
+  }
+  function syncFeatureShowcaseLabel(options: {
+    number: number;
+    labels: readonly string[];
+    isPullRequest: boolean;
+    itemCategory: string | undefined;
+    requiresNewFeature: boolean;
+    showcase: FeatureShowcase;
+    securityReview: Pick<SecurityReview, "status">;
+    overallCorrectness: OverallCorrectness;
+    dryRun: boolean;
+    onMutation?: () => void;
+  }): { labels: string[]; changed: boolean } {
+    const nextLabels = nextFeatureShowcaseLabels(options.labels, options);
+    const changed =
+      nextLabels.includes(FEATURE_SHOWCASE_LABEL) &&
+      !options.labels.includes(FEATURE_SHOWCASE_LABEL);
+    if (!changed) return { labels: nextLabels, changed };
+    if (options.dryRun) return { labels: nextLabels, changed };
+    ensureFeatureShowcaseLabel(options.onMutation);
+    if (
+      !tryAddOptionalLabel({
+        number: options.number,
+        label: FEATURE_SHOWCASE_LABEL,
+        currentLabels: options.labels,
+        onMutation: options.onMutation,
+      })
+    ) {
+      return { labels: [...options.labels], changed: false };
+    }
+    return { labels: nextLabels, changed };
+  }
+  function syncPrRatingLabel(options: {
+    number: number;
+    labels: readonly string[];
+    rating: Pick<PrRating, "overallTier">;
+    reviewFailed?: boolean;
+    dryRun: boolean;
+    onMutation?: () => void;
+  }): { labels: string[]; changed: boolean } {
+    const nextLabels = nextPrRatingLabels(options.labels, options.rating, options.reviewFailed);
+    const currentLabelKeys = new Set(options.labels.map((label) => label.toLowerCase()));
+    const nextLabelKeys = new Set(nextLabels.map((label) => label.toLowerCase()));
+    const labelsToRemove = options.labels.filter(
+      (label) => PR_RATING_LABEL_NAMES.has(label) && !nextLabelKeys.has(label.toLowerCase()),
+    );
+    const labelToAdd = nextLabels.find(
+      (label) => PR_RATING_LABEL_NAMES.has(label) && !currentLabelKeys.has(label.toLowerCase()),
+    );
+    const changed = labelsToRemove.length > 0 || Boolean(labelToAdd);
+    if (!changed) return { labels: nextLabels, changed };
+    if (options.dryRun) return { labels: nextLabels, changed };
+    if (labelToAdd) ensurePrRatingLabel(options.rating.overallTier, options.onMutation);
+    for (const label of labelsToRemove) {
+      removeIssueLabel(options.number, label, options.onMutation);
+    }
+    const syncedLabels = options.labels.filter((label) => !labelsToRemove.includes(label));
+    const added =
+      labelToAdd !== undefined &&
+      tryAddOptionalLabel({
+        number: options.number,
+        label: labelToAdd,
+        currentLabels: syncedLabels,
+        onMutation: options.onMutation,
+      });
+    if (added) syncedLabels.push(labelToAdd);
+    return { labels: syncedLabels, changed: labelsToRemove.length > 0 || added };
+  }
+  function syncPrStatusLabel(options: {
+    number: number;
+    labels: readonly string[];
+    statusKind: PrStatusLabelKind | null;
+    dryRun: boolean;
+    onMutation?: () => void;
+  }): { labels: string[]; changed: boolean } {
+    const nextLabels = nextPrStatusLabels(options.labels, options.statusKind);
+    const currentLabelKeys = new Set(options.labels.map((label) => label.toLowerCase()));
+    const nextLabelKeys = new Set(nextLabels.map((label) => label.toLowerCase()));
+    const labelsToRemove = options.labels.filter(
+      (label) => PR_STATUS_LABEL_NAMES.has(label) && !nextLabelKeys.has(label.toLowerCase()),
+    );
+    const labelToAdd = nextLabels.find(
+      (label) => PR_STATUS_LABEL_NAMES.has(label) && !currentLabelKeys.has(label.toLowerCase()),
+    );
+    const changed = labelsToRemove.length > 0 || Boolean(labelToAdd);
+    if (!changed) return { labels: nextLabels, changed };
+    if (options.dryRun) return { labels: nextLabels, changed };
+    if (options.statusKind && labelToAdd) {
+      ensurePrStatusLabel(options.statusKind, options.onMutation);
+    }
+    for (const label of labelsToRemove) {
+      removeIssueLabel(options.number, label, options.onMutation);
+    }
+    const syncedLabels = options.labels.filter((label) => !labelsToRemove.includes(label));
+    const added =
+      labelToAdd !== undefined &&
+      tryAddOptionalLabel({
+        number: options.number,
+        label: labelToAdd,
+        currentLabels: syncedLabels,
+        onMutation: options.onMutation,
+      });
+    if (added) syncedLabels.push(labelToAdd);
+    return { labels: syncedLabels, changed: labelsToRemove.length > 0 || added };
+  }
+  function syncRealBehaviorProofSufficientLabel(options: {
+    number: number;
+    labels: readonly string[];
+    proof: Pick<RealBehaviorProof, "status">;
+    dryRun: boolean;
+    onMutation?: () => void;
+  }): { labels: string[]; changed: boolean } {
+    const nextLabels = nextRealBehaviorProofSufficientLabels(options.labels, options.proof);
+    const hadLabel = options.labels.includes(PROOF_SUFFICIENT_LABEL);
+    const wantsLabel = nextLabels.includes(PROOF_SUFFICIENT_LABEL);
+    const changed = hadLabel !== wantsLabel;
+    if (!changed) return { labels: nextLabels, changed };
+    if (options.dryRun) return { labels: nextLabels, changed };
+    if (wantsLabel && !ensureRealBehaviorProofSufficientLabel(options.onMutation)) {
+      return { labels: [...options.labels], changed: false };
+    }
+    if (wantsLabel) {
+      if (
+        !tryAddOptionalLabel({
+          number: options.number,
+          label: PROOF_SUFFICIENT_LABEL,
+          currentLabels: options.labels,
+          onMutation: options.onMutation,
+        })
+      ) {
+        return { labels: [...options.labels], changed: false };
+      }
+    } else {
+      try {
+        removeIssueLabel(options.number, PROOF_SUFFICIENT_LABEL, options.onMutation);
+      } catch (error) {
+        if (!missingLabelError(error, PROOF_SUFFICIENT_LABEL)) throw error;
+        console.warn(
+          `Skipping optional label sync for ${PROOF_SUFFICIENT_LABEL}: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+    }
+    return { labels: nextLabels, changed };
+  }
+  function syncRealBehaviorProofMediaLabels(options: {
+    number: number;
+    labels: readonly string[];
+    proof: Pick<RealBehaviorProof, "evidenceKind">;
+    dryRun: boolean;
+    onMutation?: () => void;
+  }): { labels: string[]; changed: boolean } {
+    const nextLabels = nextRealBehaviorProofMediaLabels(options.labels, options.proof);
+    const currentLabelKeys = new Set(options.labels.map((label) => label.toLowerCase()));
+    const nextLabelKeys = new Set(nextLabels.map((label) => label.toLowerCase()));
+    const labelsToAdd = nextLabels.filter(
+      (label) => PROOF_MEDIA_LABEL_NAMES.has(label) && !currentLabelKeys.has(label.toLowerCase()),
+    );
+    const labelsToRemove = options.labels.filter(
+      (label) => PROOF_MEDIA_LABEL_NAMES.has(label) && !nextLabelKeys.has(label.toLowerCase()),
+    );
+    const changed = labelsToAdd.length > 0 || labelsToRemove.length > 0;
+    if (!changed) return { labels: nextLabels, changed };
+    if (options.dryRun) return { labels: nextLabels, changed };
+    const syncedLabels = [...options.labels];
+    for (const label of labelsToRemove) {
+      try {
+        removeIssueLabel(options.number, label, options.onMutation);
+        const index = syncedLabels.indexOf(label);
+        if (index >= 0) syncedLabels.splice(index, 1);
+      } catch (error) {
+        if (!missingLabelError(error, label)) throw error;
+        console.warn(
+          `Skipping optional label sync for ${label}: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+    }
+    for (const label of labelsToAdd) {
+      if (!ensureRealBehaviorProofMediaLabel(label, options.onMutation)) continue;
+      if (
+        tryAddOptionalLabel({
+          number: options.number,
+          label,
+          currentLabels: syncedLabels,
+          onMutation: options.onMutation,
+        })
+      ) {
+        syncedLabels.push(label);
+      }
+    }
+    return {
+      labels: syncedLabels,
+      changed:
+        syncedLabels.length !== options.labels.length ||
+        syncedLabels.some((label, index) => label !== options.labels[index]),
+    };
+  }
+
+  return {
+    syncBulkFilerLabel,
+    syncPriorityLabel,
+    syncImpactLabels,
+    syncMaturityLabels,
+    syncMergeRiskLabels,
+    syncIssueAdvisoryLabels,
+    syncFeatureShowcaseLabel,
+    syncPrRatingLabel,
+    syncPrStatusLabel,
+    syncRealBehaviorProofSufficientLabel,
+    syncRealBehaviorProofMediaLabels,
+  };
+}

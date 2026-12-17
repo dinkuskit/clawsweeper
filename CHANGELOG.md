@@ -5,9 +5,934 @@ All notable ClawSweeper changes are tracked here.
 This file was reconstructed from first-parent git history. Generated dashboard,
 checkpoint, and status-only commits are intentionally omitted.
 
-## 0.3.1 - Unreleased
+## 0.3.6 - Unreleased
+
+## 0.3.5 - 2026-11-26
+
+- Avoid unnecessary re-reviews when GitHub delays updating a pull request after a ClawSweeper closeout comment.
+- Prepare requester permission checks that preserve WRITE and self-review rights, reject association-only grants, and refresh authority before label writes and resumed review admission.
+- Follow short GitHub Actions pages when more runs or jobs remain, while preserving incomplete-census safeguards.
+- Move PR priority and impact classification out of full review into a bounded, low-cost parallel diff/source classifier using the existing issue classification rubric, including review-skipped maintainer PRs; full review preserves these labels and retains finding severity, merge risk, proof and readiness.
+- Give OpenClaw PR reviews more specific guidance on removing low-value test code and record which surviving check catches the same regression or why the behavior can go untested.
+- Retry transient PR classification failures once from fresh source before publication, and truncate oversized diffs to a byte budget instead of failing large PRs, retaining usage and sanitized diagnostics without replaying uncertain label writes.
+- PR classification returns refused source-tool arguments to the model instead of failing, and ignores unrelated label and `updated_at` churn when checking snapshot freshness.
+- Preserve measured review token counts in existing attempt receipts and add a bounded offline report that distinguishes measured, cached, and unavailable usage.
+- Require a surviving assertion and a specific fault for every behavior covered by a suggested test cut.
+
+## 0.3.4 - 2026-11-21
+
+- Exclude challenger-crab and diamond-lobster issue ratings from the openclaw/openclaw bulk-filer count only; retain completed-only counting elsewhere and burst protection for unrated and lower-rated reports (https://github.com/openclaw/clawsweeper/issues/1770). Thanks @holgergruenhagen.
+- The apply continuation and review backstops in `sweep.yml` no longer queue runs when the active-run list cannot be read; scheduled runs continue the lanes instead of a possible duplicate.
+- Apply now posts its own mutation lease comment only right before its first write to an item, instead of on every visit. Deleting the lease moved the item's `updated_at`, and the next apply read it as source drift and requeued a full review. So close proposals kept open for a maintainer decision (openclaw/openclaw#196836, #197741, #191008, #187774, #189332) were re-reviewed about every hour. A kept-open visit now makes no GitHub writes. This reverts the post-release receipt from https://github.com/openclaw/clawsweeper/pull/2212: GitHub returns the pre-delete `updated_at` on most reads made right after a delete, so a read-back receipt could not work.
+- Stop PR reviews from demanding proof for speculative races and in-flight revocation: authority-chain review now triggers only on changed authorization decisions, revocation applies to the next request, P3 findings are advisory, and unrequested race machinery or single-use helpers become findings instead.
+- Admit the exact synthetic loopback CDP fixture in existing-session profile tests without weakening other input-scanner checks.
+- Keep bounded coverage census sweeps progressing through finite payload churn by atomically reclaiming obsolete prior-pass staging rows under byte pressure without raising storage limits or discarding accepted current-pass progress.
+- Keep fresh Coverage census queries from failing cross-host timestamp fences by negotiating bounded, server-issued observation windows while retaining legacy, stale-source, capacity, and checkpoint guards.
+- Keep bounded coverage producers draining removable retired-generation payloads within the existing control budget so large static repositories do not wait many scheduled runs for refresh to resume.
+- The coverage census now releases its control lease when a run finishes or fails, so the next scheduled run starts at once. Before, it failed with `census_failed phase=start category=lease` for up to five minutes, which was 2 of the last 12 census failures. A failed GitHub census read now also logs a fixed `read_fault` label (`timeout`, `rate_limited`, `http_5xx`, `http_4xx`, `graphql` or `unknown`) without the raw, possibly private error text.
+- Normalize dashboard strict file paths to POSIX slashes so baseline checks match on Windows.
+- Restore the measured four-core allocation for repair containment smoke jobs after the Blacksmith runner capacity change.
+- Avoid repeating the dashboard typecheck in CI test shards and coverage replay while retaining the required dashboard check.
+- Let ClawSweeper review ClawRouter's synthetic bootstrap origin-rejection fixture while retaining exact value, detector, decoder and verification checks.
+- Batch main CodeQL analysis every six hours while preserving pull request and manual scans.
+- Read every page of a commit's check runs and statuses; openclaw PR heads usually carry over 100 check runs, which left review caching disabled and close guards reading partial CI activity.
+- Add privacy-bounded Coverage ACCEPT operation and fault diagnostics while preserving original exceptions, checkpoint fences, and retry behavior; this improves diagnosis and does not itself recover failed censuses.
+- Explain all five Coverage backlog statuses with matching info tips available on hover, keyboard focus, and tap. Thanks @brokemac79.
+- Add privacy-safe phase, failure category, and bounded progress diagnostics for Coverage census failures while preserving control-error compatibility, failed-closed reporting, and the original read failure when its checkpoint is rejected.
+- Resume bounded coverage censuses through existing publisher modes, preserve qualified as-of evidence during unchanged refreshes, and show completeness without partial fleet percentages.
+- Add a manual-only, guarded read-only Coverage credential comparison with bounded requests and redacted aggregate diagnostics that distinguish rate limits, authentication, and ambiguous denials; no production collector behavior changes.
+- Invalidate pending coverage verification and promotion witnesses when count metadata drifts, retaining Unknown until fresh matching sweeps qualify.
+- Fix coverage refresh failing before publication when GitHub count responses omit an unrequested repository identity; verify query-faithful CLI publication and pinned-predecessor stored-state compatibility.
+- Keep coverage Unknown after count drift during cleanup until fresh verification, and retain bounded failure reports when repository discovery fails.
+- Keep bounded coverage summaries available when count or census publication fails, while preserving the original failing exit and sanitized diagnostics.
+- Restore truthful aggregate-only weekly coverage Markdown after coverage publication, with bounded public reads and explicit Unknown results for unavailable or mismatched review windows.
+- Show repository-specific dashboard matches before applying list limits, and distinguish missing selection data from genuinely empty stored-corpus results. Thanks @brokemac79.
+- Separate recorded-open, source-changed, unknown and historical dashboard assessment flags, with explicit review age and current-source limits. Thanks @brokemac79.
+- Qualify the exact synthetic custom-endpoint credential-rejection regression for review input scanning without exempting other URI credentials or source lines.
+- Count every page of a PR head's check runs in the dashboard's live CI status; openclaw PRs with failures past the first 100 runs were shown green.
+- Qualify the reformatted check-link line and existing github-detail credential fixtures so reviews touching detail-checks.test.ts or detail.test.ts are not refused by the input scanner.
+- Stop guarded dead-letter cleanups that the queue keeps refusing from spending the whole closed-target recheck budget, so later closed targets get cleaned up.
+- Report dead letters whose target still has another queued publication as `target_item_active` instead of eligible, matching the fence guarded cleanup and fresh recovery enforce.
+- Keep the newest buckets when the public GitHub egress view is truncated, so recent incident traffic is not the part dropped.
+- `--force-unchanged` parked recovery now resets only spent budgets (retry attempts and the source-drift loop counter); unchanged policy holds such as maintainer-request-required no longer consume the per-run recovery cap.
+- Read bounded public Gitcrawl cluster context from an explicitly selected service during review, preserving unknown freshness and holding apply and review-start publication until their guards support the service.
+- Add an hourly GitHub scale canary that alerts Discord when reviews start failing in source preparation or a target repository nears a GitHub limit a reader is bounded by.
+- Close-guard head activity reads only force-push events over GraphQL instead of downloading the full PR timeline (3.8 MB and about 12 s on the largest openclaw PR).
+- Show an advisory source comparison in completed keep-open PR review details without treating local preflight summaries as review proof.
+- Hot intake now also skips an already-reviewed issue whose only new activity is ClawSweeper's own write when its review predates the current review policy. The claim-time no-op ignores policy, so every hot offer for such an issue was a no-op and the policy re-review never happened (esp-openclaw-node#92, clawscan#69). Backfill still offers these issues and re-reviews them for real.
+- Stop ClawSweeper from re-reviewing issues because of its own review writes. The claim-time ownership check now uses the review writer's own source-revision function. Its separate copy lowercased commenter logins, so on any issue with a capitalized commenter it never recognized ClawSweeper's own edit, and the issue got a full review every hour (for example esp-openclaw-node#67 and clawhub#3439). Hot intake also no longer offers an already-reviewed issue whose only new activity is ClawSweeper's own write. Before, an issue due on its normal cadence was offered on every hot pass as a no-op that recorded nothing, which is how esp-openclaw-node#92 reached queue revision 364.
+- Reviews reuse exact approved synthetic credential values across surrounding file edits, while arbitrary credentials and normalized Postgres findings remain blocked by the input scanner.
+- Report the real read-only checkout inspection failure reason instead of OpenClaw plugin warnings printed to stderr.
+- Intake no longer classifies an item that already has a published ClawSweeper review. Each re-review re-added the preliminary `clawsweeper:intake:*` label, and the publisher removed it minutes later. That removal arrived as an organic `unlabeled` event, which reset the source-drift loop breaker, so openclaw/openclaw#196836 was reviewed about every hour (48 label cycles, queue revision 168) and kept `review_runaway` red. The skip also saves the paid intake inference on every re-review.
+- Correct the local review package guide to identify the published v0.3.3 release and distinguish it from development qualification artifacts.
+- Allow both local committed-range review commands to review unlisted and private repositories using their own instructions, without hosted registration or close authority.
+- Link local review scanner prerequisites and classification guidance to the canonical TruffleHog bootstrap pin.
+- Use the frozen patched Wrangler toolchain for maintained local Worker proofs instead of downloading older runtimes.
+- Read daily maintainer notifications from the verified published-report API instead of checking out report files, retaining public links and explicit partial coverage.
+- Qualify the exact synthetic MCP Apps sandbox-origin negative-URL fixture across observed native decoder variants without relaxing other secret-scanning checks.
+- Keep item titles, assessment metadata and review freshness readable in narrow dashboard cards, with reachable mobile sections and repository search. Thanks @brokemac79.
+- Qualify the existing password-free JDBC test fixture in the exact source revisions used by [OCE PR 5398](https://github.com/openclaw/openclaw-enterprise/pull/5398).
+- Recognize the newly observed native decoder variants of two already reviewed OCE sign-in fixtures without widening its source or credential checks.
+- Recognize the exact historical OCE harness-origin rejection fixture in its retained source and patch.
+- Recognize the exact password-free OCE JDBC configuration fixture without exempting other JDBC findings or source material from review-input scanning.
+- Qualify the exact OpenClaw Enterprise sign-in URL-rejection fixtures while keeping changed source, other findings, and unobserved decoders blocked.
+- Keep OpenClaw's own credentials, such as OPENCLAW_GATEWAY_TOKEN and OPENCLAW_GATEWAY_PASSWORD, out of the OpenClaw-runner review agent: its environment still receives OPENCLAW_* operational controls, but no longer any OPENCLAW_* name ending in _TOKEN, _PASSWORD, _SECRET, _API_KEY or _PRIVATE_KEY.
+- Let OpenClaw-runner reviews pass the checkout inspection on OpenClaw releases that keep session transcripts in their database: a small read-receipt plugin, loaded only into the inspection agent, records each transcript message through the before_message_write hook, and the inspection gets up to 120 seconds instead of 30 to cover a cold start in a fresh state directory.
+- Run OpenClaw-runner reviews without memory plugins: each job uses a fresh, discarded state directory, so memory only synced the workspace and session through an embeddings API, and that pending work could fail the CLI after the review turn had already finished.
+- Stop re-offering an issue for review when its only activity since the last review is ClawSweeper's own review write; normal review cadence still applies.
+- Qualify the exact synthetic push-relay URL rejection fixture while retaining scanner verification and unrecognized-finding refusals.
+- Qualify the exact synthetic Chrome MCP endpoint-rejection fixture so browser snapshot reviews can pass source admission without weakening scanner checks.
+- Keep exact-review leases usable when a GitHub repository's casing differs from its stored queue key.
+- Keep background re-review start statuses in existing durable comments with lossless bytes, size-limit fallback, and fenced leases that survive apply publication, avoiding repeated subscriber notifications while preserving review history and recovery.
+- The structural relation probe treats an incomplete GitHub issue search with no match as unknown, so a review is not reused from cache on a possibly missing related issue.
+- Update local dashboard and proof tooling to official Workerd releases that reject the compromised certificate keys.
+- Prepare separate author review cohorts and requester maintainer checks without changing active admission.
+- Add an explicit private operator command for fresh review-authority observations with actionable, redacted configuration diagnostics, without changing review admission.
+- Add an explicit private observer mode that binds a positive outside-collaborator ID and login without treating membership lookup failures as non-membership.
+- Resolve review blob sizes with a targeted GraphQL lookup instead of a recursive tree listing, which GitHub truncates for openclaw/openclaw and which failed reviews with review_blob_metadata_unavailable.
+- Report a PR whose only open item is a maintainer decision as ready and awaiting that decision: the decision renders once under Decision needed instead of as a Before-merge checkbox, the review-state marker stays `blocked` for released readers but adds `hold=maintainer_decision`.
+- Update Markdown parsing and dashboard dependencies to fix denial-of-service, TLS, redirect, integrity, and development-server vulnerabilities, and refresh compatible validation tools.
+- Normalize test runner target file paths to POSIX slashes so test targets and child arguments match across platforms.
+- Link terminal input-scan failures to their existing diagnostic artifact and document a bounded, exact-run inspector without exposing scan details in public summaries.
+- Explain managed scanner setup failures with safe phase and HTTP status diagnostics while preserving fail-closed review admission.
+- Release items held by the input scanner before the exact-value approvals in #2201 so they are reviewed again on their next scheduled pass.
+- Fix the scheduler monitoring command to list sweep workflow runs regardless of their task-specific names.
+- Prepare pinned service-backed relationship context before applying review decisions while retaining fresh GitHub source, lease, and mutation guards.
+- Allow service-selected review runs to import completed review artifacts and work plans without requiring a cluster read; GitHub apply remains held.
+- Allow review-start reservations with the Gitcrawl service selected by checking live issue comments or the PR head without hydrating related context; apply remains held.
+- Dashboard status warnings retain bounded GitHub failure causes through projection and caching, distinguishing HTTP rejection, timeout, transport failure and incomplete census without exposing upstream text.
+- Stop the dashboard status refresh from timing out on an unfiltered workflow-run listing; status-filtered censuses already cover every run state.
+- Identify unavailable dashboard telemetry sections and retain worker-health failure signals when reusing cached samples.
+- Stop dashboard status refreshes from stalling on a GitHub App token mint started by another request; in-flight mints are now shared only within one status refresh.
+- Keep rerun workers and health samples tied to their selected workflow attempt instead of reusing jobs from another attempt.
+- Keep dashboard workflow counts, activity, and health sampling consistent when GitHub feeds return different states of the same run.
+- Stuck queued-run remediation now records a run as a permanent zombie on any HTTP 409 cancel response for a run it has just confirmed as queued. This includes GitHub's "is not in progress" variant, so the oldest ghost no longer takes a cancellation slot on every pass.
+- Stuck queued-run remediation now reads only the newest page of each workflow's history, so a pass finishes in about 20 seconds instead of spending its whole 2-minute budget on history and cancelling nothing. Runs that GitHub refuses to cancel because they "have not been queued yet" are recorded as permanent zombies, so they stop using up the 10 cancellation slots each pass.
+- Join Coverage to source-timestamped live-open identities, show uncertain censuses as unknown, and separate stored review history from live review evidence. Keep anonymous coverage aggregate-only and verify current repository visibility before publishing identifying build data.
+- Qualify the existing synthetic credential URL in OpenClaw's update failure report redaction test, so reviews of PRs touching `update-failure-report-config.test.ts` are no longer refused.
+- Add bounded public evidence drilldowns for queue warnings and per-target repeated-claim counts/history, with explicit missing-data and privacy limits.
+- Stop refusing reviews of the exact existing OpenClaw website password-only URL rejection fixture while retaining strict source attribution.
+- Qualify the exact synthetic workspace-picker URI rejection fixture with pinned native scanner identities and complete source witnesses, while continuing to refuse altered inputs.
+
+## 0.3.3 - 2026-10-29
+
+- Stop placeholder-recovery polls from retaining unrelated comment bodies while preserving event ordering, pending placeholders, and the full comment API.
+- Tell authors of stale PR reviews to comment `@clawsweeper re-review`, since later pushes are not reviewed automatically.
+- Allow credential-free Team work-session provenance links on RoboClaw and GitHub-verified OpenClaw organization PRs without weakening privacy or proof requirements. Thanks @brokemac79.
+- Restore scheduled audits, which failed on every run since 2026-10-19 because the workflow token was rejected as an invalid audit read token.
+- Require one fresh final whole-branch review before publication or handoff, with optional early feedback and fresh review after relevant changes; retain separate proof, ClawSweeper, CI, and landing gates.
+- Keep issue close proposals open when a human locks the issue after review. Thanks @brokemac79.
+- Keep local committed-range contributor proof requirements independent of Git author display names, without treating local names as verified bot or Team identities.
+- Skip unusable polling cache repairs without webhook coverage, and honor equal-timestamp comment deletions so stale bodies do not remain protected.
+- Defer exact reviews the model provider throttles instead of retrying them as failures every few minutes.
+- Prepare target-bound permission acquisition for review authority without changing active admission, transport retries, or caches.
+- Confirm the human-review hold before removing existing stop-command protection, and fail safely instead of acknowledging failed or unverified label changes.
+- Measure webhook payload bytes eligible for retirement in the bounded, read-only storage census.
+- Count current exact and scheduled review runs in the dashboard's worker error rate, which was reporting 0% because it sampled none of them.
+
+## 0.3.2 - 2026-10-28
+
+- Distinguish submitted publication outcome kinds from accepted and skipped acknowledgements in batch completion and cleanup summaries.
+- Admit the existing browser CDP discovery URI fixture after OpenClaw renamed its test variable, so reviews of PRs touching `pw-session.connections.test.ts` are no longer refused.
+- Preserve canonical verification baseline provenance across operator updates and require an independently reviewed baseline checksum for rechecks.
+- Expose the local review package as `clawsweeper`, with matching help and installation examples while keeping the scoped package private.
+- Refresh the dashboard review corpus hourly from only the canonical records changed since the last refresh, in its own workflow, so publishing the dashboard never waits on or times out in a full record export.
+- Publish reviews successfully when a repository has no labels, using paginated REST label catalogs.
+- Refresh the isolated GitHub telemetry proof to checksum-pinned GitHub CLI 2.102.1 and the local release rehearsal to its qualified patched Node producer.
+- Skip package installation for routine GitHub activity by applying the shared event admission policy before workflow setup, while preserving delivery reports and maintainer command routing.
+- Keep local package release rehearsals as the default and permit explicit publication only from the matching signed version tag, verified against the frozen signer policy and the current protected default-branch policy before every release write; preserve the original draft and asset bytes on publisher retries.
+- Local PR review reports compare advisory preflight source with the observed target, merge base, and head, without treating self-reported completion as review proof.
+- Compress retained webhook snapshots and lifecycle projections losslessly, preserving placeholder protection and logical state, with bounded explicit maintenance for historical rows and a codec-capable deployment rollback floor.
+- Skip dashboard-only typechecking in Node-only audit, review, apply and failed-review retry jobs while retaining both Node compiler profiles and required dashboard CI.
+- Skip three-platform local package qualification for explicitly classified operational-only pull requests while preserving full qualification for package inputs and unknown changes.
+- Keep audit and failed-review retry jobs on the source revision used for hydration, dependency installation, and build; let the existing state publisher refresh the separate operational-state repository.
+- Hydrate only claimed publication records under the batch heartbeat and preparation deadline, avoiding whole-repository setup stalls.
+- Clarify that the queue runaway alert counts claimed review runs, including runs that skip model execution, and that Cloudflare storage size excludes free pages.
+- Let a dashboard corpus rebuild span several hourly runs instead of timing out when stored snapshots lag far behind the journal.
+- Let the canonical record snapshot resume across runs instead of timing out on a large backlog, which had stopped scheduled re-reviews of openclaw/openclaw.
+- Repair review decisions that use an issue-only or PR-only close reason on the wrong subject before publication, and classify older invalid artifacts as policy failures instead of unknown publication errors.
+- Reuse npm download caches in the secretless review-network smoke job while preserving fresh pinned Codex installations and isolated sandbox homes.
+- Reuse the pinned review scanner archive between hosted setups while verifying a fresh scanner installation on every run.
+- Refresh hosted review tools to Codex 0.164.0 and checksum-pinned TruffleHog 3.99.4.
+
+## 0.3.1 - 2026-10-24
+
+- Coalesce organic pushes and edits for 10 minutes (capped at 15) on items that already completed two exact reviews in the last hour, so churning PRs get one review of their latest revision instead of one per push; commands, publication, scheduled, and recovery work keep their timing.
+- Preserve Endor review ownership and retry state across repeated sweeps, keep newer pull request input, and check live holds before automated Endor work continues; legacy Endor rows get one fresh review on their first continuation after deployment. Thanks @jesse-merhi.
+- Qualify existing OCE URL-rejection fixtures so unrelated test changes can receive automated reviews.
+- Restrict obsolete OCE URL-rejection fixture qualifications to exact historical source blobs still held by open pull requests after the source fixtures stopped embedding credential-like URLs.
+- Judge pull requests on product value, provenance, and end-to-end proof first: record `productReview`, `provenance`, and `testingReview`, cap ratings for in-process or unit-only proof, partial fixes, unexplained intent overrides, and owner-decision changes, block merges the review judges not worth it, restructure the review prompt into headed sections, and compact the PR comment around verdict, product, and findings.
+- Count bulk-filer issues in the window that ends when the reviewed issue was filed, so a later filing burst no longer adds `clawsweeper:bulk-filed` retroactively to issues filed below the threshold; a confirmed below-threshold count also removes such a label and refreshes a cached review decided under bulk suppression (https://github.com/openclaw/clawsweeper/issues/1769).
+- Leave issues closed as completed out of the bulk-filer count: a fixed report no longer pushes its author into `clawsweeper:bulk-filed`, while open, rated, not-planned, and duplicate issues still count (https://github.com/openclaw/clawsweeper/issues/1770). Thanks @holgergruenhagen.
+- Check out only the current ClawSweeper commit in the scheduled review planner, target fanout, and apply-existing jobs. None of their steps reads ClawSweeper Git history. Audit and failed-review retry keep full history because they run `git pull --rebase`.
+- Revert the post-publication comment-router exemption (#1935) and the gated GitHub App webhook activity forwarding (#1940); publications dispatch the comment router again and GitHub activity stays on the existing relay.
+- Distinguish keyless dispatcher token rejection from transient OIDC verifier failures, returning retryable 503 responses for JWKS outages and failing dispatcher runs on timeouts or throttling.
+- Refresh revoked dashboard GitHub App tokens once within their original repository and permission scope, and fail closed if the replacement is rejected.
+- Harden GitHub Actions by passing untrusted values through environment variables, rejecting forged output records, arithmetic payloads, and parent traversal, and limiting activity notifications to read-only access and same-repository workflow runs.
+- Simplify action-ledger CLI wiring to direct module imports, and exercise publication validation through the real CLI, filesystem, and Worker HTTP interface instead of a test-only parser export.
+- Collect bounded follow-up pages of active workflow runs so backlogs above 100 do not unnecessarily hide operational health.
+- Give execution timing, failed attempts and repeated claims one home on Agent performance; keep review and publication flow on Operations and freshness on Coverage.
+- Replace agent outcome placeholders with operational charts and preserve actual publication delivery history independently of other queue counters.
+- Answer a maintainer's command status when ClawSweeper skips a retry of that request for lacking request authority: the review job now sets "Waiting" with a re-review hint instead of leaving "Review in progress" forever.
+- Record token usage for reviews that run through the Codex app-server (queue-leased `openclaw/openclaw` pull requests with proof tools). Their ephemeral threads write no session file, so the worker now sums `thread/tokenUsage/updated` for the turns it started, minus usage from earlier attempts on a resumed thread.
+- Scope dashboard and dead-letter GitHub App tokens to explicit repositories and read permissions, and isolate cached tokens by their repository and permission sets.
+- Log why apply treats an item as changed since review: `[apply] source drift #N` and `[apply] post-proof drift #N` lines name the stored and live `updated_at`, which ClawSweeper-owned-write receipts were checked, and the first receipt condition that failed. The lines reuse values apply already read and add no GitHub requests.
+- Give every Node process in the apply-existing job a 12 GB heap, so the checkpoint publisher fits after the review_record backfill (#1874).
+- Fix apply heap exhaustion after review-record backfills by excluding typed decision payloads from the local related-title index and copying its retained metadata instead of pinning whole reports.
+- Make the apply hung-GitHub-command budget test prove the bound from the child's own clock (the hung mock never finishes) instead of a 4s wall bound that also charged process boot on loaded CI runners.
+- Import `asRecord` and `login` from `value-coerce` instead of five local copies and dependency-interface injection; arrays now coerce to an empty record everywhere.
+- Preserve verified active review lease reasons and retry deadlines when publication defers through a batch.
+- Keep ClawSweeper's bot logins and review-lease comment markers in one place each; the dashboard Worker, repair code and the exact-review workflow's lease and reaction cleanup now read them from there instead of keeping their own copies.
+- Bound retained placeholder discovery data to the requested item groups while preserving their complete matching comments; database scans are unchanged.
+- Stream explicit R2 ledger/assets hydration one listing page at a time instead of retaining every object descriptor in memory before downloads start.
+- The repair budget tests and the validation and overall budget proofs now read the expected validation budget from `config/target-repositories.json` and the budget module, so a retuned target budget no longer needs matching edits there.
+- Add explicitly activated canonical body tiering with verified immutable R2 bodies, bounded lossless migration, and preserved review admission and export metadata.
+- Accept bucket-wide R2 multipart-abort rules during canonical body migration preflight while continuing to reject rules that expire canonical records.
+- Qualify one canonical local-review package envelope on Linux, Windows, and macOS using its original locked dependencies and producer file inventory.
+- Add bounded canonical record verification to manual queue maintenance, keeping signing credentials in the workflow and reporting body hashes, revisions, and coverage gaps without logging record contents.
+- Report bounded, redacted canonical-body maintenance failures with transport status, platform category, trace correlation, and last acknowledged migration progress, while preserving existing retry and migration limits.
+- Prepare canonical body migration uploads in four bounded, deduplicated pipelines and explicitly requalify incomplete checkpoints across reviewed deployments without resetting progress.
+- Retry canonical tuple publication on HTTP 5xx, rate limits, and transient network failures using the same delivery ID, up to five attempts and 120 seconds of jittered backoff per mutation; honor Retry-After without exceeding that wait budget, keep authentication errors immediately fatal, and preserve the existing infrastructure-failure and all-failed reconciliation guards after retry exhaustion.
+- Identify failed canonical verification requests with bounded stage, status, attempt and failure-kind diagnostics without exposing record bodies or credentials.
+- Retry a failed changed-gate validation command only when its remaining budget can fit the failed attempt again. A late `pnpm check:changed` failure no longer starts a retry that can only time out, so issue and repair workers get the real failure to fix instead of ending the run on that timeout.
+- Record new ClawSweeper changelog entries as one-bullet `changelog.d/` fragments that `pnpm run changelog:stitch` folds into `CHANGELOG.md` at release time, so concurrent pull requests no longer conflict on the top of the Unreleased section or need a fresh review after each conflict resolution; `pnpm run check:changelog` rejects malformed, duplicate, or stale fragments.
+- Split the CI `pnpm check` gate into parallel test shards whose raw V8 coverage is replayed through Node's own coverage report with unchanged thresholds, behind one aggregate `pnpm check` status, cutting the PR critical path.
+- Replace the `test/clawsweeper.test.ts` tests that read production source and raw workflow text: the coverage-proof timeout, recorded label-sync truncation, and repair-worker sandbox/no-result/timeout paths now run through the real apply CLI, `createApplySourceFreshness`, and `run-worker`; the deliberate workflow, token, sandbox, pinned-CLI, and raw-Codex-launch guards move to `test/structural-invariants.test.ts`; plumbing pins and checks already covered elsewhere are gone.
+- Replace the action-ledger tests that read `src/**` text with behavior tests that drive the real review and apply ledgers and the built `apply-decisions` and `retry-failed-reviews` CLIs, and remove the `applyPhaseSequenceForTest` and apply business-identity `ForTest` exports.
+- Replace workflow and boundary source-text tests with behavior tests of the real admission, dispatcher, setup-state, assist, and publisher paths, and keep the hosted-admission, exact-review secret, and assist token guards as parsed structural invariants.
+- Import `sha256` from `src/content-hash.ts` directly instead of threading it through ten review/apply dependency interfaces and eight runtime wiring sites.
+- Route single-shot SHA-256 hex digests through `src/content-hash.ts` instead of 56 hand-rolled `createHash("sha256")` chains; digests are byte-identical.
+- Close automation now reads only typed review fields, GitHub facts, and exact labels: removed the "Keep open:" prose veto, the git-history and release keyword checks on close evidence, the supersession keyword matcher (canonical PRs now come from `rootCauseCluster.canonicalRef` or a GitHub-verified fixing PR, and a model duplicate PR close without `canonicalRef` stays open), and the word-count "concreteness" override of the coverage-proof model; fixing-PR provenance and security-label protection use exact values instead of substring matches.
+- Require current-main-bound independent scope coverage for obsolete PR closes, preserve recent human engagement, and keep product-scope rejection recommendations on the manual maintainer route.
+- Update the pinned Codex CLI to 0.162.1 (the Responses proxy stays at 0.159.2). The `codex exec --json` events, `--output-schema` and `--output-last-message` behavior, the `clawsweeper-review` permission profile, and the `gpt-6.1-sol` catalog entry stay the same.
+- Treat "Selected model is at capacity" Codex failures as retryable provider throttling instead of non-retryable execution failures, so reviews retry with backoff during model capacity spikes; the capacity patterns now live in one shared matcher.
+- Keep explicit review requests answerable when their publication is deferred: the publisher's source-drift requeue continues the request while it still holds the request's newest publication, command continuations are no longer shed by backpressure or a GitHub throttle, both publishers requeue one review generation under one delivery id, an artifact refresh no longer overwrites a newer queued request (the older request is answered as superseded), and an organic event after a finished request no longer inherits its command status.
+- Verify review publication against unchanged GitHub comment bytes when the CLI sanitizes literal escape examples in its response.
+- Move comment-router command parsing, trusted automation marker reading, maintainer command admission and GitHub actor checks into one `src/repair/comment-router/admission.ts` owner, and delete the `isIssueImplementationCommandAllowed` pass-through; routing and admission decisions are unchanged.
+- Comment router, command status and repair requeue tests now drive the real CLIs and workflow steps instead of reading their source text; the router loopback proof covers throttle deferral, deleted acknowledgements, forced replay identity and the autofix review dispatch with its kept status comment, and the two remaining source guards live in `test/structural-invariants.test.ts`.
+- Comment router core tests no longer read router source text: `comment-router-core.ts` now owns merge readiness (`automergeReadinessBlockReason`) and automerge job mode selection (`automergeJobRepairPlan`), and the router loopback proof covers dispatch claim recovery and the linked-PR block on implementation requests.
+- Move comment-router job paths, automerge and issue implementation job rendering, automerge repair reasons, the assist dispatch payload and dispatch claim and receipt decisions into one `src/repair/comment-router/dispatch.ts` owner, and fold the repair loop comment read model into `src/repair/comment-router/admission.ts`; job files, dispatch keys and routing decisions are unchanged.
+- Move the comment-router ledger (read, append, atomic write and the state-branch merge) into one `src/repair/comment-router/ledger.ts` owner, and delete `comment-router-ledger-merge.ts` and its duplicate entry-key rule; the stored ledger format is unchanged.
+- Assemble review guidance from host facts: omit inapplicable close reasons and first-review continuity, honor conditional sections in LF and CRLF checkouts, include prepared-media instructions only with artifacts, retain all security and proof-assessment rules, preserve maintainer/protected guards and the oversized-PR exception, and move live-proof instructions to the available tool. Review policy advances to v42 without changing stored decisions.
+- Let contained target `pnpm` 12.6–12.8 open its fixed `/tmp/pnpm-store-operation-locks-0` store lock through a private in-sandbox tmpfs, so repair workers no longer stop on `ERR_PNPM_STORE_DIR_OPEN_OPERATION_LOCK` before dependency setup while the rest of `/tmp` stays read-only.
+- Containment, repair worker and E2E workflow tests no longer match production source or raw workflow text: the namespace init stage order, filesystem plan, remount flags, capability drop and child reaping now run through the embedded Python runtime; the non-Linux refusal, planning downgrade, planning completion, self-heal plan default and automerge telemetry steps run the real worker, CLI and workflow `run` blocks; the namespace, preflight, execute-gate and read-only E2E guards move to `test/structural-invariants.test.ts`.
+- Use owning-module imports for stateless review context hydration and status helpers while preserving related-item and fixed-PR cache lifetimes.
+- Retry workflow control-plane calls through a 15-30 second Worker deploy or Durable Object reset instead of failing finished reviews: `control_plane_curl` now allows up to six attempts within 62 seconds of total backoff (previously four attempts within 14 seconds), with `Retry-After` waits drawn from the same budget.
+- Sign control-plane requests from workflows in one place: `control_plane_signed_post` in `scripts/control-plane-curl.sh` replaces the 14 copied HMAC one-liners in `sweep.yml` and `exact-review-reconcile-run.yml`, with byte-identical signatures and bodies.
+- Launch the app-server Codex stand-in in `test/codex-app-server-output.test.ts` and the orphaned blocker in `test/review-output-policy.test.ts` without `NODE_V8_COVERAGE`, so a signal landing during their exit-time profile write can no longer leave an empty coverage file that fails `pnpm check` after every test passed.
+- Distinguish overdue dispatcher retries from active backoff and legitimate queue waits in handoff health.
+- Add an agent performance view through the public dashboard Worker that separates repeated claims, pending publications and retained acknowledgements from verified outcomes, and identifies missing quality, human-effort, latency and cost evidence.
+- Prioritize refreshed dashboard attention lists by reviewer priority and age, show the assigned priority, and preserve legacy cache ordering until a full corpus refresh.
+- Refresh the dashboard corpus by its age instead of one exact cron line: a scheduled build in the 00 or 12 UTC hour refreshes a corpus over 11 hours old, and any scheduled build refreshes one over 13 hours old. GitHub had delayed and dropped the 00:07 UTC run, so review totals went stale.
+- Fix dashboard durations showing 60 seconds at minute and hour boundaries.
+- Show isolated chart observations as points so sparse timing history stays visible without joining across missing data.
+- Show the maintainer-authored share of daily reviews on the dashboard: a dashed "By maintainers" line on the Overview daily activity and Throughput reviews charts, and a "Maintainer share" tab on Throughput. Maintainer means owner, member or collaborator, or the `maintainer` label. Days from corpus caches built before this change show no data until the next `refresh_corpus` run.
+- Make dashboard metric labels distinguish latest-reviewed items, model execution time and reviewer assessments; disclose recorded run-history days and avoid treating higher activity as better performance.
+- Use bounded GitHub polling exclusively for dashboard workflow health, retiring the unused webhook-source switch and repair path while preserving webhook ingress and queue APIs.
+- Restore dashboard Worker deployment after Bay removal by dropping its obsolete static-assets directory.
+- Refresh the dashboard corpus (review totals, quality and closes) twice a day at 00:07 and 12:07 UTC instead of only by hand, so the Overview no longer shows a stale-totals warning. The warning now appears only when a scheduled refresh has been missed (older than 14 hours).
+- Wait up to 10 minutes (was 3) for the queue Durable Object to report the new deployment in the dashboard deploy smoke test. On 2026-10-14 it kept serving the previous version for 4 min 45 s, so a good deploy was marked failed.
+- Keep the dashboard state when a dashboard-site build is rerun. The state cache key now includes the run attempt; before, a rerun could not save (cache keys are immutable), so the 30-day Actions backfill from a rerun was lost and the Agent performance run-time chart showed 1 of 30 days. The Agent performance page also gets its own sidebar icon.
+- Remove unused dashboard telemetry summaries and Bay aggregation wrappers, keeping public lifecycle metrics, publication outcomes, and queue compatibility unchanged.
+- Add a verification-only dashboard workflow mode that checks an explicit deployed revision without syncing secrets or deploying the Worker.
+- Restore the automatic dead-letter reconcile lane: look up the prior queued-run zombie state by one fixed artifact name instead of the repository-wide artifact listing, which GitHub answers with an empty HTTP 500, and fail with the HTTP status when that lookup does not succeed.
+- Delete the dead `automergeChangelogBlockReason` gate, which always returned null, with its call in the deterministic automerge result and the tests that only pinned it; automerge fix artifacts are unchanged.
+- Share review/apply mutation receipt mechanics while retaining their business identities, and replace unused ledger convenience APIs with root-scoped and safe-target operations.
+- Validate the immutable reviewed-attribution policy in the mandatory scanner regression suite instead of repeating policy validation on every scan; retain per-scan native/material checks and validation for supplied test policies.
+- Retire unused core parsing and GraphQL blob-size helpers, and exercise checkout, structural-cache, and typed-record safety directly through retained APIs instead of test-only wrappers.
+- Make command-proof loopback requests independent of pooled-socket retirement, synchronize Git acquisition timeout fixtures with child readiness, and assert diagnostic privacy without depending on host-specific redaction boundaries.
+- Fall back to the `repository_dispatch` relay unless direct target-dispatch intake answers 2xx; the dispatcher template used `curl --fail`, which accepts a 3xx, so a redirect from the intake route would have logged a queued review and silently dropped the event. The template also requires a non-empty OIDC token before posting, because jq 1.6 exits 0 on empty input and the step runs without pipefail.
+- Apply the source-drift loop breaker to direct-publication lifecycle requeues, which bypassed `/enqueue`: items whose apply step reported `updated_at changed` after every review were re-reviewed at the same head every few minutes (one pull request reached queue revision 542, about 180 full reviews a day), and now park as `source_drift_loop` after three automatic generations like every other source-drift requeue.
+- Hold automatic reviews by maintainers before dispatch, so they start no runner. The queue live check before each dispatch now applies the maintainer-request rule, reads repository permission for `CONTRIBUTOR` authors (GitHub hides private org membership from the App), and parks the item under `maintainer_request_required`. This covers target-repository dispatcher and every other intake path, not only the App webhook; about 56% of successful exact-review runs were such skips.
+- The target dispatcher template no longer posts the maintainer opt-in reminder or skips maintainer events; the queue applies the first-review rule for maintainer items (openclaw/openclaw#172830 made the same change in OpenClaw's copy).
+- Remove retired Bay tables, indexes, and StatusStore history keys at startup instead of repeatedly pruning dead command journeys (1.45 million rows read across 137 production statements); intentionally retain the inert pending-telemetry column to avoid rewriting 435,000 lifecycle rows on replicated storage during startup.
+- Let issue fixes reach their trusted changed gate when well-formed planner validation hints are not allowlisted; record redacted dropped hints in the run summary while preserving shell-injection and mutation tripwires.
+- Stop asking the review model for host-owned owner explanations and redundant AGENTS.md policy fields; preserve host-projected attribution, legacy reports, and version-1 review records, and invalidate cached reviews for the slimmer schema.
+- Stop the GitHub egress telemetry store from rewriting its diagnostics row on every queue start once the one-time legacy backfill is done.
+- Pin managed Node and native pnpm releases that reject the compromised certificate authority keys.
+- Build every exact-review lease heartbeat body in `event-review-apply` with one typed command, `dist/repair/exact-review-queue-request.js heartbeat`, which validates the lease tuple and phase options; this replaces nine copied inline Node builders and two shell derivations.
+- Build the exact-review lease claim and completion bodies and classify their safe 409 conflicts with `exact-review-queue-request.ts claim` and `complete`, downloaded for the pinned workflow commit, instead of four inline Node scripts in `sweep.yml`.
+- Build the legacy `repository_dispatch` intake route and body in `sweep.yml` with `exact-review-queue-request.ts enqueue`, downloaded for the pinned workflow commit, instead of two inline Node scripts.
+- Build the exact-review lifecycle router receipts, canonical receipt and terminal disposition after checkout with `exact-review-queue-request.js lifecycle`, which validates the target revision, outcome and terminal kind; this replaces six copied inline Node builders in `sweep.yml`.
+- Build the pre-checkout direct-lifecycle replay bodies in `event-review-publish` with `exact-review-queue-request.ts`, downloaded for the pinned workflow commit like the curl helper, instead of two inline Node builders in `sweep.yml`.
+- Reuse unchanged scheduled review verdicts again by giving each hosted exact review its prior canonical record, so unchanged items are no longer re-reviewed and re-rated every pass.
+- Build the exact-review publication claim and completion bodies and classify the publication claim's safe 409 conflicts with `exact-review-queue-request.ts claim publication`, `complete publication` and `claim conflict`, downloaded for the pinned workflow commit, instead of three inline Node scripts in `sweep.yml`.
+- Fail "Queue durable exact review publication" when the publication enqueue returns a non-2xx status, no response, or a body that is not one queued, deduped or superseded JSON response. Before, the step dropped the curl failure and passed on the empty response with jq 1.6, so a 400 or 503 could pass the step and skip the lease release.
+- Build the publication enqueue body in `event-review-apply` and the source-drift requeue body in `event-review-publish` with `exact-review-queue-request.js enqueue publication` and `enqueue source-drift`, instead of two inline Node scripts in `sweep.yml`; no step in `sweep.yml` builds a queue request body inline now.
+- Allocate every exact-review item revision from the durable per-item counter, floored on retained direct-publication receipts, lifecycle projections (including GitHub-cased targets), and the publication head, so a re-admitted item no longer reuses a directly published revision (`conflicting direct publication retry`) and an artifact-refresh recovery is no longer superseded by its own publication head.
+- Build the terminal-finalization claim and requeue bodies and classify the claim's safe 409 conflicts with `exact-review-queue-request.ts claim body --require-tuple`, `claim conflict` and `terminal-finalization retry`, downloaded for the pinned workflow commit, instead of three inline Node scripts in `sweep.yml`; the publication claim uses the same `--require-tuple` claim.
+- Build the terminal-finalization attempt and skip bodies and the command-acknowledgement failed and observed receipts with `exact-review-queue-request.js`, which validates the lease tuple, status address, skip reason and completion; this replaces four copied inline Node builders in `sweep.yml`.
+- Match the seven owned security labels exactly across advisory, apply-close, and repair gates while preserving existing automation holds and ignoring automation-only source-revision changes, recheck live labels and structured security markers before repair merges, and use explicit security metadata instead of advisory IDs or prose when selecting cleanup work.
+- Move the fix executor's Git work (target checkout, remote branch lease reads, mechanical rebase completion, checkpoint commits, history compaction and recoverable branch pushes) from `src/repair/execute-fix-artifact.ts` into `src/repair/execute-fix/git-ops.ts`, built over one small run context; repair branches, pushes and reports are unchanged.
+- Move the fix executor's Codex handoff (the heartbeat worker process, the read-only `/review`, the review-fix and validation-fix workers and the review result checks) and the fix execution report (write, debug artifacts and deferred publication) from `src/repair/execute-fix-artifact.ts` into `src/repair/execute-fix/run-and-report.ts`, built over two small run contexts; Codex calls, prompts and reports are unchanged.
+- Break self-feeding exact-review loops: after `EXACT_REVIEW_SOURCE_DRIFT_REQUEUE_LIMIT` (3) consecutive automatic `source_drift_requeue` generations the queue parks the item as `source_drift_loop` until an organic event or command (a newer scheduled offer releases one review without resetting the count), and `/api/exact-review-queue` gains `review_runaway_health` (degraded with `review_runaway` above `EXACT_REVIEW_RUNAWAY_REVIEWS_PER_DAY` claimed reviews per item per day, with up to five public sample keys).
+- Keep audit health scans from retaining full report bodies through metadata string slices, avoiding heap exhaustion on large report corpora.
+- Charge the scheduled review budget when a claimed run starts Codex generation instead of at claim, so runs that exit before generation no longer starve scheduled backfill.
+- Fix direct-lifecycle publication recovery completing as `superseded`/`live_terminal`: the publisher now keeps the replayed `published`/`publication_applied` result, so a recovered requeue completes instead of getting `invalid_direct_lifecycle_requeue`.
+- Qualify the exact synthetic catalog-icon URL rejection fixture so OpenClaw reviews pass input scanning without relaxing credential or source checks.
+- Preserve pull request identity in webhook item and placeholder snapshots so review leases use the PR head and reject head drift instead of reserving an issue digest.
+- Stop scheduled re-review loops on deterministic no-ops: scheduled planning skips open-but-locked conversations, and the exact-review queue holds a completed locked-conversation or oversized-PR generation as `locked_conversation` / `oversized_pull_request` so later scheduled offers and automatic recoveries dedupe without claiming a run until an organic event, command, pushed head, or parked-review reconciliation releases it.
+- Charge the exact-review budget when a workflow run claims a review lease instead of when organic work is admitted, so organic items closed, superseded, coalesced or deduped before they run no longer hold the global balance at its debt floor and scheduled hot intake and normal backfill receive the share of the 220/hour budget that executed organic reviews leave; scheduled admissions still pay up front and prepay their first claim.
+- Allow runner snapshot uploads to bootstrap repositories beyond the cold hydration limit while preserving bounded ordinary hydration and incremental restores.
+- Complete stale publication retries as superseded when a newer review of the same source reused the command lease, while rejecting ambiguous or incomplete review identities.
+- Dashboard: rebuild inconsistent active-run censuses once and bound advisory ETag cache operations so transient collection failures do not leave operations telemetry unknown.
+- Fix signed exact-review enqueue, branch-authority, and source-authority intake so a `decision.targetRepo` that a header cannot carry (CR, LF, NUL, or a character above U+00FF) gets the queue's route-specific 400 instead of an uncaught Worker 500; every other value, including a space-padded slug, behaves as before.
+- The fix PR labels that come from a job's source (autogenerated and autofix for generated issue PRs, which also lose automerge; commit-finding for commit jobs) are now decided by one exported function, and a behavior test replaces the source-text match that pinned the executor's code shape.
+- Read ClawSweeper's commit author name and noreply email from the bot identity module in repair code; the repair workflows now pass only the repository variables, so an unset variable falls back to that one default.
+- The state publisher's push rules are now tested against real git remotes: a stale publisher never overwrites a concurrent commit or leaves side refs, and an enabled coordinator gates publication before any push, instead of grepping the source for forbidden strings.
+- Gitcrawl low-signal PR selection scores facts only (no update in `--stale-days`, outside author, draft, broad file count) instead of title, body and path keywords, and no longer holds back PRs whose text mentions a bug or fix; the repair worker judges `close_low_signal`.
+- Send eligible issue, comment, and pull-request activity from the signed GitHub App webhook directly to the ClawSweeper agent behind a deployment gate, sharing the relay's filters and message format, with a bounded best-effort retry budget; retain relay delivery for unsubscribed event families and skip covered relay notifications after cutover.
+- Remove GitHub execution and context factories and their test-only exports; isolate mutation receipt runners at review/apply command boundaries, retain repository-qualified activity fallbacks only for the current run, and parse ETag Accept headers without backtracking.
+- Remove the CLI's GitHub runtime factory and isolate GitHub retry budgets, credential reservations and retained ETag responses to each command invocation, including asynchronous continuations.
+- Prepare a Go toolchain for Go targets before validation: derive `GOROOT` from the `go` on the validation PATH or the runner's published tool-cache roots (choosing one that satisfies the target's `go.mod` when the PATH one is too old), bind it read-only in the validation sandbox, pin `GOTOOLCHAIN=local`, and turn off Go telemetry in the disposable profile, so repair validation no longer fails with `cannot find GOROOT directory` on runners whose Go binary is trimmed or with a leftover telemetry sidecar.
+- Complete verified activity-based close-policy holds as guarded-open publication outcomes, preserving source-drift and failed-verification safeguards, and create issue-close payload directories on fresh checkouts.
+- Keep issues and pull requests with concealed shell payloads open for human security moderation across all repository profiles, including older close proposals.
+- Fix the hosted canary terminal stop so the controller's own post-DONE teardown, which can end the tmux server and remove its socket between two reads, goes through the fresh-receipt and quiescence proof instead of failing on a second identity read or a vanished socket.
+- Raise the Node heap for record hydration in setup-state to 12 GB, so openclaw-openclaw hydration fits after the review_record backfill (#1874).
+- Publish preliminary intake labels before target-source checkout, and skip runner and source preparation when an exact-review reservation is held or superseded.
+- Stop parallel issue intakes from deleting each other's queued jobs: intake now publishes only the job and audit files it wrote, not the whole `jobs` and `results` directories from its older checkout.
+- Enable preliminary intake labels with the existing native OpenAI key, default to Decisions, and support a decision-model override or explicit off.
+- Add bounded, submission-only intake classification through ordinary structured model responses, with raw-field secret scanning and a deadline covering durable intent recording; make the deployment revision timeout test deterministic.
+- Add an optional Decisions backend for bounded submission triage without changing the ordinary Responses path.
+- Add opt-in preliminary submission labels before full source review, with queue/source guards, separate usage receipts, preserved interruption recovery, and cleanup by the current completed review.
+- Parse and age-check ISO timestamps through one `iso-time` module (`parseIsoMs`, `isIsoTimestamp`, `isOlderThanDays`) instead of three `timestampMs` copies, two `isOlderThanDays` copies and three timestamp regexes.
+- Keep automatic issue builds updating their issue comment: a worker that must restore a missing issue job now takes the last version from the state branch history with its original permissions, or writes a job that cannot change code and reports why on the issue; status updates and the execute gate read the source issue through one `issueImplementationSource` reader; and a planning failure now marks the issue comment blocked instead of leaving it at Queued or Planning.
+- Pause automatic issue implementation when its own worker runs keep failing: before it dispatches a candidate, the dispatcher counts the target's finished issue implementation worker runs from the last 7 days by GitHub run conclusion, writes the counts and success rate to the run summary, and dispatches nothing below a 50% floor once 10 runs have finished. `CLAWSWEEPER_AUTO_IMPLEMENT_MIN_SUCCESS_PERCENT` sets the floor; `0` overrides the pause.
+- Keep issue next steps focused on the concrete repair, missing evidence, or maintainer decision instead of internal worker queue instructions.
+- Reuse an unchanged keep-open issue verdict for up to one day when only the target branch moved since its last full review, so busy target branches no longer buy a full re-review and fresh labels on every hourly pass of an untouched issue.
+- Make target dispatchers OIDC-only, with Worker-owned live comment authorization and acknowledgements, while retaining legacy receivers during migration.
+- Give each ClawSweeper automation label name and the ClawSweeper bot logins one defining site, derive `MergeRiskLabelName` from the policy label list, and delete the duplicate label and trusted-author constants in the repair lane.
+- Build the apply guards over one memoized read context (`ghJson`, `ghPaged`, `targetRepo`) instead of a 25-member dependency interface. Pure guard checks such as `prAutoCloseExemptLabel` and the age skip reasons are module exports that callers import, and `apply-guard-dependencies` is gone.
+- Make the label policy, label selection, proof policy and PR readiness plain module exports that callers import. Label writes keep one mutation instance over the gh shell, and the sync operations build on it. This removes `label-sync`, `label-dependencies`, 21 label `*ForTest` twins and their dependency-interface members.
+- Make the report readers (`clawsweeper-report-parser`, `clawsweeper-record-metadata`, `clawsweeper-report-helpers`) plain module exports that callers import, instead of runtime factories threaded through eight dependency interfaces and the runtime spreads.
+- Check local Codex login status without a model request with `pnpm run codex:local:check -- --diagnostics`.
+- Retain qualified private local-review package inputs and their observed npm resolution as per-platform CI artifacts.
+- Qualify isolated local review packages on Windows and macOS, including the native npm Windows launcher.
+- Prepare a dry-run-only release caller that reuses the exact local package envelope qualified on Linux, Windows, and macOS.
+- Extract the full committed-range review engine behind a lazy source-checkout entrypoint, preserving native reports and history while keeping hosted orchestration outside local review.
+- Add a private local-review package staging path with isolated installation checks and an executable local command.
+- Qualify the installed local package on GitHub's macOS 27 Apple Silicon runner.
+- Give maintainer-authored items created from 2026-10-15 03:50 UTC (when the first-review rule deployed) their automatic first review instead of waiting for 12:00 UTC, and release a `maintainer_request_required` hold at the periodic parked-item check once the live item no longer requires a request, so items held in the meantime get reviewed.
+- Prevent empty maintainer decisions from carrying populated fields in structured review output, avoiding unnecessary failed review and repair turns.
+- Maintainer-authored and `maintainer`-labeled items created from 2026-10-15 12:00 UTC are reviewed like everyone else's: a PR gets one automatic review and later reviews need `@clawsweeper review`; an issue follows the ordinary issue cadence. Older maintainer items keep the request-only rule, so the change starts no backlog of reviews.
+- Stop dispatching exact-review runs for maintainers whose org membership is private. GitHub shows them to the App as `CONTRIBUTOR`, so the webhook gate let their item events through and each run only claimed a lease, checked out, set up and skipped. The gate now reads the author's repository permission (admin or maintain counts as a maintainer, as in the runner admission check), cached per author for an hour.
+- Keep an explicit `@clawsweeper re-review` alive on maintainer-authored items when the item changes during that review (for example another bot posts a PR review): the queue's in-place source-drift requeue now continues the unanswered request instead of skipping it as automatic, so the review publishes and the command status no longer sticks at "Review in progress". A source-drift requeue that finds no queued request (finished or replaced) keeps the command status but drops the request's verification, so it cannot authorize another review.
+- Stop repeated automatic claims of maintainer items that require an explicit review request; retain the skipped result as a queue hold until new input arrives.
+- Make maintainer issues and PRs opt-in for ClawSweeper review, with one reminder to request a review only when needed after completing work and validation.
+- Fix PRs awaiting only explicit maintainer approvals or product decisions being routed as author work, while preserving merge blockers and contributor proof/fix requirements.
+- Keep the media proof URL cap and per-URL deadline in one dependency-free module; media proof preparation, the adaptive review budget and the exact-review workflow (its media allowance cap and its media preprocessing reserve) now read them from there instead of repeating 4, 120 seconds and 480 seconds.
+- Share ANSI stripping across repair command, GitHub, and Codex diagnostics through the repair text utility owner.
+- Give `openclaw/openclaw` repair validation 50 minutes per command instead of 25. Its cold `pnpm check:changed` typechecks all 27 core test graphs one at a time for changes in shared core code and now also runs the Knip dead-export scans; from 2026-10-03 to 10-09, 44 issue-fix runs timed out at 25 minutes on that gate.
+- Stop another same-head re-review loop on PR close proposals: when apply syncs its durable review comment, GitHub can report the item's `updated_at` before it reflects that write and move it to the write's own time later. The self-mutation receipt now also records the write's own `updated_at`, so the final freshness gate recognizes the owned write instead of reading it as source drift. The receipt's structural checks are unchanged.
+- Add two small indexes to the exact-review queue: a partial index on reclaimed publication batch memberships (the stats count no longer scans every membership; 2.7 ms → 0.13 ms at 88k rows) and an age index on GitHub egress rollups (cap eviction no longer sorts rowid ties; 1.6 ms → 0.02 ms in the single-timestamp worst case). Each builds once at startup in about 5–11 ms.
+- Reduce canonical-record SQLite reads without changing the schema or export protocol: seek each tuple section, merge bounded per-section export pages, seek repository revision heads, use the snapshot watermark index, and look up publication fences through their primary keys. Run publication-identity backfills only when adding their missing columns, preserving legacy receipt retries without repeated startup work. A local `node:sqlite` proof with 411,576 records, 40 repositories, and 28,357 publication receipts preserved results while reducing median tuple lookup 11.883→0.005 ms, export page 17.653→0.531 ms, repository heads 19.880→0.051 ms, snapshot identities 57.022→0.376 ms, and fence lookup 0.799→0.001 ms; the former steady-state fence backfill scanned 28,357 rows and changed none. Canonical listing and snapshot counting already use bounded index ranges; publication counting remains on the memoized stats cadence.
+- Collect review context faster: related-item issue and pull reads, check-run and status reads, and the head and tail pages of large file and commit windows now start together (up to 8 `gh` processes), while retries, rate-limit fallback, runtime budget, and the resulting context stay the same.
+- Let target dispatchers enqueue issue and PR events directly through the OIDC-authenticated `/github/target-dispatch` Worker route instead of starting one `Review event item` relay run per `repository_dispatch` (about 218 runs/hour, almost all from `openclaw/openclaw`); the token must match the payload's repository, event, branch, and workflow, a replayed run dedupes, and any direct failure falls back to the unchanged dispatch. Targets stop relaying once they adopt the updated dispatcher template. The shared Actions OIDC verifier now fetches GitHub's JWKS with `redirect: "manual"`, because Workers reject `redirect: "error"` and every review-proof producer token was failing closed.
+- Reduce GitHub egress telemetry SQLite work with transaction-safe cached row counts, indexed cap candidates, eviction evidence returned by deletes, shared five-minute retention maintenance, and cached six-hour totals. At 50,000 rollups and 35,001 receipts, a 24-submission proof preserved every observability window and reduced mean ingest time from 4.785 ms to 0.211 ms; cap candidate scans fell from 50,000 rows to 101. Bound webhook item pruning to indexed overflow ranges and skip global workflow sorting without overflow (500-comment prune: 0.0982 ms to 0.00958 ms; 1,000-workflow prune: 0.1145 ms to 0.00383 ms). No schema changes; single-timestamp rollup overflow and actual global workflow overflow still require sorting with the existing indexes.
+- Reduce exact-review queue SQLite work without changing admission or lease semantics: keep exact delivery counts with append-only delta reads (132k-row fixture: 15.44M repeated rows avoided across 117 warm polls), use existing indexes for command receipt retention and publication history (53.5× and 73.7× faster in SQLite proofs), narrow item/credential lookups, reuse intake snapshots, run telemetry cleanup at most every five minutes (140→12 scans per 56-minute fixture), and skip redundant state-writer timestamps while retaining ingress compatibility across rollback and re-upgrade.
+- Ask the target `pnpm` for its own `dlx` cache key during OpenClaw setup and link the pinned Knip helper there, so the offline `check:changed` dead-export scan reuses the reviewed helper instead of failing with `ERR_PNPM_NO_OFFLINE_TARBALL` when a pnpm release changes its key inputs.
+- Read the close-policy env flags from one `policy-flags` module for both the review lane and the comment router, and reject the retired `--codex-reasoning-effort`/`--codex-service-tier` flags through one arg-parser check.
+- Add opt-in local-range preflight summaries to JSON review output, preserving native reports and refusing export when the reviewed source changes.
+- Post-flight's "never closes" rule is now tested on the gh calls a real merge run makes, instead of grepping its source for `"close"`.
+- Stop PR close proposals from re-reviewing the same head forever: the post-proof freshness check now starts from the `updated_at` that the pre-apply gate already accepted, so ClawSweeper's own review-progress acknowledgement edit no longer reads as source drift. Any change after that point still blocks the close and requeues.
+- Qualify the unchanged synthetic Cron FTP fixture in the exact reviewed source blobs for OpenClaw PR #168996 without relaxing native scanning or source attribution.
+- PR repair intake selects PRs on typed GitHub state (failed checks, DIRTY/BLOCKED merge state, changes requested, unresolved threads) and passes recent comment and review bodies to the worker as plain context; comment keyword matching and `--include-review-comments-only` are removed.
+- Wait ten quiet minutes before the first automatic PR review, then require an explicit re-review request after a completed answer; preserve unfinished retries and autofix/automerge opt-ins.
+- Exclude one strictly validated local preflight annotation from PR review content and semantic hashes while preserving human text, raw event guards, and advisory-only trust.
+- Complete verified product-direction age and inactivity holds without reporting a publication failure.
+- Preserve publication failure reasons in durable telemetry and expose aggregate reason counts without publishing target identities or error details.
+- Stop launching redundant comment-router scans after review publication; retain durable lifecycle completion, real-command intake, and scheduled missed-command recovery.
+- Compare record trees one file pair at a time when publishing a whole repository's records, so apply checkpoints no longer exhaust the heap by holding the working tree and the hydrated state tree in memory at once.
+- Wait for the exact-review queue deployment revision before marking a dashboard rollout ready.
+- Move expired webhook payload retirement off request transactions and keep bounded maintenance alarms running through idle queues and restarts, with committed progress counters.
+- Stop the exact-review queue from rewriting thousands of rows on every Durable Object start. Two publication-batch backfills now write only rows that change, and the finished export-index seed (a full scan of all canonical records) is removed. A temporary storage meter showed one start writing 7,520 rows and reading 957k, which matches the 40–46 s queue freezes on cold restarts.
+- Add a read-only storage report for the exact-review queue: the **Maintain exact review queue** workflow's new `storage-stats` mode lists each SQLite table's row count and estimated size, and how many full-table Bay tide scans ran since the queue object started. Cloudflare shows only the total size.
+- Preserve action-ledger transaction boundaries when publishing to R2 and hydrating state: validate complete publication manifests, publish completion last, recover missing committed members, and report omitted unfinished imports without replacing the previous ledger on validation failure.
+- Prevent concurrent single-request ledger and exact-review artifact uploads from overwriting immutable R2 objects while preserving identical replay.
+- Replace the source-text tests of the repair executor with behavior tests that run `dist/repair/execute-fix-artifact.js` against a local Git remote and fake `gh`/`codex`, move its failure classifiers into `execute-fix-policy`, and check the repair workflow ordering through parsed steps; executor behavior is unchanged.
+- Read the media proof URL cap and per-URL deadline from the media proof module in the adaptive review budget, and the Bay tide size from the lifecycle telemetry module in the dashboard Worker, instead of keeping second copies; tests now read label, tide, and media budget values from their owners instead of pinning literals and workflow site counts.
+- PR review Before-merge items now come only from typed model fields: every `risks` entry blocks, a required `nextStep` is one item, D/F rating steps are all required, and labels no longer show a priority that keyword rules guessed; a report without a valid typed next step asks for a fresh review instead of guessing from prose, and the host no longer rewrites self-references or owner roles in model text.
+- Stop the deferred-publication `source_drift_requeue` loop for close proposals kept open by their producer: a later apply of the same review (the batch publisher) now accepts an `updated_at` moved only by ClawSweeper-recorded writes, including the producer's released review lease, when the reviewed source, timeline, head, and review-activity receipt still match and no non-automation activity follows the review snapshot. Human comments, title/body or label edits, PR reviews, and new heads still block apply and requeue.
+- Remove the public Bay page and its dedicated read APIs: the expensive lifecycle read used roughly 20 seconds of CPU and 45 seconds of wall time, stalling Durable Object claims and heartbeats. Preserve lifecycle telemetry writes, authenticated audit evidence, and Overview public references.
+- Stop unused Bay telemetry writes and recovery after the 2026-10-13 06:55 UTC `/lifecycle/router-receipt` spent 41.6 seconds wall time and 15.0 seconds CPU before a Durable Object storage timeout/reset; preserve canonical lifecycle records, publication outcomes, and Overview queue projections.
+- Remove inline Mantis proof tools from PR reviews and their Codex app-server execution path: Telegram proof never reached its test in 126 runs (125 failed, one cancelled); the last 60 Web UI runs had no completed PR-bound proof, and recent successes were standalone maintainer runs. No proof updates have arrived since 2026-10-11; roughly 600 daily proof endpoint calls were only review-start capability checks. Ordinary reviews and PR-close coverage proof remain unchanged.
+- Give the ClawSweeper command-ack, command-status, command response and automerge-requested-by markers one owner (`src/repair/markers.ts`) that builds and parses them, and delete the duplicate builders and regexes in the router, executor, webhook and dashboard Worker.
+- Run repair's gh dispatch, planner, proof-request and fence subprocesses through `command-runner.ts` instead of raw `spawnSync`/`execFileSync`, so a spawn failure or timeout now reports its cause instead of an empty error, and `create-job --dispatch` runs `repair:dispatch` instead of the missing `npm run dispatch` script.
+- Repair, automerge and issue-implementation lanes no longer judge prose: needs-human verdict markers carry typed `hold=` and `findings=` attributes that drive auto-repair, human-review guidance and maintainer approval (automerge opt-in or `@clawsweeper approve` waives `not_opted_in`, `maintainer_decision` and lone `proof` holds; security and integrity holds stay hard); issue intake reads only the typed Security Review status (missing status fails closed); repair-worker validators and the executor read typed actions, classifications and repair strategies; covering-PR label checks use exact label names.
+- Route every repair Git call through one `runGit`/`runGitResult` owner in `src/repair/git.ts` (formerly `git-repo-utils.ts`) instead of 58 inline `execFileSync`/`spawnSync`/`runCommand("git")` sites, so a Git spawn failure always throws, and build the review lane's offline Git env in one helper.
+- Repair tests for stale publication, command status, post-flight closeout promotion, target fanout, cluster intake, issue build overrides and exact-review batch claims now drive the real CLIs, workflow steps and exported functions instead of matching production source text; the issue build override blocker class moves to `comment-router-core.ts`, and the remaining safety guards live in `test/structural-invariants.test.ts`.
+- Make the report comment helpers plain module exports that callers import, and move the close-comment wording into them. The close-comment renderers take the repository profile as an argument. This removes the `createReportCommentHelpers` factory, the close-comment forward reference in report orchestration, and the stale-review history member of the review-comment dependency interface.
+- Read and write report front matter and sections through one shared module, so the repair lane no longer reads metadata from fenced report samples and front matter or section writes no longer expand `$&`, `$1` or `` $` `` in stored values.
+- Make the fixed-in and regression report readers, the review-notes lines and the report orchestration foundation (close wording, PR surface, review metrics, proof blocker) plain module exports that callers import. Functions that link to the target repository take the repository profile as an argument. This removes the `createReportOrchestrationFoundation` factory, its forward reference to the renderer, and the reader members of the report-rendering and report-orchestration dependency interfaces.
+- Replace stateless report rendering and promotion collaborator bags with direct module imports, preserving report formats and the existing related-context cache and live-revision adapter lifetimes.
+- Centralize command repository selection in the repository profile owner and use plain path and link imports, preserving per-repository records, nested profile restoration, and public report links without factory-only configuration.
+- Retire the leftover autofix/automerge review behavior: `clawsweeper:autofix` and `clawsweeper:automerge` no longer exempt an item from the maintainer request rule, the once-per-PR review rule or the initial quiet window, ClawSweeper no longer applies the `status: 🚀 automerge armed` label, and review decisions drop the unused `automergeInstruction` field (stored records that still carry it keep loading). The labels still protect items from close proposals.
+- Retire the leftover OpenClaw Bay guidance: the AGENTS.md rule becomes a public-dashboard rule with the same observer-only boundary, and the PR template drops its Bay Impact section.
+- Retire unreachable non-commit backfill payloads after canonical publication, and drain historical shadows in bounded, restartable idle maintenance while preserving live imports and commits.
+- Retire the dead `liveProofPlan` and `mantisRecommendation` review decision fields: the model no longer fills them, new reports drop their sections and front matter, and review comments stop suggesting `@openclaw-mantis` comments that no OpenClaw workflow answers; stored reports still parse and keep their automation markers.
+- Retire automatic idea-archive reopening and sponsorship commands; preserve guarded feature-request closes, community-traction exemptions, archive labels, and explicit maintainer reopening.
+- Retire completed one-off proof drivers and unused manual maintainer-report and metadata-audit workflows while preserving active regression harnesses and historical proof records.
+- Stop persisting PR hydration caches in review records and remove unused prior-snapshot reads. Retire existing cache fields in bounded, restartable maintenance while preserving review evidence, publication receipts, answered state, and tuple provenance.
+- Retire the old post-review proof executor, CLI, media publication and compatibility readers; historical attachments no longer affect review readiness or comments, while current inline proof and stored reports remain intact.
+- Retire repair, autofix, automerge, cluster intake, and automatic issue implementation while keeping exact review, apply, and re-review commands backed by the Worker records queue.
+- Remove retired repair, cluster, automatic issue implementation, and automerge telemetry from the dashboard and Worker APIs while preserving review, publication, queue, and generic worker health.
+- Remove retired Telegram proof and vision-fit review output while preserving stored review records and existing proof labels.
+- Fix publication of a newer review when a queued command reuses an earlier status-comment lease ID. Keep ambiguous ownership and unverified supersession blocked.
+- Review and apply tests no longer read `src/` or workflow text: sweep status, placeholder recovery, activity cursor, start lease, release lookup, coordination hold and close-time lease rules now run through the status and recovery CLIs or their exported owners, and `sweepStatusApplyHealthForTest` is gone.
+- Stop asking authors to sync a cleanly mergeable PR with the target branch: base drift blocks only on a GitHub conflict, overlapping hunks, or a named target-branch change the PR depends on.
+- Treat an exact review target that closes during setup as an empty selection so the workflow can verify its terminal state without reporting a model failure.
+- Drop the `# ClawSweeper review` heading from review comments and move the `Reviewed <time>` stamp from the verdict line to the end of the comment.
+- Make PR review comments state each proof gap once: the Before merge item owns the proof ask (no doubled "Needs real behavior proof before merge:" prefix), the Proof confidence row shows the rated proof summary instead of "Not applicable" or points to Before merge when proof blocks, and status-label justifications state only the label meaning. Likely related people now lists only commit-verified people, the PR surface counts native `apps/` code (Swift, Kotlin) as Source with Swift/Gradle test targets as Tests, and "Added test files" counts only files whose GitHub status is `added` (the model no longer supplies this count; local-range reviews now record GitHub file status words).
+- Simplify review-comment ownership by importing state, publication, policy, and formatting operations directly while retaining fresh live-revision checks during lease confirmation; CLI behavior and stored report formats are unchanged.
+- Stop `/api/review-coverage` from stalling the exact-review queue. The coverage scan read every canonical item record in one synchronous query (2–4 s of Durable Object CPU, up to 12 s wall), once a minute while any dashboard tab was open, and claims, heartbeats and enqueues waited behind it until review runs hit their 20 s timeout. The scan now runs in 2,000-row keyset pages with a yield between pages, at most once every 15 minutes, and the endpoint serves the last finished counts with the current inventory.
+- Stop rewriting reviewer decisions in code: changelog findings, next steps, correctness, and environment-access risks stay as the model wrote them; the model's PR rating is no longer capped by proof receipts or replaced by a computed score (a missing rating shows `NA` and asks for a fresh review); and the model's `not_applicable` proof status now decides docs-only and other proof exemptions instead of a `docs/` path rule, with missing proof on external PRs still failing closed.
+- Give a Codex review one repair turn on the same thread when its final decision fails validation, so a fixable cross-field error no longer fails the whole review.
+- Keep only cross-field rules in the review prompt and let the decision schema own per-field guidance and the label catalogs, including a real `closeComment` description, so each field contract and label definition is stated once.
+- Hosted PR reviews can read old file contents again: before the sandboxed review, the host fetches the full history of the PR's changed files and their earlier names in one batched request (bounded to 5,000 blobs, 128 MiB estimated per file, and 60 seconds), the prompt names earlier file names and any history left out, and behind the read-only review proxy the reviewer runs with `GIT_NO_LAZY_FETCH=1`, so a missing blob fails at once instead of an HTTP 403; the unrestricted OpenClaw runner keeps lazy fetch.
+- Keep evidence-backed metadata exceptions, backed-up invalid-data repairs, and authorized repair implementation choices with the PR owner instead of requesting maintainer design acceptance, while preserving compatibility proof and public-contract decisions.
+- Keep the review prompt an index instead of an archive: send a pull request body once instead of under both `issue` and `pullRequest`, count passing checks and list only the checks that did not pass, and omit linked-item bodies when the reviewer can read GitHub, which it does with `gh` when a linked item matters.
+- A written decision by a maintainer (OWNER, MEMBER, or COLLABORATOR) on a pull request or its linked issue now resolves an owner call; reviews no longer ask for a second maintainer or a specific area owner.
+- Stop low patch ratings and security concerns from restating typed findings as extra Before-merge items.
+- Reserve maintainer decisions for concrete unresolved choices, honor recorded design acceptance, keep stored-state compatibility proof separate from routine landing sign-off, and reconcile legacy packets without clearing their review holds.
+- Keep PR-body paperwork (timings, CI seconds, headings, reruns of passing commands) out of Before-merge items, claim merge conflicts only from GitHub's merge state for the reviewed head, ask for plain-word author actions, count a regression test as proof path above `none`, and keep tool plumbing out of public review prose.
+- Make review presentation plain module exports that callers import, and export the repository link builders with an explicit repo or profile. `closeEvidenceLine` and `likelyOwnerLines` take the repository profile as an argument. This removes the `createReviewPresentation` factory, its runtime wiring, and the presentation members of the report-rendering (26) and report-orchestration (27) dependency interfaces.
+- Cut the review prompt and decision schema text by about 40% per review without dropping a rule: each rule is stated once, schema descriptions say only what a value is, and the pull request template follows the review order step by step.
+- Split the review prompt into a shared core plus issue and PR templates, fold the PR review rules into the PR template, render close reasons from the repository profile for the item kind, and move OpenClaw-only Telegram proof, maturity, VISION.md, changelog, and locale-branch rules into the OpenClaw profile, so issue reviews and other repositories no longer receive guidance that does not apply to them.
+- Add bounded private queue logs for committed enqueue outcomes and acknowledged review starts, with opaque joins on source-drift park warnings, without changing review admission or cadence.
+- The apply close checks read the reviewed decision from the report's typed `review_record`. A report without the line still reads its decision from the report text until the backfill gives every report a record. Apply does not close or promote an item whose `review_record` does not read: it records `skipped_changed_since_review`, and the item gets a fresh review.
+- Publish ReviewRecord backfills with at most eight canonical tuple requests in flight, preserving per-tuple compare-and-swap and transient retries; ordinary reconciliation and publication remain serial.
+- Add the read-only `backfill-review-records` command and the "Review record backfill dry run" workflow. For every stored items and closed report, they report whether it already has a `review_record`, whether its line is invalid, whether the typed decision cannot be made, or whether it can be made and renders back the same decision fields ("lossless"), differs only in fields the report never stored ("filled"), or changes a stored value ("lossy", with per-field counts and samples). A difference that only the current renderer makes (the evidence `repo:` line, the public likely-owner policy, the retired added-test-files line, a section older than the front matter it restates, escaped or reordered JSON text) keeps a report lossless and is counted in `renderedFields`. `review_status` is host lifecycle state and is not compared. The typed decision keeps a security concern file without a line, the proof assessment of a maintainer-authored PR, a verified or suspected regression provenance, and an empty risk item, and fills the default AGENTS.md policy status for a report that has none. They write nothing.
+- Add opt-in `backfill-review-records --write --include-lossy` and the Review record backfill workflow's `include_lossy` input (default false). Lossy reports receive the same `origin: backfill` record containing the parsed decision without changing their existing text; detail omitted by the parser no longer appears in record-based renders. Dry-run artifacts retain per-field loss counts and up to five samples per field. Invalid and unparseable reports remain untouched, with the existing write limits, compare-and-swap, and retry behavior preserved.
+- Import the review-record backfill renderer directly, removing its stateless factory without changing report classification, dry-run behavior, or compare-and-swap publication.
+- Add the write mode of the review record backfill. `backfill-review-records --write [--limit <n>]` adds the `review_record` line (origin `backfill`) to lossless and filled reports only, in batches of 50, skips and counts a report that changed since it was classified, captures each canonical tuple baseline before it writes, and lists the written reports in `changedRecordFiles`. The "Review record backfill" workflow gets a `mode` input (default `dry-run`); `mode: write` runs a separate job that uses setup-state like apply, publishes the written tuples through `publish_reconciled_records` with compare-and-swap on the baseline digest, keeps a report that a fresh review changed since hydration, and counts those skips in the step summary. A written report is typed, so a run that stops part way can run again.
+- Issue-implementation intake hashes a report without its `review_record` line. The line repeats the review, so adding it (by a new review or by the backfill) no longer looks like a new review revision that refreshes implementation jobs or makes worker retries due.
+- Priority, impact, maturity, merge-risk, Telegram proof, and issue advisory labels, and the label details of the review comment, read the reviewed decision from the report's typed `review_record`. A report without the line still reads these labels from the report text until the backfill gives every report a record. A `review_record` that does not read stops the review comment render, so no comment is posted from it.
+- Review reports now store the typed decision as one front-matter line, `review_record: {"version":1,"decision":{…}}`, written last in the front matter. Apply promotions and coverage-proof blocks update that record together with the markdown they change, and promotion evidence is typed. The record must read back unchanged; a decision that would not is left out (the report then reads like an older report) and logged. Nothing reads the record yet, and the rest of the report bytes do not change.
+- Read decision packets, repair eligibility, and dashboard outcomes from the typed review record, retaining legacy-report compatibility and rejecting unreadable records rather than trusting stale report prose; refresh prepared repair jobs when their recorded instructions change without invalidating equivalent backfills.
+- Remove legacy report decision parsers and the backfill converter after the typed-record-only cutover; retain only a revision-identity projection, host-owned lifecycle readers, and the stored record format.
+- Read PR proof, ratings, showcase and status labels, merge readiness, and review comments from the saved typed review decision, retaining legacy reports and rejecting unreadable records.
+- Require a readable typed review record before applying or publishing reviewer decisions and retire the completed backfill command, without changing stored intake revision identities. Missing or corrupt records require a fresh review without GitHub mutations, remain metadata-only in dashboards, and no longer interrupt unrelated items in bulk scans. A newer canonical review also supersedes an explicitly supplied older report before implementation job recovery or GitHub calls.
+- Read remaining apply, promotion, review-context and live-proof decision fields from the stored review record, retaining legacy-report fallback and rejecting unreadable records before acting.
+- Point reviewers at REST `gh api` reads: the review network allows only read methods, so the GraphQL-backed `gh issue view`, `gh pr view`, `gh issue list`, `gh pr list`, and `gh release list` the prompt suggested failed with HTTP 403.
+- Show review scores right under What this changes, above the product verdict, in PR review comments.
+- Review pull requests against the target repository's pr-simplify skill and flag machinery and tests the smallest complete fix does not need.
+- Teach PR reviews the maintainers' standing rules: root cause over symptom patches, fixes in the shared owner, model judgement over regex judges, no restrictions without a trust boundary, helpful user messages, public-text hygiene, upgrade proof from the latest stable release, and one place per remaining gap so a proof gap no longer repeats as a merge risk.
+- Stop an exact-review target checkout when its git fetch, clone, or the checkout after a failed tip-blob fetch stalls, instead of holding the review slot until the job limit.
+- Stop reviewing transferred issues under their former repository and number, preventing repeated retries and unrelated-item context or publication.
+- The review command now takes the Codex failure log kind and the local-history `review_status` from the typed failure and decision it already holds, instead of regex-reading its own rendered report. Model output that quotes host failure wording no longer changes the `codex-failure classification=` log line.
+- Add bounded private review-usage reads and separately authorized canary qualification to the existing maintenance workflow.
+- Record token-only review-attempt usage and duration in Analytics Engine through signed direct Worker ingestion, with operator queries for daily token costs and per-repository/lane duration percentiles.
+- Prepare review-usage ingestion and weighted queries for unknown cache writes while keeping the existing producer strict until the receiver rollout is qualified.
+- Classify one reviewed generated event UUID through exact source and patch witnesses without relaxing secret detection for other UUIDs or event files.
+- Simplify repository-scoped PR reference parsing and review comment identity and automation wiring without changing durable markers, close safety, or publication behavior.
+- Simplify dashboard rendering and planning activity presentation through shared production imports without changing review selection or report loading.
+- Simplify review source identity and close-decision policy wiring while preserving source-change guards and repository-specific close safety.
+- Expose the scheduled review budget in the public exact-review queue status: the global and per-lane token balances (negative while organic debt is outstanding), burst, GitHub-throttle pause timestamps, and review shed counts by reason, so operators can see why scheduled backfill is or is not being admitted.
+- Fix HTTP 500 on scheduled review intake for pull requests that already have a completed review. The queue now stores the delivery receipt before it records the `review_request_required` answer, so the answer is saved and replayed instead of failing every retry (about 40% of review-plan runs failed since #1997).
+- Conflict self-heal's publish-before-dispatch order is now tested by running the script against a local state remote and a stub `gh` that refuses a dispatch whose job is not on the remote, instead of comparing call positions in its source text.
+- Stop the scheduled repair self-heal lane from fetching every repository's review records. It never reads them, and since 2026-10-04 every run had failed in setup with `cold_hydration_bound_exceeded` for an unsnapshotted repository. It now hydrates only the Git repair state (jobs and run results) that it uses.
+- Recognize the exact table-driven Signal URL-rejection fixture without weakening source-line, path, decoder, or verification checks.
+- Give every repository without a canonical record snapshot its first one on the six-hourly snapshot schedule, so a growing unsnapshotted repository no longer fails every fleet-wide hydration past the 2,000-record cold limit, and scope Audit state hydration to its target repository.
+- Answer explicit review requests whose deferred publication drifted while another review was already queued for the item: a pending review without a request of its own now takes over the still-current request, and when no queued review can carry it (active, parked, or answering another request) the request ends as superseded instead of staying at "Review in progress".
+- Spam scanning sends every unprotected comment of at least 12 characters (or with a link or GitHub minimization) to the model and passes keyword hits as labelled facts; keyword patterns no longer decide which comments the model sees.
+- Add a static operator dashboard (`dashboard-site/`): Overview, Throughput, Quality, Queue, Coverage and per-repository pages built from the canonical-record corpus, the public queue and coverage APIs and GitHub Actions history. A workflow rebuilds it every 15 minutes and publishes it to Cloudflare Pages; the record corpus refreshes only on a manual run because the record export loads the queue Durable Object.
+- Keep newer dashboard snapshots when an older refresh finishes publishing late.
+- Stop issue implementation, cluster repair, autofix, automerge and self-heal admission; retired commands receive a short reply while review, re-review, explain, stop and apply remain available.
+- Count encoded text bytes, including embedded NUL characters, in per-table storage estimates so non-ASCII content is not underreported.
+- Restore the queue storage report for the current diagnostic response and label sampled content estimates clearly.
+- Stream canonical record journal pages into the hydration staging tree instead of retaining every report in memory, preserving snapshot validation, latest-revision selection, cold-hydration limits, and fail-closed publication for large repositories.
+- `src/value-coerce.ts` now owns `stringOrUndefined` (any string) and `nonBlankStringOrUndefined` (a string with non-whitespace text, returned unchanged); callers import them instead of taking `stringOrUndefined` through dependency objects, and the two divergent local copies are gone.
+- The exact-review heartbeat test now runs the review step's heartbeat with a stub control plane and checks the lease body, an interval well inside the Worker heartbeat grace window, review-group termination on a lost lease, and the EXIT-trap stop, instead of pinning `sleep 60` and shell snippets; the schedule test now checks distinct crons, that every compared schedule is registered, and fleet fanout spacing instead of cron literals and a retired-cron list.
+- Move audit runs from `sweep.yml` to `audit.yml`, preserving the six-hour schedules, admission and concurrency; route fanout audits to the dedicated workflow and accept only `target_repo` for manual audits.
+- Move the hourly failed-review retry lane from `sweep.yml` to its own `failed-review-retry.yml` workflow with the same schedule, concurrency group, admission gate, permissions, environment and steps; the review-run observer no longer starts a runner for these support-only runs.
+- Move normal and hot review planning to `review-plan.yml` (`ClawSweeper Review Plan`), preserving schedules, admission, and planner inputs. Route manual reviews and target fanout there; keep exact-event review and manual/scheduled apply in `sweep.yml`.
+- Move scheduled target fanout from `sweep.yml` to `target-fanout.yml`, preserving its schedules, concurrency, admission gate, permissions, environment and steps. Review planning, audit dispatch destinations and apply lanes stay in `sweep.yml`.
+- Replace the `test/sweep-workflow.test.ts` boundary tests that read raw workflow and source text: the queue claim, review-only publication, direct-publication lifecycle, state publishers and review target branch now run the real step or CLI, and the token-scope guards read parsed workflow steps.
+- Delete `test/sweep-workflow.test.ts` tests that only pinned workflow plumbing, wording, constants and source text, or that other parsed-step and behavior tests already cover.
+- Move exact-review claim, reservation and lifecycle response parsing from inline workflow scripts into typed queue CLI owners while preserving lease outcomes and pre-checkout recovery; verify repeat-revision telemetry through executable claim steps for both protocol versions.
+- Replace inline batch lifecycle request builders and terminal-run reconciliation scripts with typed exact-review queue commands while preserving request bytes and failure semantics.
+- Derive the PR status label from the published Before-merge items, so `status: 👀 ready for maintainer look` appears only when nothing remains before merge; remove the host config/stored-data/SQLite path classifiers and their generic blockers, `Stored data model` section, and SQLite warning, and take the stored-data blocker only from the model's `dataModelCompatibility: insufficient`; route a kept-open superseded PR to a maintainer close-or-keep item and give `Correct the reviewed patch` the review's own reason.
+- Reuse timeline pages and legacy inline-comment pagination for complete review context without changing bounded windows or missing-Link fallback behavior.
+- Retire ordinary webhook payloads after 30 minutes of item-family inactivity in bounded batches, preserving active collections, unresolved placeholders, source ordering, and deletion tombstones while allowing complete comment repair to restore cache usability.
+- Turn on Workers Logs for the `clawsweeper-status` Worker and its Durable Objects (every invocation, 7-day retention), so queue stalls and HTTP 500s can be traced to the request and exception that caused them.
+- Serve the operator dashboard at `/` from the Cloudflare Pages site: the Worker proxies the dashboard page paths and assets to `clawsweeper-dashboard.pages.dev` and the old Worker-rendered dashboard HTML (about 3,800 lines) is removed. A new Operations page shows 7 days of hourly review flow, shed offers, waiting work, handoff incidents and close-sweep failures, and the sidebar links to CrabFleet's live terminals. Webhooks, the queue, `/api/*`, Bay and the triage pages are unchanged.
+- Retire expired workflow-job coverage in bounded alarm passes and add an optional, bounded logical-content census to queue storage diagnostics.
+- Give authors with live `write`, `maintain`, or `admin` repository permission the same priority (fast) Codex service as OWNER/MEMBER/COLLABORATOR authors in review and repair, even when GitHub redacts their association, and run maintainer-only assist answers on priority service.
+- Move every ClawSweeper Codex lane in the direct API auth modes to `gpt-6.1-sol` with medium reasoning (maintainer-authored items keep fast service; `clawrouter` mode keeps its private alias) and update the pinned Codex CLI to 0.159.3 with the Responses proxy at 0.159.2.
+- Let scheduled normal backfill use the review budget: charge new organic admissions and successors (including reconciled completions) against a 220/hour, 24-burst scheduled budget with bounded organic debt, cap hot intake at 30/hour, and offer `openclaw/openclaw` normal backfill every 20 minutes. Organic work remains unconditional; this is not a total-work cap.
+- Requalify OpenClaw's rewritten `src/logging/redact.test.ts` connection-string fixtures for the exact-review input scan, so pull requests touching that file are no longer refused before review; each exact post-rewrite identity may carry the `PLAIN`, `ESCAPED_UNICODE`, or `HTML` label the pinned scanner assigns nondeterministically.
+- Report retained stale-revision publication rows as parked (`stale_revision`) instead of ready, so the publication lane no longer advertises a weeks-old ready head that no batch can claim; health keeps age-based severity with `stale_revision_over_1h`/`_over_6h`, and fail-closed command retention and cleanup are unchanged.
+- Qualify the exact OpenClaw SDK browser CDP fixtures by their observed native URI identities, complete source lines, and committed path while preserving scanning and changed-input refusal.
+
+- Requalify the unchanged OpenClaw Cron notification redaction fixture for expanded routing/webhook coverage and its canonical review base, preserving complete-source and native-finding checks.
+
+- Stop endless `source_drift_requeue` reviews of PR close proposals: apply no longer treats ClawSweeper's own review-acknowledgement progress edit as source drift when it is the latest item update and the reviewed source, timeline, head, and review-activity receipt still match. Human comments, title/body edits, non-managed label changes, PR reviews, and new heads still block apply and requeue.
+- Speed up exact-review target checkouts by restoring an hourly blobless cache that already holds the branch-tip blobs and cloning it locally, keeping at most two target cache entries per branch instead of saving a new ~1 GB entry on every review run; warm checkouts refresh moved/deleted tags and rebuild after branch rewinds, and the pinned Codex source cache is now saved once per Codex version.
+
+- Admit the existing OpenClaw completion-webhook FTP redaction fixture only when its exact native finding and complete committed source bytes match the reviewed qualification, keeping scanning and verification enabled.
+
+- Speed up exact-event publication apply: repeated metadata and comment reads revalidate their already-read body directly with GitHub instead of repeating Worker ETag lookups and confirmations, and each held-lease mutation boundary runs the pull-request review-activity check once; every guard still reads GitHub live.
+
+- Fix `@clawsweeper automerge` and `autofix` command reviews failing with `invalid queue-owned command review lease` before review: when the claimed decision has no source head, the command acknowledgement lease now uses the live PR head from admission or the head in the command status marker, and fails with a clear message only when neither exists.
+- Hold automatic reviews after a terminal scanner refusal until a fresh explicit re-review or intentional scanner-policy update, preventing repeated attempts and notifications across sweep, event, and recovery producers. Retire per-run sweep batch/shard and immediate-apply controls in favor of the shared queue and separate apply lane. Thanks @yetval.
+- Recover pinned review bases after branch rewrites or deletion within the existing acquisition deadline. Record the failed pin and completeness state, and stop optional evidence work when Git process settlement is unverified.
+
+- Stop pnpm setup at a failed store lookup, preserving its exit status instead of reporting a missing cache path.
+
+- Keep Endor test-repository reviews owned by the automerge loop and preserve current PR command identity through repair follow-ups and source-event supersession. Thanks @jesse-merhi.
+
+- Enforce strict TypeScript checks for the extracted Bay activity, review-status, and observed-failure modules, bringing the dashboard strict ratchet to 52 of 54 modules.
+
+- Defer failed-shard review recovery while an earlier publication is pending, preserving the recovery request and allowing explicit re-reviews and source changes.
+
+- Clarify that automatic implementation builds a fix for an issue. Thanks @jihoon-ernesto and @awhite0030.
+
+- Recognize test-helper directories in stored-data classification so synthetic fixture writes do not request migration proof, while preserving production and rename checks. Thanks @serg0x and @awhite0030.
+
+- Avoid data-model compatibility blockers for static error messages recommending an upgrade outside storage code, while retaining checks for executable upgrades and persistence evidence.
+
+- Qualify the exact Git-source redaction fixture while preserving native verification, literal patch witnesses, and refusal of changed or unrelated input.
+
+- Qualify the exact repeated proxy CLI redaction fixture while preserving native verification, full-line witnesses, and occurrence counts.
+
+- Qualify the exact Autoreview proxy fixture under BASE64 labeling only when its approved literal source witnesses match.
+
+- Qualify exact historical acpx Autoreview URI test fixtures by native digests, ordered line witnesses, and committed source path while preserving verification and rejection of unreviewed findings.
+
+- Preserve worker results and Git cleanup on macOS when a process group contains only owned zombies, while retaining live-process permission errors and settlement deadlines.
+
+- Isolate documentation-test build output so concurrent publication proofs can copy the compiled runtime without losing files.
+
+- Explain missing local review checkouts without a stack trace after Git source preparation, preserving the existing command error guidance.
+
+- Keep targeted apply and comments-only sync from starting broad review backstops; preserve backstops for automatic close-mode apply.
+
+- Retain oversized PR proposals as explicit policy no-ops when close or comment-only gates prevent publication, without retrying the same review or claiming a GitHub comment was delivered.
+
+- Recover longer review source fetches through bounded Git acquisition, preserving fresh branch checks and verified-object reuse. Settle interrupted Git processes before retry and retain uncertain workspaces for recovery.
+
+- Stop memory prompt and tool contracts from triggering stored-data compatibility holds on incomplete patches while preserving conservative checks for other memory persistence owners. Thanks @LLagoon3.
+
+- Reduce retained-lifecycle Bay refresh CPU by skipping repeated sample sorting for older cards while preserving full-history validation, counts, and ordering.
+
+- Preserve app-server turn failures so capacity errors remain retryable and unavailable models remain terminal instead of surfacing a missing result file. Thanks @Yigtwxx.
+
+- Restore OpenClaw Bay live status when reviews are parked for incompatible sources or unknown reasons; preserve the validated queue contract across cached reads, and polish the shoreline header, filters, and lane labels.
+
+- Keep scheduled and manual review intake independent of aggregate telemetry failures while preserving signed admission, pacing, replay, and publication-policy checks. Require signed capability proof in exact-revision deployment smoke checks before rolling out the new producers.
+
+- Admit canonical Git-metadata false positives for modified executable files without weakening source-content or supplemental-scan checks.
+
+- Reuse the command acknowledgement as the active review status so exact re-reviews no longer post a second temporary comment.
+
+- Stop scheduled sweeps from repeatedly preparing an unchanged PR with an incompatible pinned Codex version, while preserving source-change recovery and explicit maintainer re-review.
+
+- Avoid migration-proof blockers for newly captured in-memory `statePath` routing while preserving existing path edits, file-read, persisted-format, and incomplete-storage checks.
+
+- Route maintainer-authored issues and pull requests to GPT-6 Sol with high reasoning and fast service while other items use medium reasoning and standard service, retiring the legacy per-run profile overrides.
+
+- Qualify the relocated Gateway config CDP-redaction fixture by its exact old and new source lines while preserving complete input scanning and changed-input refusal.
+
+- Move ClawSweeper review and fix lanes to GPT-6 Sol with high reasoning and fast service, and refresh the hosted Codex tools to the latest green main snapshot.
+
+- Admit generated Git object metadata findings in raw diffs only after canonical source witnesses and a complete supplemental scan, including added and deleted files, while preserving all primary source scanning.
+
+- Keep re-review acknowledgements owned by the durable queue so a delayed recovery router cannot overwrite a completed or failed status.
+
+- Qualify three synthetic OpenClaw model-egress URI fixtures by exact native identities, complete source lines, and committed paths while preserving input scanning and refusal controls.
+
+- Bound pinned Codex source fetches at their shared setup owner, stopping native Git and transport descendants while preserving retry classification and Git low-speed settings. Thanks @SebTardif.
+
+- Stop POSIX Codex descendants when their leader exits naturally, including descendants holding output pipes, without turning clean exits into review timeouts. Thanks @SebTardif.
+
+- Reduce publication backlog churn with shared inline-comment reads, bounded source-fetch retries that reuse verified Git objects, transient scanner-download retries, page-bounded dead-letter membership reads, and two isolated preparation workers per batch.
+
+- Stop publication metadata and comment reads from repeatedly probing exhausted GitHub credentials within a batch; preserve scoped fallback and resume fresh reads at the recorded reset.
+
+- Bound conflict self-heal, failed-run self-heal, and issue-implementation workflow dispatches with the existing GitHub CLI deadline. Thanks @SebTardif.
+
+- Qualify the existing Crabbox Azure endpoint-rejection fixture by exact native URI identity and committed source witnesses while retaining full input scanning and refusal controls.
+
+- Qualify six existing Crabbox scope and redaction fixtures by exact URI identities, complete ordered source lines, and committed source references while retaining full input scanning.
+
+- Show an explicit no-op label plan when the publisher confirms unchanged labels, without inferring confirmation from report metadata. Thanks @saariuslystoned.
+
+- Reduce CI review/publication REST calls by hydrating comment threads once per read generation and deriving prompt windows locally, while preserving fresh mutation guards.
+
+- Retry transient terminal-review telemetry publication failures with the same signed run identity, preserving bounded deadlines and duplicate suppression.
+
+- Qualify the existing Gateway question URL-rejection fixture by exact native identities, complete source line, and original test path while preserving full input scanning.
+
+- Keep passive review-run telemetry writes independent of queue size by removing the retired per-item reconciliation alarm scan.
+
+- Share artifact-cache cleanup across overlapping publication requests to avoid duplicate R2 scans and cursor writes.
+
+- Retry timed-out review blob fetches through the existing bounded source-preparation recovery instead of permanently rejecting the unchanged review as a scanner refusal.
+
+- Preserve approved URI provenance when scanner replay masks Git object IDs, while keeping the replay byte and source-identity checks intact. Thanks @vincentkoc.
+
+- Defer automatic Endor reviews until the existing automerge enrollment is ready, preserving explicit requests and holds and finishing skipped review lifecycles as policy no-ops. Thanks @jesse-merhi.
+
+- Use Codex's explicit stored-data compatibility assessment instead of English proof-matching rules; retain compatibility holds for unassessed historical reports and preserve independent proof gates. Thanks @fuller-stack-dev.
+
+- Bound scheduled target-fanout GitHub CLI calls with the existing shared timeout, preserving explicit audit-wave deadlines. Thanks @SebTardif.
+
+- Strip inherited process-local Git configuration from review and repair model environments while preserving Git isolation and repair identity. Thanks @saariuslystoned.
+
+- Finish Codex worker process-group cleanup after repeated cancellation, early child exit, or app-server turn completion, preventing orphaned descendants. Thanks @Yigtwxx.
+
+- Use plain language for issue follow-up and preserve Codex's requested next action without inventing generic reproduction checklists. Thanks @PollyBot13.
+
+- Redact private model identifiers from spam-scanner errors before publishing logs, audit records, reports, and ledger entries. Thanks @Yigtwxx.
+
+- Raise the worker budget to 128, exact-review capacity to 80 with 64 reviews per repository, and scheduled concurrency to 32 while retaining scheduled intake pacing, publication headroom, and the separate imported-cluster cap.
+
+- fix(dashboard): report bounded status diagnostics when the deployment smoke rejects the Bay contract, while preserving its failure gate.
+
+- Stop superseded review workers from repeatedly posting start comments, and reuse the same worker's active comment when queue checks temporarily fail.
+
+- Qualify the approved TypeSafe local URL-rejection fixture using its exact native identity and source line while retaining complete input scanning.
+
+- Keep POSIX synthetic GitHub CLI fixtures out of inherited Node coverage so interrupted fixture shutdown cannot corrupt the coverage report; real ClawSweeper subprocesses remain covered.
+
+- Keep explicitly accepted PR tradeoffs visible as evidence without asking maintainers to resolve them again, while retaining blockers for unresolved or changed risks.
+
+- Qualify the existing OpenClaw browser CDP discovery fixture using exact native identities, its complete source line, and committed source references while preserving scanner enforcement.
+
+- Avoid migration-proof blockers when Node Console stream routing shares a patch hunk with unchanged storage, while retaining gates for real stored-field and persistence changes.
+
+- Qualify the exact OpenClaw Gateway readiness privacy-test fixture using observed native URI identities and its complete source-line witness, without changing scanner enforcement.
+
+- Qualify the existing OpenClaw question URL-rejection fixture using exact native identities, the complete source-line witness, and its original test path without weakening input scanning.
+
+- Qualify reviewed autoreview hardening URI fixtures at both canonical and mirrored source paths using exact native identities and complete source-line witnesses.
+
+- Avoid migration-proof blockers for plain source-file reads while retaining gates for persisted readers, storage writes, and schema changes.
+
+- Qualify the existing marketplace entries telemetry fixture using both exact source-line witnesses while preserving the refresh fixture’s separate approval.
+
+- Restore adaptive publication capacity from newly accepted batch publications after cooldown, while preserving quota backoff and replay safety.
+
+- Classify the reviewed Git-remote rejection and scanner-proof fixtures using exact native detector, decoder, source-line, and regular-file attribution.
+
+- Classify generated Git blob IDs mistaken for Cloudflare credentials only after complete source witnesses and an independent native patch replay rule out decoded content matches, while keeping verified or incomplete scans blocked.
+
+- Let exact-review admission use the existing one-shot scoped read-token fallback when the public Actions quota is exhausted, while preserving private-repository access and retry behavior.
+
+- Avoid migration-proof blockers for read-only doctor dispatch changes while retaining doctor warnings under persistence owners and beside same-hunk storage evidence.
+
+- Allow reviewed browser configuration URL fixtures through input scanning with exact occurrence witnesses, preserving native explicit-default-port metadata and rejection of changed or unrelated input.
+
+- Admit approved synthetic URI fixtures in unchanged patch context only with exact before/after Git source witnesses, and qualify the existing OpenClaw create-profile redaction fixture without hiding raw scan input.
+
+- Keep standalone notification commands alive during transient hook retry backoff so they finish retries and write their report instead of silently exiting successfully.
+
+- Run full repair acceptance in the executor instead of duplicating it in edit workers, and derive the overall repair budget from validation allowances with a hard ceiling and report headroom.
+
+- Preserve bounded native Git diagnostics when a source-blob fetch exhausts the hydration deadline, without changing the terminal refusal or exposing scanner output.
+
+- Give OpenClaw's combined changed-gate command 25 minutes so lint can finish after its long core-test typecheck, and log successful typecheck/lint stage timings, while retaining the eight-minute default elsewhere and the overall repair deadline.
+
+- Keep PR source hydration's GitHub metadata requests, retries, and rate-limit checks within its existing deadline.
+
+- Keep confirmed validation timeouts primary when the subsequent checkout identity proof is inconclusive, retaining both errors and blocking reuse until recovery.
+
+- Report confirmed validation timeouts after reaping command trees and cleaning newly generated ownership locks.
+
+- Admit the existing OpenClaw browser CDP proxy and target fixtures through exact URI, source-line, decoder, and source-path bindings so unrelated test imports do not block exact review.
+
+- Recognize the existing approved browser documentation fixture after its page split, preserving exact-value and source-path restrictions.
+
+- Keep repair-result publication within its job budget by hydrating only the operational Git state it consumes, without loading unrelated canonical review records.
+
+- Bound dashboard status collection to 18 seconds so stalled dependencies show unavailable freshness and the next Dashboard or Bay poll can recover; retain complete snapshots without persisting timeout results or blocking later writes, and avoid showing a synthetic age when freshness is unavailable.
+
+- Wait for the exact-review queue to become available before declaring a dashboard deployment ready, while retaining the deployment deadline and all smoke checks.
+
+- Fix OpenClaw Bay refusing to load inside the Team dashboard while continuing to block embedding by other sites.
+
+- Keep webhook receipt validation deterministic when fixed test timestamps pass their 30-day retention window.
+- Refresh Markdown rendering and Wrangler patches, Node 24.21.0 repair runners and E2E images, Bun 1.4.2, and the OpenClaw 2026.9.4 runner while preserving the 48-hour dependency release window.
+
+**Highlights:** Preserve later review evidence, reject forged report findings, bound stalled repair calls, and recheck paired-close eligibility before mutations.
+
+### Removed
+
+- Deleted the separate live-proof dispatch/execute/attach workflow and its composite dispatcher; live verification now stays inside the review artifact lifecycle.
+- Deleted the retired append-window compactor end to end: the `state-materializer.yml` workflow (a runner every 20 minutes to drain zero rows), its drain module, and the producer-free `/internal/state/{append,drain,ack,dispose}` Worker endpoints plus the five `state_append_*` Durable Object tables, which are dropped on upgrade.
+- Deleted the commit-review lane (`commit-review.yml`, the hosted commit sweeper CLI commands, classifier/check publishing, and the `repair-commit-finding-intake.yml` intake) after zero successful runs in its final 20 attempts; the offline `pnpm local-review` engine and existing `commit_finding` repair jobs remain.
+- Deleted the crawl-remote production deployment system (`deploy-crawl-remote.yml`, its pinned Wrangler toolchain, and CI integration job) after three runs ever with no success.
+- Deleted the dormant `repair-finalize-open-prs.yml` dispatch workflow (last success April 29); the finalizer report module stays because `repair-publish-results.yml` still writes it after every worker-result publish.
+- Deleted the proof-nudge lane (`proof-nudges.yml`, the `proof-nudges`/`bot-proof` CLI commands, and their eligibility/rendering policy); historical proof-nudge comment markers still count as dated proof requests in the stalled-unproven close policy.
+- Deleted the monthly `state-compaction.yml` history rewrite of `openclaw/clawsweeper-state`, removing one of the last writers ahead of that repository's retirement.
+
+### Changed
+
+- Attribute GitHub CLI throttles to the credential used by the failed request, preserving one-shot public-read recovery and the original command diagnostics.
+
+- Restore OpenClaw changed-gate receipts, caches, and disposable outputs for strict `pnpm run`, selector, and environment-prefixed commands without granting root artifact exemptions to workspace scripts.
+
+- Automatically enroll eligible Endor Pro PRs in the dedicated test repository’s autofix loop while retaining human merge and proof-approval gates. Thanks @jesse-merhi.
+
+- Keep Codex turn state updates in order so a slow `active` write cannot overwrite `validating` after completion; stop late heartbeats and abort queued telemetry when the worker exits.
+
+- Refresh pnpm to 12.4.1 and Wrangler to 4.131.0, pin setup-node v7, share workflow setup, and expose a test-concurrency environment override while preserving the adaptive CI default, full suite, coverage gates, Node 24 floor, and 48-hour release-age policy.
+
+- Prepare the target's reviewed Knip helper for selected OpenClaw changed-gate scans, including current TypeScript runners and native pnpm 12 cache keys. Restore its offline cache between attempts without weakening frozen dependency or release-age checks.
+- Refresh the hosted review tools to Codex and its Responses proxy 0.154.0, OpenClaw 2026.9.3, and checksum-pinned TruffleHog 3.97.4; use the qualified managed scanner when an older release remains on PATH.
+- Compatibility: the optional OpenClaw runner now requires Node 24.16+ within Node 24 (or Node 26.1+), matching its upstream CLI requirement; hosted workflows already install the latest Node 24. ClawSweeper's own Node floor is unchanged.
+- Preserve the original validation failure or timeout when a checkout identity rejection also occurs, keeping protected-input and publication gates intact.
+- Retain blocked execution reports and recovery requests when a validation-fix worker times out or exits without diagnostics, while preserving failed validation and publication gates.
+- Fetch and materialize the pinned commit before creating or resuming replacement repair branches, preserving dirty-checkout and concurrent-head safeguards.
+- Keep dashboard publication counts and time windows through refresh and cached reload, preserving explicit zeroes and incomplete data; thanks @vincentkoc.
+- Preserve PR versus issue identity and retained source provenance in failed-shard recovery; thanks @yetval.
+- Extend strict TypeScript checks over review-failure telemetry and source/storage helpers without changing their runtime behavior.
+- Restore Vite config scratch after OpenClaw changed-gate validation so a successful cold run does not fail checkout identity checks; preserve cache and disposable-output permissions under restrictive umasks and cross-device moves without weakening unrelated runtime-input protection.
+
+- Refresh Node 24 type definitions, the Oxc lint/format toolchain, and immutable checkout pins to v7.0.1 while retaining the 48-hour release-age policy and Node 24 minimum.
+
+- Isolate the GitHub ETag cache in repository-sharded Durable Objects so cache reads and writes no longer compete with exact-review admission, claims, or webhooks.
+
+- Refresh durable review freshness after unchanged exact-head re-reviews while preserving idempotent publication retries, and record bounded activity-cursor diagnostics for drift-blocked publication.
+
+- Preserve bounded, recognized command-intake HTTP failure codes in review-request diagnostics without exposing raw responses or changing retry behavior.
+
+- Refresh markdown-it to 15.0.1 and Playwright to 1.63.0, retaining the repository's release-age policy and Node 24 runtime floor.
+
+- Recover failed aggregate review shards only from recognized retryable item terminals in the complete exact-attempt ledger. Keep completed, nonretryable, uncertain, and unstarted items out of recovery, and retain identity- and digest-verified completed reports for normal guarded publication.
+
+- Move optional aggregate review-ledger uploads out of the target publisher lock into a bounded artifact-backed job, preserving producer artifacts and required record/comment receipts when telemetry is slow or unavailable.
+
+- Give Codex reviewers the existing short-lived, read-only target-repository GitHub App token as `GH_TOKEN` for authenticated reads, and describe token availability from the actual reviewer environment, including OpenClaw's credential filter.
+- Give hosted issue/PR reviewers allowlisted public research access through a managed proxy while keeping the checkout read-only; describe token, blocked-host, and downloaded-media capabilities accurately and fail setup when sandbox enforcement regresses.
+- Describe review capabilities from the active runner so OpenClaw gateway execution is not mistaken for the Codex allowlisted sandbox; prove Linux review sandbox enforcement in credential-free PR CI.
+- Made persistent local review output opt-in: ordinary local reviews now use
+  private transient scratch by default, explicit summary/debug modes retain
+  bounded output, and hosted review refuses before execution unless its required
+  artifact route explicitly selects debug retention. Required PR checkouts now
+  use a separately admitted private workspace with conservative Git metadata
+  sizing and unbounded filter refusal, and media producers share run-owned byte
+  and file allowances before writing. Existing debug destinations, metadata,
+  cached and fresh reports, and bounded failure diagnostics use the same output
+  admission owner. These limits bound retained managed output, not arbitrary
+  model writes or peak child-process disk use. Managed local sources stay checkout-free until the
+  admitted exact-head materializer runs, Git 2.39-compatible attribute checks
+  use a bounded private index, and non-debug batches prune each item's engine
+  files after ledger evidence is hashed. Ordinary and caught-failure cleanup remains automatic;
+  operating-system signals keep default termination semantics and may leave
+  bounded private scratch. Checkout and Git object-store capacity are admitted
+  separately unless both destinations share a filesystem. Bounded Git reads
+  ignore unconsumed wrapper diagnostics while continuing to cap stdout.
+- Add reviewed-plan retirement of one merged-target publication through the existing maintenance workflow, keeping signing credentials confined to its execution step.
+- Admit the two approved Signal URL-rejection fixtures through exact URI, source-line, path, and native decoder bindings while retaining all scanner and verification checks.
+- Admit the reviewed Crabbox PostgreSQL operations example through exact Postgres detector, observed `PLAIN`/`HTML` decoder, value-hash, source-line, path, mode, metadata, and committed base/head bindings.
+- Admit the reviewed OpenClaw logging redaction fixtures through exact detector, native decoder, role, value-hash, source-line, path, mode, and metadata bindings while preserving legacy URI fixture behavior.
+- Keep canonical OpenClaw locale refresh PRs open across apply and repair close paths so their publisher can reconcile and auto-merge them after normal checks.
+
+- Keep publication reconciliation dry runs from recording terminal lifecycle state or reclaiming expired publication batches.
+
+- Reduce the review ceiling to 32, cap scheduled background reviews at eight, pace scheduled intake at 60 per hour with a six-item burst, and scan normal backlog hourly while retaining manual-review priority and existing leases.
+- Honor the configured Codex reasoning effort in sweep planning, event and shard reviews, assist answers, and close-coverage proofs instead of forcing high reasoning; assist uses the shared fast service tier.
+
+- Authenticated publication reconciliation now diagnoses missing, ambiguous, and mismatched successor fences without changing supersede behavior.
+- Exact-review maintenance clients now expose and strictly validate successor-fence diagnostics after the Worker-first rollout.
+- Redact publication identities in maintenance output with stable row fingerprints and refuse redirects for signed queue requests.
+- Explicit manual item reviews now enter the durable exact-review queue independently and retain record/comment-only publication policy through retries, without enabling labels, closes, routing, or issue implementation. Restricted comment and canonical publication require the actual current producer or batch owner; retained receipts cannot revive stale authority. Repeated authorized requests remain publishable after earlier completion, and absent new reports cannot borrow hydrated review authority. Isolated proof status and deployment limits are recorded in `docs/proof/manual-review-publication/README.md`.
+
+- Resolve publication completion to the exact producer journey in lifecycle audit and OpenClaw Bay through immutable lineage in existing JSON, preserving independent receipt revisions and preventing duplicate completion telemetry.
+- Keep lineage-aware Bay reads indexed by repository and identity, without sorting retained projection JSON.
+- Preserve explicit manual reviews' selected branch, requested timeout, and one-off instructions through admission and ordinary-event coalescing, while accepting fresh source facts and option changes from a new manual request; the existing exact-review timeout cap remains unchanged.
+- Keep exact-review imports and snapshot validation in the selected publication workspace when invoked from a separate code checkout.
+- Preserve temporary publication-authority outages as coordinator retries instead of exhausting the shorter unknown-failure budget; ownership rejection remains fail-closed and separate from GitHub throttling.
+- Publication reconciliation diagnostics now report the exact acknowledgement-unavailable reason while preserving fail-closed supersede behavior.
+
+- Admit the reviewed mocked marketplace telemetry-redaction and Gateway config CDP-redaction fixtures through exact URI, source-line, path, and decoder bindings without relaxing native scanner checks.
+
+- Preserve legacy review lease completions without lifecycle admission rows and reschedule queue alarms even when a lifecycle update fails.
+
+- Reduce cold Bay snapshot work by reading full projections through the existing parser, preserving the 30-second TTL memo and edge cache.
+
+- Keep queue stats fresh when alarm or auxiliary-state writes overlap a memo computation, without changing the cache TTL or response fields.
+
+- Admit the reviewed OpenClaw MCP Apps sandbox-origin test fixture using exact URI, source-line, path, and decoder bindings so config reviews can proceed through the existing scanner rules.
+
+- Retain only Cloudflare failure flags in queue transport logs so backend faults can be diagnosed without exposing exception details.
+
+- Hydrate review blobs from cached PR snapshots that store an absent previous filename as `null`, preventing repeat reviews from refusing otherwise available source.
+
+- Preserve Codex keep-open verdicts during publication instead of treating related PR links as independent supersession decisions.
+
+- Let Codex own transport recovery within one review process; the durable queue owns fresh attempts. Batch publication now loads only reviewed item tuples and syncs their comments directly, removing full-repository hydration, source Git pulls, and a second comment-sync dispatch.
+
+- OpenClaw PR reviews now count explicitly named test support as Tests and exclude test-role files from config-surface warnings while preserving contributor-proof and storage gates.
+- Review continuity now carries bounded prior rank-up items and explicit context coverage so intentionally filtered self-comments do not recursively become new merge warnings, while preserving concrete blockers and existing review gates.
+- Proof-review guidance now maps changed source behavior to exercised scenarios and observed results, and historical Live Verification PASS comments clarify their declared scenario and assertion scope.
+- Reviewer input now retains bounded late proof/trace excerpts with explicit body coverage and treats PR patches as reviewer-only media inputs, without increasing the body budget, adding media fetches, or weakening proof requirements; OpenClaw Bay is unaffected.
+- PR reviews now separate introduced changes from main-only drift, verify test-merge parents, and avoid stored-data warnings for ordinary Markdown prose beside source.
+- Review and repair fetches preserve the target branch ref when Git pruning is enabled.
+- Default close-mode apply runs now requeue up to five exact re-reviews for records whose close was blocked by source drift or an unverified-checkout review, so stale backlog records converge to closeable instead of being skipped by every cursor sweep.
+- Live verification now publishes a sanitized, capped dev-server log tail when browser startup fails, and detects a start command that exits before its URL becomes reachable without waiting for the readiness timeout.
+- Live verification now installs a missing target package manager on demand after execution is approved, publishes installer failures as verification results, and guides plans toward stable assertions the run can satisfy.
+- Live verification now runs immediately after review in the same job and exact reviewed checkout; review judgment gates execution, target children receive a denylist-and-heuristic-sanitized environment, package installs suppress lifecycle scripts unless a repository explicitly opts in, and review jobs default to `ubuntu-latest` without requiring Linux namespaces. Existing publication jobs still validate and upload media before publishing the normal record and comment.
+- Live verification comments now keep terminal captures but render browser proof as sanitized per-step outcomes with explicit failure reasons, never document-wide page text or empty assertion sections.
+- Live verification now runs real PR behavior by default, publishes bounded command output and assertion results even without video, and treats recordings as optional presentation.
+- Browser live proofs treat scroll-into-view as best effort so continuously animated targets stay clickable.
+- Live-proof recordings can now be retracted through a trusted manual workflow dispatch without rerunning target code or requiring an artifact, manifest, or matching head SHA.
+- Live-proof recordings now wait for post-action command or page expectations, hold the final state on screen, and attach only when an initially absent expectation proves a semantic change.
+- Live-proof recording retraction now uses a small trusted maintenance workflow that preserves the review plan and verification result while synchronizing the canonical record and public comment.
+- Short live-proof recordings fall back to a single poster frame when the contact-sheet tile cannot emit one.
+- Terminal recorders flush WebM packets immediately and treat a live ffmpeg session as healthy while the muxer buffers.
+- Terminal live-proof recordings tune VP9 for realtime capture and accept the recorder once any payload is written, matching the encoder's bursty muxer output.
+- OpenClaw browser live proofs run against the repository's mock control-UI dev server.
+- Folder reconciliation now defers with a zero-mutation result when the open-state scan hits GitHub rate limiting, so throttled proof/apply/publish runs proceed to their close and publication work instead of failing before `Apply close proposals` can run.
+- Comment-only sync now defers its remaining batch as a runtime-budget-style yield when GitHub rate limits a live read, instead of failing the scheduled run; the next 15-minute cycle resumes the interrupted item, and close-mode apply keeps its loud failure.
+- Close-mode apply now takes the same rate-limit yield as comment sync: a throttled live read mid-scan defers the remaining window to the next cycle instead of failing the run, after production runs kept losing 600-record scan windows to mid-run 403s.
+- Increased the AWS Crabbox root volume from 160 GB to 400 GB so trusted checks can provision with the repository's current dependency and build footprint.
+- GitHub-throttled terminal status updates no longer fail the finalization run; the requeue step already re-arms the acknowledgement for after the rate window.
+
+- GitHub-throttled live-item checks now release the review claim for a delayed retry instead of failing the run and spending failure budget.
+- Event-review artifact publication completes as a superseded no-op when the reviewed branch vanished upstream (force-push or deletion) instead of failing the run.
+- Worker record requests now retry transient blank/invalid 2xx bodies from the edge within the bounded budget instead of failing hydration on the first occurrence.
+- Exact reviews of items that closed after enqueue now complete as superseded no-ops, and GitHub-throttled reservations defer as held retries — neither spends the item's review-failure budget.
+- Trimmed the exact-review feed rate from 600/h to 450/h after the resumed apply and comment-sync lanes pushed the shared GitHub App installation token into rate-limit 403s.
+- Exact reviews whose pull request head moved past the queued authority now complete as superseded no-ops (the newer push owns its own review) instead of failing and burning the item's review-failure budget.
+- Close-coverage proof runs now remove their model scratch files (`N-M.model.json`, `N-M.prompt.md`) from the proof artifact tree, which the apply-lane validator was correctly rejecting and failing every apply run.
+- Repaired legacy exact-review decisions whose empty branch was shifted to the string `0`, resolved invalid queued branches from the target repository default, and requeued temporary branch-resolution failures without spending the eight-attempt review-failure budget.
+- Made scheduled exact reviews immediately ready after fleet admission, automatically retried recoverable parked reviews on a bounded 5/10/20-minute cycle, and exposed backoff/park reason counts in queue status and the dashboard.
+- Aligned normal fanout and planner priority with the dashboard's canonical tuple coverage identities, so legacy backfill reports no longer hide untracked open items behind canonical re-reviews.
+- Sized scheduled candidate batches from live free review capacity, apportioned fleet fanout by untracked backlog while retaining round-robin fairness, and skipped empty repositories before both normal and hot fanout so a dominant backlog can fill idle review slots without starving smaller targets.
+- Isolated review admission, pressure, and backpressure accounting from the publication lane so stale publication work cannot throttle review throughput, made top-level queue health review-specific, and added durable shed counters by reason.
+- Made exact-review reservation races and mid-generation supersession successful no-ops with bounded jittered retries, surfaced provider throttling separately from content/output failures, prioritized never-reviewed open items before oldest-reviewed canonical refreshes, and based dashboard coverage on signed live open-item inventory with explicit expired, untracked, protected, and unmanaged cohorts.
+- Routed scheduled review through the durable exact-review queue, raised each target plan from one to 50 candidates, and added oldest-age funnel telemetry plus a fleet-wide 600-review/hour admission budget with duplicate, backlog, and lease-safe backpressure.
+- Scoped per-target canonical record hydration to the selected repository and skipped unused ledger/assets downloads in workflow lanes, preventing exact-item review publication from collapsing under concurrent full-fleet state setup.
+- Doubled exact-review admission to 128 global and 120 per target with a separate 194-slot Actions budget that preserves verdict publication at full review load, doubled scheduled fleet review fanout and canonical publication batch preparation, prioritized six-day oldest-review coverage before hot-item churn, exposed a six-hour fleet coverage summary, and raised automatic apply to 40 closes with proportional scan/runtime budgets without changing close eligibility.
+- Completed the Cloudflare-canonical state migration: records publish only to the Durable Object, action ledgers and assets publish only to R2, canonical-only workflows no longer check out `clawsweeper-state`, the former materializer only compacts the legacy append window, and the remaining `jobs`/`results`/`notifications`/apply-report Git writers use the Durable Object coordinator without Git lease refs or rebuild recovery.
+- Generated live-proof plans now receive the effective cold-checkout setup contract and guidance to supply missing build or code-generation prerequisites before dependent commands.
+
+### Fixed
+
+- Accept sufficient recorded upgrade proof without treating serialized contributor-action metadata as a compatibility blocker; preserve missing-proof and override safeguards. Thanks @roboclaw-bot for the report and @goutamadwant for the fix.
+
+- Prevent label sweeps from reactivating autofix after a ready review handler completes it in the same router run.
+- Keep OpenClaw Bay controls compact and show more sampled cards in crowded lanes while preserving readable labels, focus, and observer-only navigation. Thanks @brokemac79.
+- Restore OpenClaw boundary receipts with changed-gate outputs, and preserve recovery state instead of retrying validation whose completion cannot be verified.
+- Keep comment and automerge timeline previews within their requested character limits, including the ellipsis and tiny caps.
+
+- Keep quoted rating-list labels and evidence/owner fields from replacing structured rank-up moves, evidence links, or attribution when durable reports are parsed again; thanks @Yigtwxx.
+- Stop the OpenClaw child process group when its worker is interrupted, including signal-ignoring descendants; thanks @Yigtwxx.
+- Retry replay-safe lifecycle receipts and terminal dispositions after transient queue failures while preserving newer requeues and leaving publication enqueue single-attempt.
+- Restore scheduled cluster intake after the snapshot materializer update by refreshing its reviewed digest and verifying bounded expansion before import.
+
+- Retry the pinned control-plane helper download on TLS and connection errors so a single handshake failure no longer drops an exact-review event before enqueue.
+- Keep large repository reviews within the GitHub CLI response limit by projecting recursive-tree metadata before capture, preserving complete blob sizes and strict private-checkout admission.
+
+- Carry the durable review lease through oversized PR close proposals so direct exact publication can close eligible PRs; queued fallback still keeps PRs open with `skipped_changed_since_review` after lease expiry, pending the follow-up to create the final metadata proposal under publication ownership and re-evaluation at the next event or head.
+
+- Accept the exact-event PR admission handoff for mixed-case target repositories such as fallback-profile repos, whose profile slug is lowercased; the strict repo comparison failed every review of such pull requests after the oversized-PR policy landed.
+- Recheck current close policies and known same-author counterparts before close mutations, keeping the parent open when a counterpart locks, reopens, or cannot be refreshed; thanks @vincentkoc.
+- Bound cluster dispatch and target cloning with operator-configured deadlines, useful timeout errors, and clone process-tree cleanup; thanks @SebTardif.
+- Bound cluster-selector model and GitHub requests through response completion, failing without new selection output on stalled transports; thanks @SebTardif.
+- Show later PR review revisions beside the freshness timestamp while preserving same-review resyncs and lifetime history counts; thanks @elijahfriedman.
+- Prevent quoted finding and security-concern prose from adding findings or replacing confidence when durable reviews are parsed again; thanks @Yigtwxx.
+- Preserve later discussion evidence and invalidate cached reviews when omitted inline-comment text changes instead of silently dropping comment tails; thanks @TommyLei666.
+- Mask credentialed URLs in supplementary review context and ignore foreign timeline issue numbers; thanks @yetval.
+- Bound app-server CrabFleet status updates so a stalled endpoint cannot block the review turn indefinitely; thanks @Yigtwxx.
+- Accept direct local `.sh` validation through shared guarded Bash normalization for command strings and resolved arguments; thanks @Jhacarreiro.
+- Complete exact-review leases during Worker/workflow deploy skew by retrying rejected terminal reasons once without the reason/status, preserving diagnostics and warning operators.
+
+- Stop exact-review retries for every non-retryable scanner refusal, including scan deadlines, and retain terminal guidance for the unchanged revision.
+- Retry transient control-plane failures across exact-review workflow calls, preserve retryable admission 503 responses and Retry-After headers through webhook/internal ingress, and attribute failed fences and reservations to queue infrastructure. Bootstrap pre-checkout helpers with commit-pinned downloads so later full checkouts retain local setup actions, and keep lease cleanup working when checkout is skipped or fails.
+
+- Prepare GitHub user-attachment and legacy repository asset proof locally, resolving image/video types after download and reserving bounded preprocessing time for attachments.
+
+- Avoid stored-data warnings for validation-only schema helpers by separating ambiguous schema filenames from explicit storage owners, while preserving database operations and incomplete-patch warnings on storage paths.
+- Stop transient JSON diagnostics and SQLite helper filenames from creating false stored-data and migration-proof blockers, while retaining compatibility gates for real persistence owners and stored-shape changes.
+- Scoped unchanged SQLite table context to the changed column's diff hunk and stopped treating runtime property values as schema declarations.
+- Align generated evidence commands with the parser's single-line contract so multiline proof commands remain in evidence detail instead of failing completed reviews.
+- Retire stale comment-router reports before each invocation so early GitHub throttles do not claim prior commands or fail empty action-ledger finalization.
+
+- Keep GitHub request deadlines active through response-body reads so stalled responses cannot hold queue operations indefinitely, while preserving HTTP and rate-limit classification.
+
+- Accept compressed Gitcrawl store snapshots in cluster intake and treat empty portable cluster tables as a successful empty import.
+- Terminalize stale command publications after batch expiry without losing shared acknowledgement obligations; thanks @vincentkoc.
+- Bound GitHub activity hook prompts to one received event and filtered trusted self-authored review chatter before model intake.
+- Replay durable scheduled enqueue dispositions after transient response loss while preserving signed delivery identity, rejecting mismatched bytes, failing closed on legacy ambiguous receipts, and leaving publication post-effects single-attempt.
+- Report completed notification delivery, suppression, failure, and unknown acknowledgements; keep inconclusive attempts retryable and preserve legacy admission deduplication. Thanks @vincentkoc.
+- Use the producer Actions run URL in failed-review retry receipts so ledger validation no longer prevents dispatch and fails the retry command.
+- Preserve canonical repository slugs when reading persisted apply records, including dots, underscores, and repeated or trailing hyphens.
+- Make timeout tests tolerate loaded macOS hosts by isolating checkout timing, synchronizing lock contention, and budgeting snapshot admission fixtures separately from deadline tests.
+- Preserve a valid stale Bay lifecycle snapshot when a background refresh is unavailable or malformed, without extending its original 60-second expiry.
+- Preserve explicit contributor credits in source-PR link comments for both direct replacements and fallback publication after a blocked fork push.
+
+- Reject parent-directory validation symlinks, preserve porcelain paths when selecting repair checks, retain the fast-rebase base SHA for replacement publication, and mark omitted PR comments in close-coverage proof.
+- Run dashboard smoke checks through symlinks and continue dead-letter recovery after a repository without an App installation.
+
+- Count oversized ETag responses as durable cache skips using size-only store requests, preserving telemetry without sending or storing the response bodies.
+
+- Bound standalone webhook bodies to 2 MiB before signature verification, preserving chunked deliveries and flushing rejection responses before closing oversized requests. Thanks @SebTardif.
+- Preserve committed lifecycle outcomes when later queue completions disagree, preventing terminal-state conflicts from failing completion callbacks and acknowledgement drivers.
+- Retain numeric queue failure source locations inside the Durable Object before remote transport discards the original stack, without logging private error text.
+- Bound shared repair GitHub CLI calls with native process deadlines and honor per-call timeout settings. Thanks @SebTardif.
+- Bound standalone webhook GitHub requests to 15 seconds, including response bodies, so stalled calls return a retryable response. Thanks @SebTardif.
+- Kept leading report metadata authoritative through ordinary and fenced body quotes across review, repair intake, workflow selection, and decision packets; shared structural parsing rejects competing records and duplicate packet keys while preserving legacy promotion guards. Thanks @dwin-gharibi for the original report and proposed fix in [#1137](https://github.com/openclaw/clawsweeper/pull/1137).
+
+- Completed obsolete exact-review publications when apply verifies a strictly newer durable review for the same revision, preserving retry behavior for unproven results. Thanks @vincentkoc. (#1249)
+
+- Required the saved lease's accepted or deduplicated receipt for direct-publication requeues, preventing superseded receipts or mutable current decisions from inventing or dropping follow-up reviews.
+- Preserved owed source-drift reviews when completion callbacks are lost, and distinguished queue-completion failures from review failures. Thanks @yetval. (#1251)
+
+- Stopped retrying unchanged PR revisions after an incomplete-source scan refusal while preserving newer queued revisions. Thanks @sallyom. (#1311)
+- Stopped stored-data and SQLite warnings for colocated test-support files while preserving production persistence, rename, and incomplete-evidence warnings.
+- macOS action-ledger locks use stable process identity, treat unavailable observations as unknown, and fail closed for live legacy owners during the version 2 lock transition.
+- Aligned PR proof comments and status labels with the existing host requirement when a reviewer records proof as not applicable, while preserving recorded assessments and merge gates.
+- Preserved authoritative whole-range Git line counts in local reviews and report rendering, allowing review to complete with unavailable best-effort statistics while requiring complete file enumeration under its prior capture and timeout contract and never showing unknown counts as verified zero totals.
+- Classified the explicitly approved autoreview fixture only by its exact full-URI digest and canonical or vendored source path, enforcing the same digest/path/mode policy at every scanned endpoint for all reviewed fixtures while preserving scanner gates and value-free audits.
+- Stopped treating pane-local runtime state as stored data while retaining warnings for explicit persistence changes and incomplete storage patches.
+- Recover hosted PR reviews that refused `incomplete_source` by fetching reviewed-head history before the bounded base/head fallback, preserving merge-base verification and secret-scanning gates. Thanks @masatohoshino. ([#1308](https://github.com/openclaw/clawsweeper/pull/1308))
+- Corrected retained terminal-proof cleanup for independent process-exit and PTY-close events, preserving the original wrapper failure and draining dead-pane capture only after verified cleanup.
+- Prevented rejected model inputs from surviving in generated prompt artifacts; retained diagnostics now follow admission with owner-only access, and unused prompt copies are no longer written.
+- Provisioned pinned TruffleHog for hosted reviews and enforced complete host-owned input scans before native review or cache reuse, preserving read-only workers, proxy authentication, and redacted fail-closed errors.
+- Removed redundant pnpm setup identity work by reusing the verified post-install identity without changing deadlines or mutation guards.
+- Guided package-version live proofs toward validated machine-readable output and exact resolution checks instead of guessed terminal formatting, while preserving literal expectations and successful-exit requirements.
+- Preserved empty-step live-proof plans through report rendering and inspection, with explicit JSON empty arrays and strict compatibility for existing solitary `- none` reports.
+- Added schema constraints and explicit prompt guidance for single-line live-proof commands and nonblank run steps while preserving strict parsing.
+- Scoped the `openclaw/openclaw` release-note review restriction to its repository profile so ClawSweeper and other targets follow their own policies without granting release-file edit permission.
+- Routed default apply's bounded source-drift refreshes through exact-event queue intake so full-repository hydration cannot fail before admission.
+- Indexed webhook receipt expiry by receipt time to avoid scanning and sorting retained history on each accepted delivery, preserving 30-day retention and transactional cleanup.
+- Bounded apply/proof/comment-sync record retention to selected records and paired dependencies, avoiding unrelated archive loads during ledger finalization without changing close guards.
+- Kept projected GitHub reads out of the durable ETag cache so incompatible response shapes cannot hide requested reviewers from close guards. Thanks @goutamadwant! (#1242)
+- Normalized unexpected exact-review failures at the Worker boundary without weakening Durable Object transaction rollback. Thanks @yetval and @vincentkoc! (#1240)
+- Terminal live verification waits for finite commands to complete within the existing proof budget before judging output, keeps missing assertions unverified, and preserves usable PTY descriptors for detached child processes.
+- Replaced public Worker exception text with endpoint-owned error codes and bounded direct-publication rejection categories, preserving distinct operational fingerprints without exposing submitted values or stack traces.
+- Replaced terminal live proof's authenticated `xvfb-run` wrapper with a TCP-disabled local Xvfb display so readiness probes and recording can connect without X authorization failures.
+- Made terminal live-proof recording wait for Xvfb and ffmpeg readiness and clean finalization, with tmux pane diagnostics on failure.
+- Routed every durable review-record publication lane through one shared, host-authenticated live-proof dispatcher, including queued exact-review batches grouped per target repository.
+- Exact-event reviews now dispatch recommended live proofs with host-repository credentials, while generic and configured OpenClaw and steipete profiles opt into browser or terminal proof as appropriate.
+- Hosted webhook 🦞👀 receipts now dedupe per pull request across `opened` and `ready_for_review`, so back-to-back webhook actions keep one receipt instead of posting near-identical duplicates. (#1084)
+- The target dispatcher no longer double-posts pull request receipt acknowledgements when `opened` and `ready_for_review` fire seconds apart: the ack step now waits and rechecks for any existing marker immediately before posting. (#1083)
+- Restored pull request 🦞👀 receipt comments by granting fast-ack tokens `pull_requests: write`. (#1082)
+- Scoped GitHub App tokens to their named repositories via the documented `repositories` parameter. (#1082)
+- Legacy reports with canonical proof or rating keys outside the apparent leading front-matter block now fail closed, with a read-only workflow to inventory affected canonical records. (#1049)
+- Prevented model-authored report prose and body-shaped front matter from spoofing proof or rating sections, keeping unproven external pull requests in human review instead of routing them into automated repair. (#951)
 
 ### Added
+
+- Propose closing pull requests above 50,000 changed lines before hydration, scanning, or model review, with a configurable threshold, maintainer size exemption, and live-revalidated gated apply that preserves human-activity freshness and queue supersession.
+
+- Enabled browser live proof for ClawSweeper with a self-contained local OpenClaw Bay launcher and seeded lifecycle/workflow demo data.
+- Added an opt-in live-proof lane that records typed browser or terminal plans in a secretless PR-head job, validates and uploads media from a separate trusted job, and attaches only trusted R2 URLs to the durable review comment.
+- Status dashboard facelift: an at-a-glance subsystem health strip in the hero (review handoff, work execution, incidents, apply lane, coverage) and a new Fleet Review Coverage section backed by a public `/api/review-coverage` endpoint that summarizes trailing-7-day review coverage per fleet (coverage %, stale/failed/pending counts) from canonical Durable Object item records.
+- Cut cluster repair intake over to durable state publication: intake appends an authenticated intent (exact job bytes, digest, store identity, selector report) and hydrates with a read-only non-persisted state credential; result publication mints its target-read token for the validated worker target repositories, projects exact changed state paths, and publisher-rerun failures no longer block subsequent self-heal. Thanks @RomneyDa! (#873)
+- Added authenticated Worker blob endpoints (`/internal/state/blobs/*`) that serve the `ledger/v1` and `assets` state trees from R2 with create-only immutable ledger writes, a cursor-resumable `migrate-state-blobs` workflow with digest verification, and an opt-in `CLAWSWEEPER_LEDGER_SOURCE=worker` dual-read in `hydrate-state` (default stays git).
+
+- Durable cluster intake now dispatches through the state materializer with receipt-verified recovery: git ledger/job files stay projection (dispatch requires the HMAC accepted-intent receipt minted at durable acceptance), the dispatch claim is published before the workflow side effect, malformed intake rows dead-letter per row instead of re-failing the drain, and the shell receipt gate matches the observer's successful-planning-job definition. At-least-once workflow creation with exactly-once worker execution intent. Thanks @RomneyDa! (#884)
+- Ranked imported repair clusters for landable bugs using conservative historical dedupe, live-state, security, and quality gates. Thanks @RomneyDa! (#881)
+- The OpenClaw runner ships a built-in Z.AI provider: `CLAWSWEEPER_OPENCLAW_MODEL=zai/glm-5.2` runs GLM-5.2 on the GLM Coding Plan endpoint with only `ZAI_API_KEY` (validated live end to end).
+- The OpenClaw runner ships a built-in Cerebras provider: `CLAWSWEEPER_OPENCLAW_MODEL=cerebras/zai-glm-4.7` needs only `CEREBRAS_API_KEY` (validated live at ~474 tok/s on Cerebras Code Max); provider-key allowlist extended for Cerebras, Z.AI, DeepSeek, and Mistral.
+- Redesigned PR review comments into a scan-first layout: outcome and merge readiness up top, ratings and verification as compact tables, before-merge work as native checklists, evidence folded into details — with hardened fence-aware section parsing and Mermaid sanitization. Thanks @Patrick-Erichsen! (#776)
+- Screenshot-only real-behavior proof (PNG/JPEG/WebP/GIF) is now hydrated through the bounded media path so sandboxed reviewers can assess it instead of marking it insufficient. Thanks @goutamadwant! (#595)
+- The repair owner policy (`CLAWSWEEPER_ALLOWED_OWNER`) accepts a multi-owner list enforced identically at intake and every execution gate; disallowed owners are rejected before a durable job is written. (#809)
+- Added a pluggable `CLAWSWEEPER_RUNNER` agent-process seam with Codex as the unchanged default and isolated OpenClaw CLI execution for provider/model fallbacks.
 
 - Added review-time bulk-filer detection, transparent labeling, duplicate scrutiny, fix-lane suppression, and within-bucket scheduling de-prioritization for high-volume issue authors.
 - Added end-to-end exact-review handoff health with phase ages, delayed/stalled claim classification, and a phase-aware operator rail on the live dashboard.
@@ -62,6 +987,26 @@ checkpoint, and status-only commits are intentionally omitted.
 
 ### Changed
 
+- Treat apply runtime-budget exhaustion as a successful resumable yield, preserve the safe next-cycle cursor, and stage immutable action events safely from sparse state checkouts.
+- The `migrate-state-blobs` workflow uploads with bounded concurrency (default 12, input-configurable) instead of strictly sequential per-file round trips, reports a contiguous-prefix resume cursor that stays valid under out-of-order completion, and backs off adaptively on 429/5xx pressure; three prior runs had hit the job timeout before finishing the ledger tree.
+- Bound durable cluster dispatch recovery to a verifiable accepted-intent receipt and strictly validated v2 intake ledgers. Thanks @RomneyDa! (#883)
+- Prioritized durable cluster intake without starving sweep, router, proof, or canonical tuple rows during sustained intake. Thanks @RomneyDa! (#882)
+- Made every item/closed/plan/decision-packet writer publish an atomic canonical Worker tuple first, leaving the git state tree as materializer-only projection; added bounded canonical projection replay for migration convergence.
+- Removed the Claude CLI runtime layer; ClawSweeper is Codex-only.
+- Allowed eight isolated exact-review batches to prepare concurrently while
+  retaining one fenced state-writer mutation boundary.
+- Snapshot exact-review batch clone credentials once before worker fanout so
+  parallel preparation no longer drops members during repeated shared-repo
+  bootstrap reads, and report any remaining member-specific setup failure.
+- Completed tuple-missing stale publication artifacts as superseded in batch
+  mode instead of retrying them forever without a mutation outcome.
+- Isolated each exact-review batch member's records, action ledger, snapshots,
+  and apply reports under its private work root while serializing imports into
+  the shared Git object database, preventing parallel publishers from moving
+  each other's records or losing prepared mutation blobs.
+- Restored the state materializer to GitHub-hosted runners after the dedicated
+  runner label left the sole publication drain queued without an eligible
+  runner.
 - Split exact-item review from Git-backed publication: read-only reviewers now upload hash-bound, 90-day artifacts and enqueue separate durable publication leases before one globally serialized publisher validates, comments, routes, and commits state without rerunning Codex after ordinary publisher failure; handoffs still blocked after 80 days safely fall back to one fresh exact review.
 - Reverted the action-lifecycle expansion from PR #521, restoring the pre-merge ClawSweeper paths while retaining later exact-review throughput fixes and retrying coalesced reconciliations after any partial lookup failure.
 - Raised exact-review capacity from 48/44 global/per-target workers to 64/60, shortened unclaimed dispatch recovery from ten to six minutes, and coalesced terminal-run reconciliation bursts into one bounded aggregate claim scan.
@@ -110,6 +1055,31 @@ checkpoint, and status-only commits are intentionally omitted.
 
 ### Fixed
 
+- Codex subprocess containment now actually suppresses target `.pnpmfile.cjs` execution: pnpm 11 only honors `npm_config_*` environment settings, so the previously used `PNPM_CONFIG_IGNORE_PNPMFILE` spelling was inert and a target repository's pnpmfile could run arbitrary code during repair installs.
+- Reconcile observers now start only for review titles they can classify, so queue-backed `Review exact item` and support runs no longer consume runner slots merely to report `skipped`; a new hourly janitor also cancels runs stuck in `queued` for over 24 hours before they decay into uncancellable zombies.
+- Deployment runs waiting for human approval no longer count as runner-queue congestion in operational health: a forgotten approval gate had pinned `oldest_queued_minutes` at eight-plus days and held work-execution status away from healthy; approval-gated runs now report separately (count and oldest age) in the API and the execution alert.
+- Terminal command acknowledgements whose status comment was deleted (or never existed) now complete as a durable `missing_status_comment` skip instead of requeueing the finalization driver forever every ~20 minutes.
+- Apply and comment-sync publications now recover from canonical record tuple 409 conflicts instead of crashing mid-checkpoint: an equivalent concurrent write is absorbed, an unrelated-section race is rebased onto CURRENT with a single deterministic retry, and a same-section race skips just that item while the rest of the run continues.
+- Prevented weekly coverage from endlessly refreshing tracked records while never-reviewed live items remained invisible behind a full candidate batch; normal fanout now refreshes and consumes the signed live inventory, skips empty repositories, and prioritizes repositories with untracked work.
+- Reconciled apply backlogs now publish record tuples in bounded batches, re-verify authority-superseded canonical revisions without weakening source/verdict guards, and always carry an explicit coverage-proof artifact manifest under reduced state hydration.
+- Restored close-backlog throughput by keeping apply jobs off the enormous immutable state-blob hydration path, and isolated operator-dispatched sweeps from background concurrency coalescing.
+
+- Prevented exact-review cancellation storms by sparsely checking out Worker-projected state and keeping completed review-generation leases fenced through final publication.
+- Apply now rechecks close proposals previously blocked by protected labels, PR close-exemption labels, or locked conversations, and resumes the normal conservative close gates when the live blocker is gone instead of stranding the verdict permanently; canonical audit output is uploaded before state publication so a later tuple conflict cannot discard the close-verdict inventory.
+- Worker-mode hydration now cold-hydrates a slug that has no stored snapshot yet (records created canonically after the R2 seeding, e.g. a repository's first review) by replaying its journal from revision 0, bounded at 2000 records, instead of refusing cutover for the entire fleet; over-bound slugs still produce the named `snapshot_not_found` refusal (`cold_hydration_bound_exceeded`) telling the operator to trigger a snapshot, and snapshot cache key preparation excludes cold slugs instead of disabling the cache.
+- Worker-mode hydration now discovers record repo slugs from the authenticated `/internal/state/records/slugs` Worker endpoint (canonical DO store, per-slug revisions) instead of reading the git state checkout's `records/` directory, which the worker-mode sparse checkout never materializes — this ended the permanent `no_record_repo_slugs` cutover refusal; explicit `CLAWSWEEPER_RECORDS_REPO_SLUGS`/`--records-repo-slugs` still wins, git-only (un-backfilled) slugs are warned about, and the snapshot cache key preparation uses the same discovery.
+- Worker record request failures now surface the real status, error code, and a body snippet instead of dying on `Response.clone: Body has already been consumed`, and signed Worker requests retry transient 5xx/network failures (3 attempts, exponential backoff) so Cloudflare 502s no longer kill long export/reconcile runs.
+- Made canonical record replay normalize revision-ordered legacy tuple remnants, continue after per-item validation rejections, and fail once at the end with every rejected item id.
+- Allowed stuck-placeholder recovery to label pull requests by granting its target token pull-request write permission alongside issue write. Thanks @masatohoshino! (#865)
+- Kept root-level apply reports as digest-only action-ledger evidence so ledger-enabled apply runs can finish, publish their compatibility report, and advance their cursor. Thanks @yetval! (#833)
+- Restored repair and spam workflows by keeping the multi-owner repair policy out of the GitHub App token action's single-owner input. Thanks @yetval! (#834)
+- Stopped the review pipeline stranding delivered verdicts: a single drifted state item is quarantined instead of aborting its whole batch, the commit_refs recovery path retries its final state-branch push with exponential backoff like its receipt and lease siblings, the superseded-placeholder sweep runs on every apply pass instead of only right after posting the durable verdict comment, and placeholder recovery spends its per-run budget on the oldest orphans first and labels long-stuck ones. Thanks @yetval! (#816)
+- State publishes rebase onto the live remote head after lease admission, the coordinator ticket poll has a hard deadline with a still-queued heartbeat, and network pushes carry timeouts — ending the materializer's stale-base rejections and silent hangs. (#805)
+- The state materializer is admitted through the publication-batch coordinator lane so the bulk writer no longer starves behind batch lease turns; queued state now drains on schedule. (#806)
+- The `@clawsweeper re-review` acknowledgement describes the durable review comment's real create-or-update behavior. Thanks @anagnorisis2peripeteia! (#587)
+- `normalizeGitHubActor` strips every trailing `[bot]` suffix, so stacked suffixes can no longer survive normalization and collide with a real bot identity. (#808)
+- Validation identity capture and near-exhausted command budgets fail with classified budget errors instead of raw few-millisecond subprocess timeouts on loaded machines. (#817)
+- Coalesced retried exact-review publication deliveries after provenance refresh without breaking same-producer revision handoff. Reported by @snowzlmbot automation.
 - Synchronized review-derived labels on high-activity pull requests when complete hydration proves omitted activity is automation-only, while continuing to fail closed on hidden human activity or incomplete hydration. Thanks @veteranbv.
 - Stopped stale "review started" placeholder comments from accumulating on reviewed items: publishing the durable review comment now sweeps superseded placeholders.
 - Stopped narrow OpenClaw automerge repairs from chasing unrelated full-repository lint and typecheck failures.

@@ -9,31 +9,9 @@ const outDir = path.join(root, "dist", "docs-site");
 const repoUrl = "https://github.com/openclaw/clawsweeper";
 const repoEditBase = `${repoUrl}/edit/main/docs`;
 const customDomain = "clawsweeper.bot";
-
-const sections = [
-  ["Start", ["scheduler.md", "work-lane.md"]],
-  [
-    "Lanes",
-    [
-      "commit-sweeper.md",
-      "commit-dispatcher.md",
-      "target-dispatcher.md",
-      "pr-review-comments.md",
-      "openclaw-event-hooks.md",
-    ],
-  ],
-  [
-    "Repair",
-    [
-      "repair/README.md",
-      "repair/operations.md",
-      "repair/automatic-issue-prs.md",
-      "repair/auto-update-prs.md",
-      "repair/automerge-flow.md",
-      "repair/internal-features.md",
-    ],
-  ],
-];
+const siteManifest = JSON.parse(
+  fs.readFileSync(path.join(root, "config", "documentation-site.json"), "utf8"),
+);
 
 fs.rmSync(outDir, { recursive: true, force: true });
 fs.mkdirSync(outDir, { recursive: true });
@@ -42,7 +20,15 @@ const pages = allMarkdown(docsDir).map((file) => {
   const rel = path.relative(docsDir, file).replaceAll(path.sep, "/");
   const markdown = fs.readFileSync(file, "utf8");
   const title = firstHeading(markdown) || titleize(path.basename(rel, ".md"));
-  return { file, rel, title, outRel: outPath(rel), markdown, synthetic: false };
+  return {
+    file,
+    rel,
+    title,
+    outRel: outPath(rel),
+    markdown,
+    synthetic: false,
+    lifecycle: lifecycleFor(rel),
+  };
 });
 
 const homePage = {
@@ -52,14 +38,15 @@ const homePage = {
   outRel: "index.html",
   markdown: "",
   synthetic: true,
+  lifecycle: { canonical: true, name: "active" },
 };
 pages.unshift(homePage);
 
 const pageMap = new Map(pages.map((page) => [page.rel, page]));
-const nav = sections
-  .map(([name, rels]) => ({
-    name,
-    pages: rels.map((rel) => pageMap.get(rel)).filter(Boolean),
+const nav = siteManifest.sections
+  .map((section) => ({
+    name: section.name,
+    pages: section.pages.map((rel) => pageMap.get(rel)).filter(Boolean),
   }))
   .filter((section) => section.pages.length);
 
@@ -67,6 +54,7 @@ const sectionByRel = new Map();
 for (const section of nav)
   for (const page of section.pages) sectionByRel.set(page.rel, section.name);
 const orderedPages = [homePage, ...nav.flatMap((s) => s.pages)];
+const canonicalPages = orderedPages;
 
 for (const page of pages) {
   const html = page.synthetic ? "" : markdownToHtml(page.markdown, page.rel);
@@ -90,7 +78,7 @@ fs.writeFileSync(
   `User-agent: *\nAllow: /\nSitemap: https://${customDomain}/sitemap.xml\n`,
   "utf8",
 );
-fs.writeFileSync(path.join(outDir, "sitemap.xml"), sitemap(orderedPages), "utf8");
+fs.writeFileSync(path.join(outDir, "sitemap.xml"), sitemap(canonicalPages), "utf8");
 fs.writeFileSync(path.join(outDir, "llms.txt"), llmsTxt(), "utf8");
 console.log(`built docs site: ${path.relative(root, outDir)} (${pages.length} pages)`);
 
@@ -121,11 +109,22 @@ function llmsTxt() {
 }
 
 function docsLlmsPages() {
-  const seen = new Set();
-  const ordered = typeof orderedPages !== "undefined" ? orderedPages : [];
-  return [...ordered, ...pages].filter(
-    (page) => page.outRel && !seen.has(page.outRel) && seen.add(page.outRel),
+  return canonicalPages;
+}
+
+function lifecycleFor(rel) {
+  const canonical = siteManifest.sections.some((section) => section.pages.includes(rel));
+  const matches = siteManifest.noncanonical.filter(
+    (entry) => entry.path === rel || (entry.prefix && rel.startsWith(entry.prefix)),
   );
+  if (canonical && matches.length)
+    throw new Error(`documentation page has conflicting lifecycle: ${rel}`);
+  if (canonical) return { canonical: true, name: "active" };
+  if (matches.length === 1)
+    return { canonical: false, name: matches[0].lifecycle, banner: matches[0].banner };
+  if (matches.length > 1)
+    throw new Error(`documentation page has multiple lifecycle matches: ${rel}`);
+  throw new Error(`documentation page is not classified in config/documentation-site.json: ${rel}`);
 }
 
 function docsOrigin() {
@@ -163,18 +162,21 @@ function pageUrl(origin, outRel) {
 }
 
 function allMarkdown(dir) {
-  return fs
-    .readdirSync(dir, { withFileTypes: true })
-    .flatMap((entry) => {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) return allMarkdown(full);
-      return entry.name.endsWith(".md") ? [full] : [];
-    })
-    .sort();
+  const directories = [path.resolve(dir)];
+  const files = [];
+  for (const directory of directories) {
+    fs.readdirSync(directory);
+    for (const entry of fs.globSync(["*", ".*"], { cwd: directory, withFileTypes: true })) {
+      const candidate = path.join(entry.parentPath, entry.name);
+      if (entry.isDirectory()) directories.push(candidate);
+      else if (entry.isFile() && entry.name.endsWith(".md")) files.push(candidate);
+    }
+  }
+  return files.sort();
 }
 
 function outPath(rel) {
-  if (rel === "README.md") return "index.html";
+  if (rel === "README.md") return "documentation.html";
   if (rel.endsWith("/README.md")) return rel.replace(/README\.md$/, "index.html");
   return rel.replace(/\.md$/, ".html");
 }
@@ -350,6 +352,10 @@ function rewriteHref(href, currentRel) {
   if (!raw.endsWith(".md")) return href;
   const from = path.posix.dirname(currentRel);
   const target = path.posix.normalize(path.posix.join(from, raw));
+  if (target.startsWith("../")) {
+    const sourcePath = target.replace(/^\.\.\//, "");
+    return `${repoUrl}/blob/main/${sourcePath}${hash ? `#${hash}` : ""}`;
+  }
   let rewritten = outPath(target);
   const currentOut = outPath(currentRel);
   rewritten = path.posix.relative(path.posix.dirname(currentOut), rewritten) || "index.html";
@@ -406,6 +412,7 @@ function layout({ page, html, toc, prev, next, sectionName }) {
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>${escapeHtml(page.title)}${isHome ? " - Conservative maintenance bot" : " - ClawSweeper Docs"}</title>
   <meta name="description" content="${escapeAttr(description)}">
+  ${page.lifecycle.canonical ? "" : '<meta name="robots" content="noindex, follow">'}
   <meta name="theme-color" content="#f4ead7">
   <meta property="og:title" content="${escapeAttr(page.title)}${isHome ? " - ClawSweeper" : " - ClawSweeper docs"}">
   <meta property="og:description" content="${escapeAttr(description)}">
@@ -480,7 +487,11 @@ function standardHero(page, sectionName, editUrl) {
           <a class="repo" href="${repoUrl}" rel="noopener">GitHub</a>
           <a class="edit" href="${escapeAttr(editUrl)}" rel="noopener">Edit page</a>
         </div>
-      </header>`;
+      </header>${
+        page.lifecycle.canonical
+          ? ""
+          : `<aside class="lifecycle-banner" role="note"><strong>${escapeHtml(page.lifecycle.name)}</strong>: ${escapeHtml(page.lifecycle.banner)}</aside>`
+      }`;
 }
 
 function landingHero(rootPrefix) {
@@ -488,7 +499,7 @@ function landingHero(rootPrefix) {
         <div class="hero-text">
           <p class="eyebrow">OpenClaw - maintenance bot</p>
           <h1>Sideways through the <em>backlog</em>.<br>Sweep what's safe.<br>Leave the rest.</h1>
-          <p class="lede">ClawSweeper is the conservative maintenance bot for OpenClaw. It reviews issues, pull requests, and code-bearing commits; keeps one durable public comment per item; and turns narrow trusted findings into guarded repair or automerge work.</p>
+          <p class="lede">ClawSweeper is the conservative maintenance bot for OpenClaw. It reviews issues and pull requests, can inspect a committed local branch range before submission, keeps one durable public comment per GitHub item, and turns narrow trusted findings into guarded repair or automerge work.</p>
           <div class="cta">
             <a class="cta-primary" href="${rootPrefix}scheduler.html">Read the docs</a>
             <a class="cta-secondary" href="${repoUrl}" rel="noopener">View on GitHub</a>
@@ -519,13 +530,13 @@ function landingBody() {
       "shield",
     ],
     [
-      "Four operational lanes",
-      "Review, apply, repair, and commit review run as separate lanes. Each lane has its own state, gates, and GitHub Actions path.",
+      "Three hosted operational lanes",
+      "Review, apply, and repair run as separate hosted lanes. Local branch review is a pre-submission tool, not a hosted workflow lane.",
       "lanes",
     ],
     [
       "Targeted dispatch",
-      "Target repos forward <code>repository_dispatch</code> for low-latency single-item review or commit-range review without polling.",
+      "Target repos forward <code>repository_dispatch</code> for low-latency single-item review without polling.",
       "bolt",
     ],
     [
@@ -558,9 +569,9 @@ function landingBody() {
       desc: 'Bounded "review, fix, re-review, merge" loop for opted-in PRs and strict generated bug PRs.',
     },
     {
-      name: "Commit Review Lane",
+      name: "Local Branch Review",
       href: "commit-sweeper.html",
-      desc: "Reviews code-bearing commits on <code>main</code>. Skips non-code commits cheaply. Optional Check Runs.",
+      desc: "Pre-PR review of a committed local branch range. GitHub context stays local while Codex connects to its configured model service.",
     },
   ];
   const laneCards = lanes
@@ -585,17 +596,14 @@ function landingBody() {
           </div>
           <pre class="snippet" aria-hidden="true"><code><span class="prompt">$</span> pnpm run plan -- --target-repo openclaw/openclaw --shard-count 100
 <span class="comment"># exact item numbers selected for review shards</span>
-<span class="prompt">$</span> pnpm run review -- --target-repo openclaw/openclaw --artifact-dir artifacts/reviews
+<span class="prompt">$</span> pnpm run review -- --target-repo openclaw/openclaw --artifact-dir artifacts/reviews --output-retention debug
 <span class="comment"># records/openclaw-openclaw/items/812.md</span>
 <span class="comment"># durable comment marker: clawsweeper:review</span>
-<span class="prompt">$</span> pnpm run apply-decisions -- --target-repo openclaw/openclaw --limit 20
-<span class="comment"># guarded close/comment mutations only after live re-fetch</span>
-<span class="prompt">$</span> pnpm commit-reports -- --since 24h --findings
-<span class="comment"># 6 commits reviewed - 1 finding (non-security)</span>
-<span class="comment"># dispatched to repair intake</span></code></pre>
+<span class="prompt">$</span> pnpm run apply-decisions -- --target-repo openclaw/openclaw --limit 40
+<span class="comment"># guarded close/comment mutations only after live re-fetch</span></code></pre>
         </section>
         <section class="lanes-row" aria-label="The lanes">
-          <h2>Four lanes, one engine</h2>
+          <h2>Three hosted lanes, plus local review</h2>
           <div class="lanes">${laneCards}</div>
         </section>
         <section class="rules" aria-label="Guardrails">

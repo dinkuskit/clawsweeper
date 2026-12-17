@@ -3,11 +3,47 @@ import test from "node:test";
 
 import { reviewContentCacheHit } from "../dist/scheduler-policy.js";
 import {
-  itemContentDigestForTest,
-  reviewCommentContentRevisionForTest,
-  reviewReportCanPromoteToCloseForTest,
-} from "../dist/clawsweeper.js";
+  itemContentDigest,
+  reviewCommentContentRevision,
+} from "../dist/clawsweeper-source-revision.js";
+import { reviewReportCanPromoteToClose } from "../dist/clawsweeper-record-metadata.js";
 import { item } from "./helpers.ts";
+import { hydratePrimaryBody, longProofBody, sourceTools } from "./primary-body-fixture.ts";
+
+for (const kind of ["issue", "pull_request"] as const) {
+  test(`same-length omitted ${kind} body edit changes complete source, snapshot and content identity`, () => {
+    const body = longProofBody();
+    const before = hydratePrimaryBody(body, kind);
+    const after = hydratePrimaryBody(body.slice(0, -1) + "!", kind);
+    assert.equal(before.context.issue.body, after.context.issue.body);
+    assert.deepEqual(
+      before.context.issue.bodyCoverage.excerpts,
+      after.context.issue.bodyCoverage.excerpts,
+    );
+    assert.ok(before.context.issue.bodyCoverage.excerpts.every(({ end }) => end < body.length - 1));
+    assert.equal(
+      before.context.sourceRevision,
+      sourceTools.itemSourceRevisionSha256(before.rawIssue, []),
+    );
+    assert.equal(
+      after.context.sourceRevision,
+      sourceTools.itemSourceRevisionSha256(after.rawIssue, []),
+    );
+    assert.notEqual(before.context.sourceRevision, after.context.sourceRevision);
+    assert.notEqual(
+      before.context.structuralItemStateDigest,
+      after.context.structuralItemStateDigest,
+    );
+    assert.notEqual(
+      sourceTools.itemSnapshotHash(before.target, before.context),
+      sourceTools.itemSnapshotHash(after.target, after.context),
+    );
+    assert.notEqual(
+      itemContentDigest(before.target, before.context),
+      itemContentDigest(after.target, after.context),
+    );
+  });
+}
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -33,14 +69,14 @@ function issueContext(overrides = {}) {
 
 test("content digest is stable across bot-only context churn", () => {
   const pull = item({ kind: "pull_request", number: 200 });
-  const a = itemContentDigestForTest(
+  const a = itemContentDigest(
     pull,
     pullContext({
       timeline: [{ id: 1, event: "labeled", actor: "ClawSweeper[bot]" }],
       counts: { comments: 3, timeline: 1 },
     }),
   );
-  const b = itemContentDigestForTest(
+  const b = itemContentDigest(
     pull,
     pullContext({
       timeline: [
@@ -55,8 +91,8 @@ test("content digest is stable across bot-only context churn", () => {
 
 test("content digest busts when a human timeline event appears", () => {
   const pull = item({ kind: "pull_request", number: 200 });
-  const a = itemContentDigestForTest(pull, pullContext({ timeline: [] }));
-  const b = itemContentDigestForTest(
+  const a = itemContentDigest(pull, pullContext({ timeline: [] }));
+  const b = itemContentDigest(
     pull,
     pullContext({
       timeline: [{ id: 9, event: "reviewed", actor: "maintainer" }],
@@ -67,8 +103,8 @@ test("content digest busts when a human timeline event appears", () => {
 
 test("content digest ignores advisory-label timeline churn", () => {
   const issue = item({ kind: "issue", number: 300 });
-  const a = itemContentDigestForTest(issue, issueContext({ timeline: [] }));
-  const b = itemContentDigestForTest(
+  const a = itemContentDigest(issue, issueContext({ timeline: [] }));
+  const b = itemContentDigest(
     issue,
     issueContext({
       timeline: [{ id: 10, event: "labeled", actor: "github-actions[bot]", label: "P2" }],
@@ -79,15 +115,15 @@ test("content digest ignores advisory-label timeline churn", () => {
 
 test("content digest busts when the source revision changes", () => {
   const pull = item({ kind: "pull_request", number: 200 });
-  const a = itemContentDigestForTest(pull, pullContext());
-  const b = itemContentDigestForTest(pull, pullContext({ sourceRevision: "source-rev-2" }));
+  const a = itemContentDigest(pull, pullContext());
+  const b = itemContentDigest(pull, pullContext({ sourceRevision: "source-rev-2" }));
   assert.notEqual(a, b);
 });
 
 test("content digest busts when a diff patch byte changes", () => {
   const pull = item({ kind: "pull_request", number: 200 });
-  const a = itemContentDigestForTest(pull, pullContext());
-  const b = itemContentDigestForTest(
+  const a = itemContentDigest(pull, pullContext());
+  const b = itemContentDigest(
     pull,
     pullContext({
       pullFiles: [{ filename: "src/a.ts", status: "modified", patch: "@@ -1 +1 @@\n-old\n+newer" }],
@@ -99,11 +135,11 @@ test("content digest busts when a diff patch byte changes", () => {
 test("content digest uses the full commit-message revision", () => {
   const pull = item({ kind: "pull_request", number: 200 });
   const compactCommits = [{ author: "contributor", message: "x".repeat(1000) }];
-  const a = itemContentDigestForTest(
+  const a = itemContentDigest(
     pull,
     pullContext({ pullCommits: compactCommits, pullCommitsRevision: "a".repeat(64) }),
   );
-  const b = itemContentDigestForTest(
+  const b = itemContentDigest(
     pull,
     pullContext({ pullCommits: compactCommits, pullCommitsRevision: "b".repeat(64) }),
   );
@@ -113,8 +149,8 @@ test("content digest uses the full commit-message revision", () => {
 
 test("content digest busts when the PR head sha changes", () => {
   const pull = item({ kind: "pull_request", number: 200 });
-  const a = itemContentDigestForTest(pull, pullContext());
-  const b = itemContentDigestForTest(
+  const a = itemContentDigest(pull, pullContext());
+  const b = itemContentDigest(
     pull,
     pullContext({ pullRequest: { head: { sha: "head-sha-2" }, base: { sha: "base-sha-1" } } }),
   );
@@ -123,8 +159,8 @@ test("content digest busts when the PR head sha changes", () => {
 
 test("content digest busts when the PR base sha changes", () => {
   const pull = item({ kind: "pull_request", number: 200 });
-  const a = itemContentDigestForTest(pull, pullContext());
-  const b = itemContentDigestForTest(
+  const a = itemContentDigest(pull, pullContext());
+  const b = itemContentDigest(
     pull,
     pullContext({ pullRequest: { head: { sha: "head-sha-1" }, base: { sha: "base-sha-2" } } }),
   );
@@ -133,14 +169,14 @@ test("content digest busts when the PR base sha changes", () => {
 
 test("issue digest ignores pull-request-only fields", () => {
   const issue = item({ kind: "issue", number: 300 });
-  const a = itemContentDigestForTest(
+  const a = itemContentDigest(
     issue,
     issueContext({
       pullFiles: [{ filename: "x", patch: "one" }],
       pullRequest: { head: { sha: "h1" } },
     }),
   );
-  const b = itemContentDigestForTest(
+  const b = itemContentDigest(
     issue,
     issueContext({
       pullFiles: [{ filename: "y", patch: "two" }],
@@ -152,8 +188,8 @@ test("issue digest ignores pull-request-only fields", () => {
 
 test("issue digest busts when closing pull request context changes", () => {
   const issue = item({ kind: "issue", number: 300 });
-  const a = itemContentDigestForTest(issue, issueContext({ closingPullRequests: [] }));
-  const b = itemContentDigestForTest(
+  const a = itemContentDigest(issue, issueContext({ closingPullRequests: [] }));
+  const b = itemContentDigest(
     issue,
     issueContext({
       closingPullRequests: [{ number: 301, state: "open", head: { sha: "head-1" } }],
@@ -164,8 +200,8 @@ test("issue digest busts when closing pull request context changes", () => {
 
 test("content digest busts when related item context changes", () => {
   const pull = item({ kind: "pull_request", number: 200 });
-  const a = itemContentDigestForTest(pull, pullContext({ relatedItems: [] }));
-  const b = itemContentDigestForTest(
+  const a = itemContentDigest(pull, pullContext({ relatedItems: [] }));
+  const b = itemContentDigest(
     pull,
     pullContext({ relatedItems: [{ issue: { number: 199, state: "closed" } }] }),
   );
@@ -175,11 +211,11 @@ test("content digest busts when related item context changes", () => {
 test("content digest busts when the latest release changes", () => {
   const issue = item({ kind: "issue", number: 300 });
   const context = issueContext();
-  const a = itemContentDigestForTest(issue, context, {
+  const a = itemContentDigest(issue, context, {
     mainSha: "main-1",
     latestRelease: { tagName: "v1.0.0", sha: "release-1" },
   });
-  const b = itemContentDigestForTest(issue, context, {
+  const b = itemContentDigest(issue, context, {
     mainSha: "main-2",
     latestRelease: { tagName: "v1.1.0", sha: "release-2" },
   });
@@ -188,12 +224,12 @@ test("content digest busts when the latest release changes", () => {
 
 test("content digest distinguishes complete and unknown release state", () => {
   const issue = item({ kind: "issue", number: 300 });
-  const known = itemContentDigestForTest(issue, issueContext(), {
+  const known = itemContentDigest(issue, issueContext(), {
     mainSha: "main-sha",
     releaseStateComplete: true,
     latestRelease: null,
   });
-  const unknown = itemContentDigestForTest(issue, issueContext(), {
+  const unknown = itemContentDigest(issue, issueContext(), {
     mainSha: "main-sha",
     releaseStateComplete: false,
     latestRelease: null,
@@ -205,15 +241,15 @@ test("content digest distinguishes complete and unknown release state", () => {
 test("issue digest busts when target main changes", () => {
   const issue = item({ kind: "issue", number: 300 });
   const context = issueContext();
-  const a = itemContentDigestForTest(issue, context, { mainSha: "main-1" });
-  const b = itemContentDigestForTest(issue, context, { mainSha: "main-2" });
+  const a = itemContentDigest(issue, context, { mainSha: "main-1" });
+  const b = itemContentDigest(issue, context, { mainSha: "main-2" });
   assert.notEqual(a, b);
 });
 
 test("content digest busts when a human adds a PR review comment", () => {
   const pull = item({ kind: "pull_request", number: 200 });
-  const a = itemContentDigestForTest(pull, pullContext({ pullReviewComments: [] }));
-  const b = itemContentDigestForTest(
+  const a = itemContentDigest(pull, pullContext({ pullReviewComments: [] }));
+  const b = itemContentDigest(
     pull,
     pullContext({
       pullReviewComments: [
@@ -230,8 +266,8 @@ test("content digest busts when a human adds a PR review comment", () => {
 
 test("content digest ignores ClawSweeper's own PR review comments", () => {
   const pull = item({ kind: "pull_request", number: 200 });
-  const a = itemContentDigestForTest(pull, pullContext({ pullReviewComments: [] }));
-  const b = itemContentDigestForTest(
+  const a = itemContentDigest(pull, pullContext({ pullReviewComments: [] }));
+  const b = itemContentDigest(
     pull,
     pullContext({
       pullReviewComments: [
@@ -245,7 +281,7 @@ test("content digest ignores ClawSweeper's own PR review comments", () => {
 test("content digest ignores PR review comment timestamp churn", () => {
   const pull = item({ kind: "pull_request", number: 200 });
   const comment = { author: "maintainer", authorAssociation: "MEMBER", body: "Looks good to me." };
-  const a = itemContentDigestForTest(
+  const a = itemContentDigest(
     pull,
     pullContext({
       pullReviewComments: [
@@ -253,7 +289,7 @@ test("content digest ignores PR review comment timestamp churn", () => {
       ],
     }),
   );
-  const b = itemContentDigestForTest(
+  const b = itemContentDigest(
     pull,
     pullContext({
       pullReviewComments: [
@@ -266,7 +302,7 @@ test("content digest ignores PR review comment timestamp churn", () => {
 
 test("content digest busts when bounded PR check state changes", () => {
   const pull = item({ kind: "pull_request", number: 200 });
-  const passing = itemContentDigestForTest(
+  const passing = itemContentDigest(
     pull,
     pullContext({
       pullChecks: {
@@ -278,7 +314,7 @@ test("content digest busts when bounded PR check state changes", () => {
       },
     }),
   );
-  const failing = itemContentDigestForTest(
+  const failing = itemContentDigest(
     pull,
     pullContext({
       pullChecks: {
@@ -294,6 +330,101 @@ test("content digest busts when bounded PR check state changes", () => {
   assert.notEqual(passing, failing);
 });
 
+test("content digest ignores duplicate compacted PR check runs", () => {
+  const pull = item({ kind: "pull_request", number: 200 });
+  const notify = {
+    name: "notify",
+    status: "completed",
+    conclusion: "success",
+    app: "github-actions",
+  };
+  const once = itemContentDigest(
+    pull,
+    pullContext({
+      pullChecks: {
+        complete: true,
+        checkRuns: [notify],
+        checkRunsTruncated: false,
+        statuses: [],
+        statusesTruncated: false,
+      },
+    }),
+  );
+  const repeated = itemContentDigest(
+    pull,
+    pullContext({
+      pullChecks: {
+        complete: true,
+        checkRuns: [notify, notify],
+        checkRunsTruncated: false,
+        statuses: [],
+        statusesTruncated: false,
+      },
+    }),
+  );
+
+  assert.equal(once, repeated);
+});
+
+test("content digest keeps check runs that differ only in name or app", () => {
+  const pull = item({ kind: "pull_request", number: 200 });
+  const check = {
+    name: "smoke",
+    status: "completed",
+    conclusion: "success",
+    app: "github-actions",
+  };
+  const digest = (checkRuns) =>
+    itemContentDigest(
+      pull,
+      pullContext({
+        pullChecks: {
+          complete: true,
+          checkRuns,
+          checkRunsTruncated: false,
+          statuses: [],
+          statusesTruncated: false,
+        },
+      }),
+    );
+
+  const alone = digest([check]);
+  const byName = digest([check, { ...check, name: "smoke (windows)" }]);
+  const byApp = digest([check, { ...check, app: "blacksmith-sh" }]);
+
+  assert.notEqual(alone, byName);
+  assert.notEqual(alone, byApp);
+  assert.notEqual(byName, byApp);
+});
+
+test("content digest busts when one of several repeated check runs newly fails", () => {
+  const pull = item({ kind: "pull_request", number: 200 });
+  const notify = {
+    name: "notify",
+    status: "completed",
+    conclusion: "success",
+    app: "github-actions",
+  };
+  const digest = (checkRuns) =>
+    itemContentDigest(
+      pull,
+      pullContext({
+        pullChecks: {
+          complete: true,
+          checkRuns,
+          checkRunsTruncated: false,
+          statuses: [],
+          statusesTruncated: false,
+        },
+      }),
+    );
+
+  const allPassing = digest([notify, notify, notify]);
+  const oneFailing = digest([notify, notify, { ...notify, conclusion: "failure" }]);
+
+  assert.notEqual(allPassing, oneFailing);
+});
+
 test("review comment revision covers comments outside the bounded prompt window", () => {
   const comments = Array.from({ length: 81 }, (_, index) => ({
     id: index + 1,
@@ -304,19 +435,16 @@ test("review comment revision covers comments outside the bounded prompt window"
   const changed = comments.map((comment, index) =>
     index === 40 ? { ...comment, body: "middle comment edited" } : comment,
   );
-  assert.notEqual(
-    reviewCommentContentRevisionForTest(comments),
-    reviewCommentContentRevisionForTest(changed),
-  );
+  assert.notEqual(reviewCommentContentRevision(comments), reviewCommentContentRevision(changed));
 });
 
 test("content digest uses the full review-comment revision", () => {
   const pull = item({ kind: "pull_request", number: 200 });
-  const a = itemContentDigestForTest(
+  const a = itemContentDigest(
     pull,
     pullContext({ pullReviewCommentsRevision: "review-comments-1" }),
   );
-  const b = itemContentDigestForTest(
+  const b = itemContentDigest(
     pull,
     pullContext({ pullReviewCommentsRevision: "review-comments-2" }),
   );
@@ -353,6 +481,48 @@ test("cache hits when content is unchanged, fresh, complete, and policy matches"
   assert.equal(cacheHit(), true);
 });
 
+test("cache hits after an equivalent check run is repeated on an unchanged head", () => {
+  const pull = item({ kind: "pull_request", number: 200 });
+  const notify = {
+    name: "notify",
+    status: "completed",
+    conclusion: "success",
+    app: "github-actions",
+  };
+  const priorDigest = itemContentDigest(
+    pull,
+    pullContext({
+      pullChecks: {
+        complete: true,
+        checkRuns: [notify],
+        checkRunsTruncated: false,
+        statuses: [],
+        statusesTruncated: false,
+      },
+    }),
+  );
+  const currentDigest = itemContentDigest(
+    pull,
+    pullContext({
+      pullChecks: {
+        complete: true,
+        checkRuns: [notify, notify],
+        checkRunsTruncated: false,
+        statuses: [],
+        statusesTruncated: false,
+      },
+    }),
+  );
+
+  assert.equal(
+    cacheHit({
+      review: freshReview({ contentDigest: priorDigest }),
+      contentDigest: currentDigest,
+    }),
+    true,
+  );
+});
+
 test("cache misses when the content digest differs", () => {
   assert.equal(cacheHit({ contentDigest: "digest-2" }), false);
 });
@@ -365,6 +535,46 @@ test("cache misses past the staleness ceiling", () => {
   assert.equal(
     cacheHit({
       review: freshReview({ lastFullReviewAt: new Date(NOW - 15 * DAY_MS).toISOString() }),
+    }),
+    false,
+  );
+});
+
+test("issue verdict survives target-only drift within one day of the full review", () => {
+  const issue = item({ kind: "issue", number: 300 });
+  const target = (mainSha: string) => ({
+    mainSha,
+    releaseStateComplete: true,
+    latestRelease: null,
+  });
+  const reviewed = itemContentDigest(issue, issueContext(), target("a".repeat(40)));
+  const current = itemContentDigest(issue, issueContext(), target("b".repeat(40)));
+  const commented = itemContentDigest(
+    issue,
+    issueContext({ sourceRevision: "source-rev-2" }),
+    target("a".repeat(40)),
+  );
+  assert.notEqual(reviewed, current);
+  const drift = (lastFullReviewAgeMs: number, targetDriftContentDigest: string | null) =>
+    cacheHit({
+      review: freshReview({
+        contentDigest: reviewed,
+        lastFullReviewAt: new Date(NOW - lastFullReviewAgeMs).toISOString(),
+      }),
+      contentDigest: current,
+      targetDriftContentDigest,
+    });
+
+  assert.equal(drift(DAY_MS - 1, reviewed), true);
+  assert.equal(drift(DAY_MS, reviewed), false);
+  assert.equal(drift(DAY_MS - 1, commented), false);
+  assert.equal(drift(DAY_MS - 1, null), false);
+  assert.equal(
+    cacheHit({
+      review: freshReview({ contentDigest: reviewed }),
+      contentDigest: current,
+      targetDriftContentDigest: reviewed,
+      explicitDispatch: true,
     }),
     false,
   );
@@ -416,10 +626,15 @@ test("verdict without a decision is never cached", () => {
 });
 
 test("cache-carried reports cannot be promoted to close", () => {
-  assert.equal(reviewReportCanPromoteToCloseForTest("---\nreview_cache_hit: true\n---\n"), false);
+  assert.equal(reviewReportCanPromoteToClose("---\nreview_cache_hit: true\n---\n"), false);
+  assert.equal(
+    reviewReportCanPromoteToClose("---\nreview_cache_hit: false\nreview_cache_hit: false\n---\n"),
+    false,
+  );
+  assert.equal(reviewReportCanPromoteToClose("---\nreview_cache_hit: invalid\n---\n"), false);
 });
 
 test("fresh and legacy reports retain existing close promotion behavior", () => {
-  assert.equal(reviewReportCanPromoteToCloseForTest("---\nreview_cache_hit: false\n---\n"), true);
-  assert.equal(reviewReportCanPromoteToCloseForTest("---\ndecision: keep_open\n---\n"), true);
+  assert.equal(reviewReportCanPromoteToClose("---\nreview_cache_hit: false\n---\n"), true);
+  assert.equal(reviewReportCanPromoteToClose("---\ndecision: keep_open\n---\n"), true);
 });

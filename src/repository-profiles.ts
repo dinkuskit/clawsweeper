@@ -1,8 +1,14 @@
+import { normalizeRepo, slugForRepo } from "./repository-identity.js";
+export { normalizeRepo, slugForRepo } from "./repository-identity.js";
+import { asRecord, requireRecord as record } from "./value-coerce.js";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { stringArg, type Args } from "./clawsweeper-args.js";
 export type RepositoryItemKind = "issue" | "pull_request";
+export type RepositoryPackageManager = "bun" | "pnpm" | "npm";
+
 export type RepositoryCloseReason =
   | "implemented_on_main"
   | "mostly_implemented_on_main"
@@ -10,6 +16,7 @@ export type RepositoryCloseReason =
   | "clawhub"
   | "duplicate_or_superseded"
   | "low_signal_unmergeable_pr"
+  | "oversized_pull_request"
   | "stalled_unproven_pr"
   | "abandoned_pr"
   | "unconfirmed_product_direction"
@@ -27,9 +34,15 @@ export interface RepositoryProfile {
   slug: string;
   displayName: string;
   checkoutDir: string;
+  /** Unlisted local targets do not declare or install a package manager. */
+  packageManager?: RepositoryPackageManager;
   docsUrl?: string;
   communityUrl?: string;
   promptNote: string;
+  /** Repository policy that applies to one item kind only. */
+  kindPromptNotes?: Partial<Record<RepositoryItemKind, string>>;
+  /** Opt in only after accepting this repository's issue-rating stability. */
+  bulkFilerExcludeHighRatedIssues?: boolean;
   applyCloseRules: Partial<Record<RepositoryItemKind, readonly RepositoryCloseReason[]>>;
 }
 
@@ -43,6 +56,7 @@ interface ConfiguredRepositoryProfile {
   targetRepo: string;
   displayName: string;
   checkoutDir: string;
+  packageManager: RepositoryPackageManager;
   docsUrl?: string;
   communityUrl?: string;
   promptNote: string;
@@ -53,6 +67,7 @@ interface GenericFallbackConfig {
   owner: string;
   denyRepositories: readonly string[];
   allowRepoNamePattern: RegExp;
+  packageManager: RepositoryPackageManager;
   promptNote: string;
   applyCloseRules: Partial<Record<RepositoryItemKind, readonly RepositoryCloseReason[]>>;
 }
@@ -64,6 +79,7 @@ const OPENCLAW_CLOSE_REASONS: readonly RepositoryCloseReason[] = [
   "clawhub",
   "duplicate_or_superseded",
   "low_signal_unmergeable_pr",
+  "oversized_pull_request",
   "stalled_unproven_pr",
   "abandoned_pr",
   "unconfirmed_product_direction",
@@ -84,13 +100,27 @@ export const DEFAULT_TARGET_REPO = "openclaw/openclaw";
 
 const CORE_OPENCLAW_PROFILE: RepositoryProfile = {
   targetRepo: DEFAULT_TARGET_REPO,
+  bulkFilerExcludeHighRatedIssues: true,
   slug: "openclaw-openclaw",
   displayName: "OpenClaw",
   checkoutDir: "openclaw",
+  packageManager: "pnpm",
   docsUrl: "https://docs.openclaw.ai",
   communityUrl: "https://clawhub.ai/",
   promptNote:
-    "Use the OpenClaw source tree, docs, changelog, and current main branch. Close proposals may use the normal OpenClaw stale/duplicate/not-in-repo/implemented-on-main policy when evidence is strong. For OpenClaw PR reviews, ClawSweeper renders deterministic PR surface stats separately; do not repeat changed-file counts, additions/deletions, or area totals in Review metrics unless adding a new interpretation not present in the deterministic surface block. Use Review metrics for new review-relevant facts, especially user-facing configuration additions, new flags/options/env vars, new protocol/API params, default changes, migrations, persisted settings, or compatibility paths.",
+    "Use OpenClaw source, docs, changelog and current main. Propose closure only on strong evidence.\n\n" +
+    "`CHANGELOG.md` is release-owned. Normal PRs should not edit it. Never request contributor entries; do not make missing `CHANGELOG.md` a review finding, merge blocker, work item, or next-step blocker. If needed, ask for PR-body or commit message context: user-visible behavior, affected surface, issue/PR refs and credited human author/reporter when known. Never request `Thanks @steipete`, `Thanks @openclaw`, `Thanks @clawsweeper`, or other forbidden bot/maintainer changelog attributions.",
+  kindPromptNotes: {
+    issue:
+      "For `maturity:stable`, read `qa/maturity-scores.yaml`, relevant `taxonomy.yaml` entries and, if unclear, `docs/maturity/`. Identify exactly one primary owner surface from the failure and source. Shared Gateway/CLI transit, hosting, APIs or diagnostics cannot lift an owner below M4. Require a current scorecard and source-backed contract from current docs, tests, an API or CLI contract or shipped behavior. Use `[]` if the existing-behavior contract or primary owner remains ambiguous, or for a feature proposal, new capability, UX preference, new configuration or policy choice, support, documentation or cleanup. `requiresNewFeature: true` or `requiresNewConfigOption: true` strongly favors `[]`. Cite the contract and surface in `evidence` and `labelJustifications`. Do not raise priority merely for maturity.",
+    pull_request:
+      "Use `reviewMetrics` for changes to options, flags, environment, API, defaults, migrations, persistence or compatibility. Surface stats already cover file, line and area totals. Add only the conditional production-vs-test LOC metric defined by the schema for size.\n\n" +
+      "Keep repository-managed locale PRs open: same-repo `automation/native-app-locale-refresh` or `automation/control-ui-locale-refresh` to main by `openclaw-mantis[bot]` (`app/openclaw-mantis` in GraphQL). Their publisher owns freshness and auto-merge; review and CI still apply.\n\n" +
+      "Implementer-owned: Doctor bookkeeping tables and upgrade-snapshot config provenance are tool metadata. Doctor removing rows with missing parents is recovery.\n\n" +
+      "Review every changed test and test-support file for cuts, from whole cases to rows, assertions and capture calls. Trace the contract through producer and consumer. Apply `testingReview.lowValueTests` witness rules to all cuts together at the reviewed head. Shared code, a broad fault or another layer exercising the feature proves nothing by itself. Check input variants, absence vs presence, downstream instructions, operation counts on the required path, and timing under supported settings and event order. Keep the earlier path then line for interchangeable checks. A surviving assertion without its row or call is no witness.\n\n" +
+      "Suggest the broadest verified cut only in `testingReview.lowValueTests`. Keep anything unwitnessed without a rating penalty; if useful, name the boundary test and fault to cover first.\n\n" +
+      "For any author, inspect changed model-facing text (prompts, messages, tools, errors, skills, workspace docs). Could it stall authorized work, ask twice, exceed scope or skip a safeguard? Prefer concise, calm directions and code for fixed rules. Wording is advisory unless a reachable input produces a specific incorrect or unsafe outcome.",
+  },
   applyCloseRules: {
     issue: OPENCLAW_CLOSE_REASONS.filter(
       (reason) => reason !== "author_pr_budget_exceeded" && reason !== "obsolete_fix_pr",
@@ -131,12 +161,26 @@ export function configuredRepositoryProfileFor(targetRepo: string): RepositoryPr
   );
 }
 
-export function repositoryProfileForSlug(slug: string): RepositoryProfile | undefined {
-  return REPOSITORY_PROFILES.find((candidate) => candidate.slug === slug);
+export function localRepositoryProfileFor(targetRepo: string): RepositoryProfile {
+  const normalized = repoValue(targetRepo, "Local target repo");
+  const profile =
+    configuredRepositoryProfileFor(normalized) ?? fallbackRepositoryProfile(normalized);
+  // Local review may reuse repository guidance, but never hosted close authority.
+  if (profile) return { ...profile, applyCloseRules: {} };
+  const repoName = normalized.split("/")[1]!;
+  return {
+    targetRepo: normalized,
+    slug: slugForRepo(normalized),
+    displayName: repoName,
+    checkoutDir: repoName,
+    promptNote:
+      "Review the local checkout using its own AGENTS.md, documentation, tests, and Git history. No hosted repository policy or close authority is configured for this local target.",
+    applyCloseRules: {},
+  };
 }
 
-export function normalizeRepo(targetRepo: string): string {
-  return targetRepo.trim().toLowerCase();
+export function repositoryProfileForSlug(slug: string): RepositoryProfile | undefined {
+  return REPOSITORY_PROFILES.find((candidate) => candidate.slug === slug);
 }
 
 export function isAutoCloseAllowed(
@@ -147,6 +191,34 @@ export function isAutoCloseAllowed(
   return Boolean(profile.applyCloseRules[kind]?.includes(reason));
 }
 
+export function repositoryManagedPullRequestCloseReason(
+  item: { repo: string; kind: RepositoryItemKind; author: string },
+  readPullRequest: () => unknown,
+): string | null {
+  if (
+    normalizeRepo(item.repo) !== DEFAULT_TARGET_REPO ||
+    item.kind !== "pull_request" ||
+    !["openclaw-mantis[bot]", "app/openclaw-mantis"].includes(item.author.toLowerCase())
+  )
+    return null;
+  const pull = asRecord(readPullRequest());
+  const head = asRecord(pull.head);
+  const base = asRecord(pull.base);
+  if (
+    asRecord(pull.user).login !== "openclaw-mantis[bot]" ||
+    asRecord(head.repo).full_name !== DEFAULT_TARGET_REPO ||
+    asRecord(base.repo).full_name !== DEFAULT_TARGET_REPO ||
+    base.ref !== "main" ||
+    typeof head.ref !== "string" ||
+    !["automation/native-app-locale-refresh", "automation/control-ui-locale-refresh"].includes(
+      head.ref,
+    )
+  )
+    return null;
+  // This withholds close authority only; the publisher owns freshness and auto-merge.
+  return "repository-managed locale PR: leave reconciliation and auto-merge to its publisher";
+}
+
 function configuredRepositoryProfile(profile: ConfiguredRepositoryProfile): RepositoryProfile {
   const targetRepo = normalizeRepo(profile.targetRepo);
   const result: RepositoryProfile = {
@@ -154,6 +226,7 @@ function configuredRepositoryProfile(profile: ConfiguredRepositoryProfile): Repo
     slug: slugForRepo(targetRepo),
     displayName: profile.displayName,
     checkoutDir: profile.checkoutDir,
+    packageManager: profile.packageManager,
     promptNote: profile.promptNote,
     applyCloseRules: profile.applyCloseRules,
   };
@@ -166,23 +239,33 @@ function fallbackRepositoryProfile(normalizedTargetRepo: string): RepositoryProf
   const [owner, repoName] = normalizedTargetRepo.split("/");
   if (!owner || !repoName) return undefined;
 
+  const fallback = genericFallbackConfigFor(normalizedTargetRepo);
+  if (!fallback) return undefined;
+
+  const result: RepositoryProfile = {
+    targetRepo: normalizedTargetRepo,
+    slug: slugForRepo(normalizedTargetRepo),
+    displayName: repoName,
+    checkoutDir: repoName,
+    packageManager: fallback.packageManager,
+    promptNote: fallback.promptNote
+      .replaceAll("{target_repo}", normalizedTargetRepo)
+      .replaceAll("{repo_name}", repoName),
+    applyCloseRules: fallback.applyCloseRules,
+  };
+  return result;
+}
+
+function genericFallbackConfigFor(normalizedTargetRepo: string): GenericFallbackConfig | undefined {
+  const [owner, repoName] = normalizedTargetRepo.split("/");
+  if (!owner || !repoName) return undefined;
   const fallback = TARGET_REPOSITORY_CONFIG.genericFallbacks.find(
     (candidate) => candidate.owner === owner,
   );
   if (!fallback) return undefined;
   if (fallback.denyRepositories.includes(normalizedTargetRepo)) return undefined;
   if (!fallback.allowRepoNamePattern.test(repoName)) return undefined;
-
-  return {
-    targetRepo: normalizedTargetRepo,
-    slug: slugForRepo(normalizedTargetRepo),
-    displayName: repoName,
-    checkoutDir: repoName,
-    promptNote: fallback.promptNote
-      .replaceAll("{target_repo}", normalizedTargetRepo)
-      .replaceAll("{repo_name}", repoName),
-    applyCloseRules: fallback.applyCloseRules,
-  };
+  return fallback;
 }
 
 function fallbackDescription(): string {
@@ -196,10 +279,6 @@ function fallbackDescription(): string {
       return `${fallback.owner}/*${denied}`;
     })
     .join(", ");
-}
-
-export function slugForRepo(targetRepo: string): string {
-  return targetRepo.replace(/[^A-Za-z0-9_.-]+/g, "-");
 }
 
 function readTargetRepositoryConfig(
@@ -247,6 +326,7 @@ function validateConfiguredRepositoryProfile(
     targetRepo: repoValue(profile.target_repo, `${label}.target_repo`),
     displayName: stringValue(profile.display_name, `${label}.display_name`),
     checkoutDir: pathSegmentValue(profile.checkout_dir, `${label}.checkout_dir`),
+    packageManager: packageManagerValue(profile.package_manager, `${label}.package_manager`),
     promptNote: stringValue(profile.prompt_note, `${label}.prompt_note`),
     applyCloseRules: closeRulesValue(profile.apply_close_rules, `${label}.apply_close_rules`),
   };
@@ -262,15 +342,17 @@ function validateConfiguredRepositoryProfile(
 function validateGenericFallbackConfig(value: unknown, label: string): GenericFallbackConfig {
   const fallback = record(value, label);
   const pattern = stringValue(fallback.allow_repo_name_pattern, `${label}.allow_repo_name_pattern`);
-  return {
+  const result: GenericFallbackConfig = {
     owner: stringValue(fallback.owner, `${label}.owner`).toLowerCase(),
     denyRepositories: arrayValue(fallback.deny_repositories, `${label}.deny_repositories`).map(
       (entry, index) => normalizeRepo(repoValue(entry, `${label}.deny_repositories[${index}]`)),
     ),
     allowRepoNamePattern: new RegExp(pattern),
+    packageManager: packageManagerValue(fallback.package_manager, `${label}.package_manager`),
     promptNote: stringValue(fallback.prompt_note, `${label}.prompt_note`),
     applyCloseRules: closeRulesValue(fallback.apply_close_rules, `${label}.apply_close_rules`),
   };
+  return result;
 }
 
 function closeRulesValue(
@@ -309,6 +391,15 @@ function pathSegmentValue(value: unknown, label: string): string {
   return segment;
 }
 
+function packageManagerValue(value: unknown, label: string): RepositoryPackageManager {
+  const packageManager = value === undefined ? "pnpm" : stringValue(value, label).toLowerCase();
+  if (packageManager !== "bun" && packageManager !== "pnpm" && packageManager !== "npm") {
+    throw new Error(`${label} must be bun, pnpm, or npm`);
+  }
+  return packageManager;
+}
+
+// Profile strings reject whitespace-only text without trimming accepted values.
 function stringValue(value: unknown, label: string): string {
   if (typeof value !== "string" || value.trim() === "")
     throw new Error(`${label} must be a string`);
@@ -325,13 +416,41 @@ function arrayValue(value: unknown, label: string): unknown[] {
   return value;
 }
 
-function record(value: unknown, label: string): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error(`${label} must be an object`);
-  }
-  return value as Record<string, unknown>;
-}
-
 function repoRoot(): string {
   return dirname(dirname(fileURLToPath(import.meta.url)));
+}
+let activeRepositoryProfile: RepositoryProfile | undefined;
+
+export function targetProfile(): RepositoryProfile {
+  return (activeRepositoryProfile ??= repositoryProfileFor(
+    process.env.CLAWSWEEPER_TARGET_REPO ?? DEFAULT_TARGET_REPO,
+  ));
+}
+
+export function targetRepo(): string {
+  return targetProfile().targetRepo;
+}
+
+export function setTargetRepo(repo: string): RepositoryProfile {
+  activeRepositoryProfile = repositoryProfileFor(repo);
+  return activeRepositoryProfile;
+}
+
+export function repoFromArgs(args: Args): RepositoryProfile {
+  return setTargetRepo(
+    stringArg(
+      args.target_repo,
+      process.env.CLAWSWEEPER_TARGET_REPO ?? process.env.TARGET_REPO ?? DEFAULT_TARGET_REPO,
+    ),
+  );
+}
+
+export function withTargetProfile<T>(profile: RepositoryProfile, fn: () => T): T {
+  const previousProfile = activeRepositoryProfile;
+  activeRepositoryProfile = profile;
+  try {
+    return fn();
+  } finally {
+    activeRepositoryProfile = previousProfile;
+  }
 }

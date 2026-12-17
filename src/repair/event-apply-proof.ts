@@ -1,3 +1,4 @@
+import type { ApplyResult } from "../clawsweeper-types.js";
 import type { LooseRecord } from "./json-types.js";
 
 export type EventApplyAction = {
@@ -5,13 +6,17 @@ export type EventApplyAction = {
   action: string;
   reason: string;
   durableReviewSynced: boolean;
+  commentMutationOccurred: boolean;
   terminalMissingVerified: boolean;
   terminalStateVerified: boolean;
   guardedOpenStateVerified: boolean;
+  closePolicyHoldVerified?: boolean;
   activeReviewLeaseVerified: boolean;
   activeReviewLeaseExpiresAt: string;
   terminalPolicyNoopVerified: boolean;
+  oversizedClosePolicyDeferred?: ApplyResult["oversizedClosePolicyDeferred"];
   sourceDriftVerified: boolean;
+  newerReviewTupleVerified: boolean;
 };
 
 export type ExactEventPublishDisposition = {
@@ -94,6 +99,7 @@ export type ExactEventApplyDisposition =
   | "terminal_policy_noop"
   | "source_drift"
   | "close_coverage_deferred"
+  | "superseded"
   | "unproven";
 
 export function eventApplyRequeueLatestExpected({
@@ -129,11 +135,24 @@ export function exactEventApplyProof(
   const soleExactAction = soleExactResult?.action ?? "";
   const syncedCount = exactActions.filter((entry) => entry.durableReviewSynced).length;
   const terminalCount = exactActions.filter((entry) => entry.terminalStateVerified).length;
+  const policyRefusal =
+    soleExactResult !== null &&
+    ((soleExactAction === "kept_open" &&
+      snapshotActionTaken === "proposed_close" &&
+      soleExactResult.oversizedClosePolicyDeferred !== undefined) ||
+      (soleExactAction === "skipped_invalid_decision" &&
+        snapshotActionTaken === soleExactAction &&
+        soleExactResult.terminalPolicyNoopVerified)) &&
+    !soleExactResult.durableReviewSynced &&
+    !soleExactResult.commentMutationOccurred &&
+    !soleExactResult.terminalStateVerified &&
+    !soleExactResult.terminalMissingVerified;
   const terminalPolicyNoop =
-    exactActions.length > 0 &&
-    exactActions.every(
-      (entry) => entry.action === "skipped_same_author_pair" && entry.terminalPolicyNoopVerified,
-    );
+    policyRefusal ||
+    (exactActions.length > 0 &&
+      exactActions.every(
+        (entry) => entry.action === "skipped_same_author_pair" && entry.terminalPolicyNoopVerified,
+      ));
   const sourceDriftActions = exactActions.filter(
     (entry) => entry.action === "skipped_changed_since_review",
   );
@@ -160,6 +179,12 @@ export function exactEventApplyProof(
     soleExactAction === "kept_open" && soleExactResult?.activeReviewLeaseVerified === true
       ? normalizedReviewLeaseRetryAt(soleExactResult.activeReviewLeaseExpiresAt)
       : null;
+  const hasStaleReviewTuple = exactActions.some(
+    (entry) => entry.action === "skipped_stale_review_comment_sync",
+  );
+  const superseded =
+    soleExactAction === "skipped_stale_review_comment_sync" &&
+    soleExactResult?.newerReviewTupleVerified === true;
   return {
     exactActions,
     syncedCount,
@@ -168,7 +193,10 @@ export function exactEventApplyProof(
     guardedOpenAction:
       snapshotActionTaken === soleExactAction &&
       soleExactResult?.guardedOpenStateVerified === true &&
-      GUARDED_OPEN_ACTIONS.has(soleExactAction)
+      (GUARDED_OPEN_ACTIONS.has(soleExactAction) ||
+        (soleExactAction === "kept_open" &&
+          (soleExactResult.commentMutationOccurred ||
+            soleExactResult.closePolicyHoldVerified === true)))
         ? soleExactAction
         : null,
     activeReviewLeaseRetryAt,
@@ -178,17 +206,21 @@ export function exactEventApplyProof(
     legacyTuplelessReviewLease:
       soleExactAction === "skipped_stale_review_comment_sync" &&
       soleExactResult?.reason.includes(LEGACY_TUPLELESS_REVIEW_LEASE_REASON) === true,
-    disposition: hasSourceDrift
-      ? sourceDrift
-        ? "source_drift"
+    disposition: hasStaleReviewTuple
+      ? superseded
+        ? "superseded"
         : "unproven"
-      : closeCoverageDeferred
-        ? "close_coverage_deferred"
-        : terminalPolicyNoop
-          ? "terminal_policy_noop"
-          : syncedCount + terminalCount > 0
-            ? "applied"
-            : "unproven",
+      : hasSourceDrift
+        ? sourceDrift
+          ? "source_drift"
+          : "unproven"
+        : closeCoverageDeferred
+          ? "close_coverage_deferred"
+          : terminalPolicyNoop
+            ? "terminal_policy_noop"
+            : syncedCount + terminalCount > 0
+              ? "applied"
+              : "unproven",
   };
 }
 
@@ -220,13 +252,25 @@ export function eventApplyAction(value: LooseRecord): EventApplyAction {
     action: typeof value.action === "string" ? value.action : "",
     reason: typeof value.reason === "string" ? value.reason : "",
     durableReviewSynced: value.durableReviewSynced === true,
+    commentMutationOccurred: value.commentMutationOccurred === true,
     terminalMissingVerified: value.terminalMissingVerified === true,
     terminalStateVerified: value.terminalStateVerified === true,
     guardedOpenStateVerified: value.guardedOpenStateVerified === true,
+    closePolicyHoldVerified: value.closePolicyHoldVerified === true,
     activeReviewLeaseVerified: value.activeReviewLeaseVerified === true,
     activeReviewLeaseExpiresAt:
       typeof value.activeReviewLeaseExpiresAt === "string" ? value.activeReviewLeaseExpiresAt : "",
     terminalPolicyNoopVerified: value.terminalPolicyNoopVerified === true,
+    ...(typeof value.oversizedClosePolicyDeferred === "string" &&
+    ["comments_only", "close_gate_disabled", "close_reason_disabled"].includes(
+      value.oversizedClosePolicyDeferred,
+    )
+      ? {
+          oversizedClosePolicyDeferred:
+            value.oversizedClosePolicyDeferred as ApplyResult["oversizedClosePolicyDeferred"],
+        }
+      : {}),
     sourceDriftVerified: value.sourceDriftVerified === true,
+    newerReviewTupleVerified: value.newerReviewTupleVerified === true,
   };
 }
